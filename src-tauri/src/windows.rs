@@ -20,7 +20,7 @@ use tauri::{
 use crate::keymap::{self, Binding};
 use crate::platform::keyboard::LayoutMap;
 use crate::session::Sessions;
-use crate::settings::{Appearance, Settings, SettingsStore};
+use crate::settings::{Appearance, Settings, SettingsStore, Theme};
 use crate::state::{SavedWindow, StateStore, WindowFrame};
 
 /// The tabs a new window opens with.
@@ -140,10 +140,11 @@ fn open_with(
             .insert(label.clone(), restore);
     }
     // The page starts in the current appearance; `appearance-changed` keeps it there.
-    let appearance = app.state::<SettingsStore>().appearance();
+    let store = app.state::<SettingsStore>();
+    let appearance = store.appearance();
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .initialization_script(appearance.init_script())
-        .background_color(background(appearance))
+        .background_color(background(&appearance))
         .title(&app.package_info().name)
         .inner_size(800.0, 600.0)
         .min_inner_size(360.0, 200.0);
@@ -158,6 +159,7 @@ fn open_with(
         *windows.splash.lock().unwrap() = Some(label.clone());
     }
     let window = builder.build()?;
+    set_window_theme(&window, store.get().theme.forced());
     // A new window becomes key; its focus event can arrive before it is registered.
     windows.set_focused(&label);
     Ok(window)
@@ -176,19 +178,45 @@ fn on_screen(app: &AppHandle, frame: &WindowFrame) -> bool {
     })
 }
 
-/// Repaints every window's background in the effective theme. macOS draws the title bar in the
-/// window's background colour, so this keeps the window chrome in step with the page (THM-03).
+/// Brings everything outside the pages into the effective appearance; the pages follow
+/// `appearance-changed` themselves (THM-03). macOS draws the title bar in the window's
+/// background colour, and its text and buttons dark or light as the window's own appearance
+/// says. Sessions answer colour queries with the new colours from now on (THM-06).
 pub fn apply_appearance(app: &AppHandle) {
-    let color = background(app.state::<SettingsStore>().appearance());
+    let store = app.state::<SettingsStore>();
+    let appearance = store.appearance();
+    let forced = store.get().theme.forced();
+    let color = background(&appearance);
     for window in app.webview_windows().values() {
         let _ = window.set_background_color(Some(color));
+        set_window_theme(window, forced);
     }
+    app.state::<Sessions>()
+        .set_palette(appearance.colors.terminal(), appearance.dark());
 }
 
 /// The colour a window shows before its page draws, and behind its title bar.
-fn background(appearance: Appearance) -> Color {
+fn background(appearance: &Appearance) -> Color {
     let (r, g, b) = appearance.background();
     Color(r, g, b, 255)
+}
+
+/// Draws the window's title bar in a forced theme, or as the OS does with `None`.
+fn set_window_theme(window: &WebviewWindow, forced: Option<Theme>) {
+    #[cfg(target_os = "macos")]
+    {
+        let dark = forced.map(|theme| theme == Theme::Dark);
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(ns_window) = target.ns_window() {
+                // SAFETY: the window is alive while `target` holds it, and this is the main
+                // thread.
+                unsafe { crate::platform::appearance::set_window_theme(ns_window, dark) };
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, forced);
 }
 
 /// The window that menu actions go to: the focused one, or the one focused last while

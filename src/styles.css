@@ -1,40 +1,14 @@
 /* Design tokens. The root's data-theme, data-motion and data-contrast attributes carry the
-   effective appearance (appearance.js); rules follow them rather than OS media queries. */
+   effective appearance (appearance.js); rules follow them rather than OS media queries.
+
+   Every colour is a custom property set on the root from the effective theme: --term-bg,
+   --term-fg, --chrome, --chrome-hover, --line, --control, --muted, --cursor, --cursor-text,
+   --selection, --match, --match-focused, --link, --error, --dialog-bg, --shadow, --suggestion,
+   --syntax-*, and --ansi-0 to --ansi-15. Their values live in src-tauri/src/theme.rs, the one
+   source the window, the terminal's colour answers and the user's overrides share (THM-03,
+   THM-09). */
 :root {
   color-scheme: dark;
-
-  --term-bg: #16181d;
-  --term-fg: #d9dce3;
-  --chrome: #1e2128;
-  --chrome-hover: #262a33;
-  --line: #2c303a;
-  --muted: #8a90a0;
-  --cursor: #e8b04a;
-  --cursor-text: #16181d;
-  --selection: rgb(232 176 74 / 0.28);
-  --match: rgb(111 203 214 / 0.22);
-  --match-focused: rgb(111 203 214 / 0.5);
-  --link: #9cbeff;
-  --error: #f0717a;
-  --dialog-bg: #1e2128;
-  --shadow: rgb(0 0 0 / 0.45);
-
-  --ansi-0: #2a2e37;
-  --ansi-1: #f0717a;
-  --ansi-2: #8bd49c;
-  --ansi-3: #e8c46a;
-  --ansi-4: #7aa7f5;
-  --ansi-5: #c795ee;
-  --ansi-6: #6fcbd6;
-  --ansi-7: #c9cdd6;
-  --ansi-8: #5c6370;
-  --ansi-9: #ff8f96;
-  --ansi-10: #a6e3b4;
-  --ansi-11: #f5d88a;
-  --ansi-12: #9cbeff;
-  --ansi-13: #ddb2ff;
-  --ansi-14: #93dee7;
-  --ansi-15: #f2f4f8;
 
   --ui-font: system-ui, -apple-system, sans-serif;
   /* Glyphs the font lacks (emoji, CJK, symbols, Powerline and Nerd Font icons) come from the
@@ -56,38 +30,14 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --term-bg: #f6f7f9;
-  --term-fg: #23262e;
-  --chrome: #e9ebef;
-  --chrome-hover: #dfe2e8;
-  --line: #d3d7de;
-  --muted: #5e6472;
-  --cursor: #9a6a00;
-  --cursor-text: #f6f7f9;
-  --selection: rgb(154 106 0 / 0.2);
-  --match: rgb(19 124 135 / 0.16);
-  --match-focused: rgb(19 124 135 / 0.38);
-  --link: #2f5fc4;
-  --error: #c4323f;
-  --dialog-bg: #f6f7f9;
-  --shadow: rgb(20 24 32 / 0.2);
+}
 
-  --ansi-0: #23262e;
-  --ansi-1: #c4323f;
-  --ansi-2: #2f7d3d;
-  --ansi-3: #8a6200;
-  --ansi-4: #2f5fc4;
-  --ansi-5: #8e44b8;
-  --ansi-6: #137c87;
-  --ansi-7: #6b7180;
-  --ansi-8: #8a90a0;
-  --ansi-9: #d9434f;
-  --ansi-10: #3a8f4a;
-  --ansi-11: #a07400;
-  --ansi-12: #3f70d8;
-  --ansi-13: #a055cc;
-  --ansi-14: #1a8f9b;
-  --ansi-15: #3a3f4b;
+/* A theme change cross-fades the whole window (THM-04). Under reduced motion appearance.js
+   switches at once instead. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 250ms;
+  animation-timing-function: ease;
 }
 
 * {
@@ -629,7 +579,7 @@ body.window-focused .cursor.blink {
 .find-bar input {
   width: 200px;
   padding: 3px 6px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control);
   border-radius: 4px;
   outline: none;
   background: var(--term-bg);
@@ -774,7 +724,7 @@ dialog h2 {
 .dialog-actions button.secondary {
   background: transparent;
   color: var(--term-fg);
-  box-shadow: inset 0 0 0 1px var(--line);
+  box-shadow: inset 0 0 0 1px var(--control);
   font-weight: 500;
 }
 

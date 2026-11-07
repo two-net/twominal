@@ -6,7 +6,7 @@
 // a program that tracks the mouse, or selects text.
 
 import { createActionRouter } from "./actions.js";
-import { applyAppearance } from "./appearance.js";
+import { applyAppearance, changeAppearance } from "./appearance.js";
 import { chooseShellDialog, confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
 import { FindBar } from "./find-bar.js";
 import { Indicators } from "./indicators.js";
@@ -914,7 +914,7 @@ listenHere("menu-action", (event) => {
   splash?.dismiss();
   runAction(event.payload);
 });
-listenAll("appearance-changed", (event) => applyAppearance(document.documentElement, event.payload));
+listenAll("appearance-changed", (event) => changeAppearance(document.documentElement, event.payload, document));
 listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
 listenAll("settings-changed", (event) => {
   settings = event.payload;

@@ -1,18 +1,51 @@
-// The effective appearance, resolved by Settings and Theme from the settings and the OS (SI-03,
-// SI-04). Styles follow the attributes set here, never the OS media queries, so a forced theme
-// and the Animations setting can override the OS later without touching the CSS rules.
+// The effective appearance, resolved by Settings and Theme from the Theme setting and the OS
+// (THM-01, SI-03, SI-04). Styles follow the attributes and colours set here, never the OS media
+// queries, so a chosen theme and the Animations setting override the OS without touching the CSS
+// rules.
 
 const KEYS = ["theme", "motion", "contrast"];
 
 /**
  * Sets `data-theme` ("dark" | "light"), `data-motion` ("full" | "reduced") and `data-contrast`
- * ("normal" | "more") on `root`.
+ * ("normal" | "more") on `root`, and each colour of the theme as a custom property, e.g.
+ * `--term-bg`. The backend's init script does the same before the page first draws.
  *
- * @param {{ dataset: Record<string, string> }} root
- * @param {{ theme: string, motion: string, contrast: string }} appearance
+ * @param {{ dataset: Record<string, string>, style: CSSStyleDeclaration }} root
+ * @param {{ theme: string, motion: string, contrast: string, colors: Record<string, string> }} appearance
  */
 export function applyAppearance(root, appearance) {
   for (const key of KEYS) {
     if (typeof appearance?.[key] === "string") root.dataset[key] = appearance[key];
   }
+  for (const [name, value] of Object.entries(appearance?.colors ?? {})) {
+    root.style.setProperty(`--${name}`, value);
+  }
+}
+
+/** Whether `appearance` would change how `root` looks, rather than only how it moves. */
+function changesLook(root, appearance) {
+  if (appearance?.theme !== root.dataset.theme || appearance?.contrast !== root.dataset.contrast) {
+    return true;
+  }
+  return Object.entries(appearance?.colors ?? {}).some(
+    ([name, value]) => root.style.getPropertyValue(`--${name}`) !== value,
+  );
+}
+
+/**
+ * Applies a new appearance. A new look cross-fades the whole window (THM-04); with reduced
+ * motion, or a webview that cannot cross-fade, it switches at once. Running programs only see
+ * new colours, so nothing they draw is disturbed (THM-02).
+ *
+ * @param {{ dataset: Record<string, string>, style: CSSStyleDeclaration }} root
+ * @param {{ theme: string, motion: string, contrast: string, colors: Record<string, string> }} appearance
+ * @param {{ startViewTransition?: (update: () => void) => unknown }} doc
+ */
+export function changeAppearance(root, appearance, doc) {
+  const fade =
+    appearance?.motion === "full" &&
+    typeof doc?.startViewTransition === "function" &&
+    changesLook(root, appearance);
+  if (fade) doc.startViewTransition(() => applyAppearance(root, appearance));
+  else applyAppearance(root, appearance);
 }

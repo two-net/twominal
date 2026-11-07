@@ -1,10 +1,46 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyAppearance } from "../../src/js/appearance.js";
+import { applyAppearance, changeAppearance } from "../../src/js/appearance.js";
+
+/** A stand-in for the root element: data attributes and inline custom properties. */
+function fakeRoot(dataset = {}) {
+  const properties = new Map();
+  return {
+    dataset,
+    properties,
+    style: {
+      setProperty: (name, value) => properties.set(name, value),
+      getPropertyValue: (name) => properties.get(name) ?? "",
+    },
+  };
+}
+
+/** A stand-in for the document that records cross-fades and runs their update at once. */
+function fakeDocument() {
+  const doc = { fades: 0 };
+  doc.startViewTransition = (update) => {
+    doc.fades += 1;
+    update();
+  };
+  return doc;
+}
+
+const DARK = {
+  theme: "dark",
+  motion: "full",
+  contrast: "normal",
+  colors: { "term-bg": "#16181d", "ansi-1": "#f0717a" },
+};
+const LIGHT = {
+  theme: "light",
+  motion: "full",
+  contrast: "normal",
+  colors: { "term-bg": "#f6f7f9", "ansi-1": "#c4323f" },
+};
 
 test("the effective appearance becomes data attributes on the root", () => {
-  const root = { dataset: {} };
+  const root = fakeRoot();
   applyAppearance(root, { theme: "light", motion: "reduced", contrast: "more" });
   assert.deepEqual(root.dataset, { theme: "light", motion: "reduced", contrast: "more" });
 
@@ -12,10 +48,64 @@ test("the effective appearance becomes data attributes on the root", () => {
   assert.deepEqual(root.dataset, { theme: "dark", motion: "full", contrast: "normal" });
 });
 
+test("the theme's colours become custom properties on the root", () => {
+  const root = fakeRoot();
+  applyAppearance(root, DARK);
+  assert.equal(root.style.getPropertyValue("--term-bg"), "#16181d");
+  assert.equal(root.style.getPropertyValue("--ansi-1"), "#f0717a");
+  applyAppearance(root, LIGHT);
+  assert.equal(root.style.getPropertyValue("--term-bg"), "#f6f7f9");
+});
+
 test("missing values leave the current attributes alone", () => {
-  const root = { dataset: { theme: "dark", motion: "full", contrast: "normal" } };
+  const root = fakeRoot({ theme: "dark", motion: "full", contrast: "normal" });
   applyAppearance(root, { theme: "light" });
   assert.deepEqual(root.dataset, { theme: "light", motion: "full", contrast: "normal" });
   applyAppearance(root, undefined);
   assert.deepEqual(root.dataset, { theme: "light", motion: "full", contrast: "normal" });
+});
+
+test("a new theme cross-fades the window", () => {
+  const root = fakeRoot();
+  const doc = fakeDocument();
+  applyAppearance(root, DARK);
+  changeAppearance(root, LIGHT, doc);
+  assert.equal(doc.fades, 1);
+  assert.equal(root.dataset.theme, "light");
+  assert.equal(root.style.getPropertyValue("--term-bg"), "#f6f7f9");
+
+  changeAppearance(root, { ...LIGHT, contrast: "more" }, doc);
+  assert.equal(doc.fades, 2, "a contrast change is a new look too");
+  changeAppearance(root, { ...LIGHT, contrast: "more", colors: { "term-bg": "#000000" } }, doc);
+  assert.equal(doc.fades, 3, "so is an overridden colour");
+});
+
+test("reduced motion switches the theme at once", () => {
+  const root = fakeRoot();
+  const doc = fakeDocument();
+  applyAppearance(root, DARK);
+  changeAppearance(root, { ...LIGHT, motion: "reduced" }, doc);
+  assert.equal(doc.fades, 0);
+  assert.equal(root.dataset.theme, "light");
+  assert.equal(root.dataset.motion, "reduced");
+});
+
+test("only a change of look fades", () => {
+  const root = fakeRoot();
+  const doc = fakeDocument();
+  applyAppearance(root, DARK);
+  changeAppearance(root, { ...DARK }, doc);
+  assert.equal(doc.fades, 0, "nothing changed");
+  changeAppearance(root, { ...DARK, motion: "reduced" }, doc);
+  changeAppearance(root, DARK, doc);
+  assert.equal(doc.fades, 0, "Reduce Motion going on or off is not a new look");
+  assert.equal(root.dataset.motion, "full");
+});
+
+test("a webview without cross-fades switches at once", () => {
+  const root = fakeRoot();
+  applyAppearance(root, DARK);
+  changeAppearance(root, LIGHT, {});
+  assert.equal(root.dataset.theme, "light");
+  assert.equal(root.style.getPropertyValue("--term-bg"), "#f6f7f9");
 });

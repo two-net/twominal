@@ -2,8 +2,11 @@
 //!
 //! The light/dark value is the application's effective appearance, which follows the system as
 //! long as nobody sets an appearance on the application object. So a forced Dark or Light theme
-//! (THM-01) must be applied per window or in CSS, never with `NSApp.setAppearance` or Tauri's
-//! app-wide `set_theme`, or this would stop reporting the OS.
+//! (THM-01) must be applied per window (`set_window_theme`) or in CSS, never with
+//! `NSApp.setAppearance` or Tauri's `set_theme`, which sets it app-wide, or this would stop
+//! reporting the OS.
+
+use std::ffi::c_void;
 
 use serde::Serialize;
 
@@ -31,6 +34,42 @@ pub fn watch(on_change: impl Fn(OsAppearance) + 'static) -> OsAppearance {
 pub fn watch(_on_change: impl Fn(OsAppearance) + 'static) -> OsAppearance {
     OsAppearance::default()
 }
+
+/// Draws one window's title bar and controls dark or light, or as the OS does with `None`. Does
+/// nothing off the main thread.
+///
+/// # Safety
+///
+/// `ns_window` must point to a live `NSWindow`.
+#[cfg(target_os = "macos")]
+pub unsafe fn set_window_theme(ns_window: *mut c_void, dark: Option<bool>) {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSWindow,
+    };
+
+    if objc2::MainThreadMarker::new().is_none() || ns_window.is_null() {
+        return;
+    }
+    // SAFETY: the caller vouches for the pointer; AppKit's appearance names are immutable statics.
+    unsafe {
+        let window = &*ns_window.cast::<NSWindow>();
+        let appearance = dark.and_then(|dark| {
+            NSAppearance::appearanceNamed(if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            })
+        });
+        window.setAppearance(appearance.as_deref());
+    }
+}
+
+/// # Safety
+///
+/// Nothing to uphold: there is nothing to draw on other platforms yet.
+#[cfg(not(target_os = "macos"))]
+pub unsafe fn set_window_theme(_window: *mut c_void, _dark: Option<bool>) {}
 
 #[cfg(target_os = "macos")]
 mod imp {

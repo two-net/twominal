@@ -8,6 +8,7 @@ mod session;
 mod settings;
 mod state;
 mod term_core;
+mod theme;
 mod title;
 mod windows;
 

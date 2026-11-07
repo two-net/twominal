@@ -5,6 +5,7 @@
 //! (selection, find, links), so it knows nothing about the UI, themes or sessions (ARC-02) and is
 //! deterministic for a given byte stream (ARC-03).
 
+pub mod color_scheme;
 pub mod find;
 pub mod links;
 pub mod select;
@@ -15,10 +16,11 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{point_to_viewport, TermDamage, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use alacritty_terminal::Term;
 use serde::Serialize;
 
+pub use alacritty_terminal::vte::ansi::Rgb;
 pub use find::FindStatus;
 
 /// Grid size in cells.
@@ -48,6 +50,50 @@ pub const COLOR_FG: i32 = -1;
 pub const COLOR_BG: i32 = -2;
 /// Marks a 24-bit colour; the low 24 bits hold `0xRRGGBB`.
 pub const COLOR_RGB: i32 = 0x100_0000;
+
+/// The colours programs see when they ask for them (OSC 4, 10, 11 and 12), handed over by the
+/// theme as plain data (ARC-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub cursor: Rgb,
+    /// The 16 named colours.
+    pub ansi: [Rgb; 16],
+}
+
+impl Palette {
+    /// The colour at an index of alacritty's colour table: the 256-colour palette, then the
+    /// default foreground, background and cursor, then dim variants.
+    ///
+    /// Above 15, the 6×6×6 cube and the gray ramp are drawn exactly as the renderer draws them.
+    pub fn color(&self, index: usize) -> Rgb {
+        let gray = |level: u8| Rgb {
+            r: level,
+            g: level,
+            b: level,
+        };
+        match index {
+            0..=15 => self.ansi[index],
+            16..=231 => {
+                let index = index - 16;
+                let level = |step: usize| if step == 0 { 0 } else { (55 + step * 40) as u8 };
+                Rgb {
+                    r: level(index / 36),
+                    g: level(index / 6 % 6),
+                    b: level(index % 6),
+                }
+            }
+            232..=255 => gray((8 + (index - 232) * 10) as u8),
+            i if i == NamedColor::Background as usize => self.bg,
+            i if i == NamedColor::Cursor as usize => self.cursor,
+            i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
+                self.ansi[i - NamedColor::DimBlack as usize]
+            }
+            _ => self.fg,
+        }
+    }
+}
 
 /// Cell flags as sent to the renderer. Our own bits, independent of alacritty's layout.
 pub mod flag {
@@ -538,6 +584,35 @@ pub mod test {
             })
             .collect();
         assert_eq!(titles, ["vim main.rs", ""]);
+    }
+
+    #[test]
+    fn palette_answers_like_the_renderer_draws() {
+        let rgb = |r, g, b| Rgb { r, g, b };
+        let palette = Palette {
+            fg: rgb(1, 1, 1),
+            bg: rgb(2, 2, 2),
+            cursor: rgb(3, 3, 3),
+            ansi: std::array::from_fn(|n| rgb(n as u8, 0, 100)),
+        };
+        // The same values as `cssColor` in terminal-view.js.
+        for (index, expected) in [
+            (1, rgb(1, 0, 100)),
+            (15, rgb(15, 0, 100)),
+            (16, rgb(0, 0, 0)),
+            (21, rgb(0, 0, 255)),
+            (110, rgb(135, 175, 215)),
+            (196, rgb(255, 0, 0)),
+            (231, rgb(255, 255, 255)),
+            (232, rgb(8, 8, 8)),
+            (255, rgb(238, 238, 238)),
+            (NamedColor::Foreground as usize, rgb(1, 1, 1)),
+            (NamedColor::Background as usize, rgb(2, 2, 2)),
+            (NamedColor::Cursor as usize, rgb(3, 3, 3)),
+            (NamedColor::DimRed as usize, rgb(1, 0, 100)),
+        ] {
+            assert_eq!(palette.color(index), expected, "colour {index}");
+        }
     }
 
     // Conformance (TERM-03 – TERM-08, ARC-08). These pin down the behaviour Twominal relies on,

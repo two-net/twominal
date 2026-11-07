@@ -6,10 +6,13 @@
 //! selection and Find state. Commands only send messages to the worker, so they never block on
 //! the terminal lock and keep their order; the few that need an answer wait for the worker's
 //! reply.
+//!
+//! Between the pseudo-terminal and the parser sits the colour-scheme filter (THM-07), whose
+//! requests reach the worker ahead of anything the parser makes of the same output.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,25 +20,28 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Line, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{ClipboardType, Config, Osc52, TermMode};
+use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use alacritty_terminal::Term;
+use polling::{Event as PollEvent, PollMode, Poller};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::platform::{self, Launch, PtySpec};
 use crate::settings::SettingsStore;
+use crate::term_core::color_scheme::{self, SchemeFilter, SchemeRequest};
 use crate::term_core::find::{self, FindStatus};
 use crate::term_core::links::{self, Target};
 use crate::term_core::select::{self, SelectionKind};
-use crate::term_core::{self, Frame, Size, Span};
+use crate::term_core::{self, Frame, Palette, Size, Span};
 use crate::title::{TitleState, Titles};
 
 /// Minimum time between two frames of one session.
@@ -115,6 +121,13 @@ enum WorkerMsg {
         col: usize,
         reply: Sender<Option<FoundLink>>,
     },
+    /// The effective theme changed (THM-02): the colours programs see, and whether it is dark.
+    Palette {
+        palette: Palette,
+        dark: bool,
+    },
+    /// A program used the colour-scheme protocol (THM-07).
+    ColorScheme(SchemeRequest),
     Close,
 }
 
@@ -126,6 +139,118 @@ struct Listener(Sender<WorkerMsg>);
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         let _ = self.0.send(WorkerMsg::Term(event));
+    }
+}
+
+/// The pseudo-terminal as alacritty's event loop sees it: the same, except that its output
+/// passes the colour-scheme filter on the way to the parser.
+struct FilteredPty {
+    pty: Pty,
+    reader: FilteredReader,
+}
+
+/// Reads the pseudo-terminal's output through the colour-scheme filter, and sends what the
+/// filter finds to the worker before handing the output on, so its replies keep their order with
+/// those to queries later in the output.
+struct FilteredReader {
+    /// The master side, shared with the pseudo-terminal.
+    file: File,
+    filter: SchemeFilter,
+    /// Filtered output not yet handed on, from `pos`.
+    out: Vec<u8>,
+    pos: usize,
+    requests: Vec<SchemeRequest>,
+    worker: Sender<WorkerMsg>,
+}
+
+impl FilteredPty {
+    fn new(pty: Pty, worker: Sender<WorkerMsg>) -> io::Result<Self> {
+        let reader = FilteredReader {
+            file: pty.file().try_clone()?,
+            filter: SchemeFilter::default(),
+            out: Vec::new(),
+            pos: 0,
+            requests: Vec::new(),
+            worker,
+        };
+        Ok(Self { pty, reader })
+    }
+}
+
+impl Read for FilteredReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.pos < self.out.len() {
+                let len = buf.len().min(self.out.len() - self.pos);
+                buf[..len].copy_from_slice(&self.out[self.pos..self.pos + len]);
+                self.pos += len;
+                return Ok(len);
+            }
+            let got = self.file.read(buf)?;
+            if got == 0 {
+                return Ok(0);
+            }
+            // Most output has no escape at all and goes on as it is.
+            if !self.filter.holding() && !buf[..got].contains(&0x1b) {
+                return Ok(got);
+            }
+            self.out.clear();
+            self.pos = 0;
+            self.filter
+                .filter(&buf[..got], &mut self.out, &mut self.requests);
+            for request in self.requests.drain(..) {
+                let _ = self.worker.send(WorkerMsg::ColorScheme(request));
+            }
+            // Output that was all requests leaves nothing to hand on: read again.
+        }
+    }
+}
+
+impl EventedReadWrite for FilteredPty {
+    type Reader = FilteredReader;
+    type Writer = File;
+
+    unsafe fn register(
+        &mut self,
+        poll: &Arc<Poller>,
+        interest: PollEvent,
+        mode: PollMode,
+    ) -> io::Result<()> {
+        // SAFETY: the pseudo-terminal lives in `self`, as long as the caller keeps it registered.
+        unsafe { self.pty.register(poll, interest, mode) }
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &Arc<Poller>,
+        interest: PollEvent,
+        mode: PollMode,
+    ) -> io::Result<()> {
+        self.pty.reregister(poll, interest, mode)
+    }
+
+    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
+        self.pty.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut FilteredReader {
+        &mut self.reader
+    }
+
+    fn writer(&mut self) -> &mut File {
+        self.pty.writer()
+    }
+}
+
+impl EventedPty for FilteredPty {
+    fn next_child_event(&mut self) -> Option<ChildEvent> {
+        self.pty.next_child_event()
+    }
+}
+
+impl OnResize for FilteredPty {
+    fn on_resize(&mut self, size: WindowSize) {
+        self.pty.on_resize(size)
     }
 }
 
@@ -150,6 +275,9 @@ pub struct SpawnOptions {
     pub clipboard: ClipboardSink,
     pub app_name: String,
     pub app_version: String,
+    /// The colours programs see when they ask (THM-06), and whether the theme is dark (THM-07).
+    pub palette: Palette,
+    pub dark: bool,
 }
 
 /// The terminal's configuration. Programs may at most write the clipboard, never read it
@@ -221,6 +349,7 @@ impl Sessions {
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &grid, listener.clone())));
 
+        let pty = FilteredPty::new(pty, tx.clone())?;
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let pty_tx = event_loop.channel();
         event_loop.spawn();
@@ -252,6 +381,9 @@ impl Sessions {
             cwd: cwd.clone(),
             child,
             startup: Some(Startup::new(Instant::now())),
+            palette: options.palette,
+            dark: options.dark,
+            scheme_subscribed: false,
             running: true,
         };
         std::thread::Builder::new()
@@ -336,6 +468,13 @@ impl Sessions {
     }
 
     /// Ends every session of a window, e.g. when it closes or its page reloads.
+    /// Gives every session the colours of the effective theme (THM-02, THM-06).
+    pub fn set_palette(&self, palette: Palette, dark: bool) {
+        for session in self.sessions.lock().unwrap().values() {
+            let _ = session.tx.send(WorkerMsg::Palette { palette, dark });
+        }
+    }
+
     pub fn close_window(&self, window: &str) {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, session| {
@@ -428,6 +567,11 @@ struct Worker {
     child: i32,
     /// Until the shell waits for input; `None` once the tab was told, or the shell exited.
     startup: Option<Startup>,
+    /// The colours programs see when they ask, unless they set their own.
+    palette: Palette,
+    dark: bool,
+    /// A program asked to hear when the colour scheme changes (mode 2031).
+    scheme_subscribed: bool,
     running: bool,
 }
 
@@ -601,6 +745,24 @@ impl Worker {
             WorkerMsg::LinkAt { row, col, reply } => {
                 let _ = reply.send(self.link_at(row, col));
             }
+            WorkerMsg::Palette { palette, dark } => {
+                self.palette = palette;
+                // Only the scheme is reported; programs that care about colours ask again.
+                if dark != self.dark {
+                    self.dark = dark;
+                    if self.scheme_subscribed {
+                        self.reply(color_scheme::scheme_report(dark));
+                    }
+                }
+            }
+            WorkerMsg::ColorScheme(request) => match request {
+                SchemeRequest::Query => self.reply(color_scheme::scheme_report(self.dark)),
+                SchemeRequest::QueryMode => {
+                    self.reply(color_scheme::mode_report(self.scheme_subscribed))
+                }
+                SchemeRequest::Subscribe(on) => self.scheme_subscribed = on,
+                SchemeRequest::Reset => self.scheme_subscribed = false,
+            },
             WorkerMsg::Close => {
                 let _ = self.pty.send(Msg::Shutdown);
                 self.running = false;
@@ -645,6 +807,13 @@ impl Worker {
                     .pty
                     .send(Msg::Input(format(self.size).into_bytes().into()));
             }
+            // A colour query (OSC 4, 10, 11, 12) is answered with the colour the program set, or
+            // else the theme's (THM-06), so Vim and Neovim can tell a light background (VIM-24).
+            Event::ColorRequest(index, format) => {
+                let set = self.term.lock().colors()[index];
+                let color = set.unwrap_or_else(|| self.palette.color(index));
+                let _ = self.pty.send(Msg::Input(format(color).into_bytes().into()));
+            }
             // macOS has no primary selection, so only the clipboard proper is written.
             Event::ClipboardStore(ClipboardType::Clipboard, text) => (self.clipboard)(text),
             // Programs never read the clipboard (SEC-05). The terminal is configured not to ask,
@@ -662,9 +831,13 @@ impl Worker {
                     code: self.exit_code,
                 });
             }
-            // Colour queries (THM-06) and the rest come later.
             _ => {}
         }
+    }
+
+    /// Answers a program without moving the view, like alacritty's own replies.
+    fn reply(&self, bytes: &'static [u8]) {
+        let _ = self.pty.send(Msg::Input(bytes.into()));
     }
 
     fn write(&mut self, bytes: Vec<u8>) {
@@ -929,6 +1102,7 @@ pub async fn session_spawn(
     cwd: Option<String>,
     cwd_from: Option<u64>,
 ) -> Result<u64, String> {
+    let appearance = settings.appearance();
     let settings = settings.get();
     let cwd = cwd_from
         .and_then(|id| sessions.cwd(id))
@@ -947,6 +1121,8 @@ pub async fn session_spawn(
         }),
         app_name: info.name.clone(),
         app_version: info.version.to_string(),
+        palette: appearance.colors.terminal(),
+        dark: appearance.dark(),
     };
     let sink: Sink = Box::new(move |event| {
         let _ = on_event.send(event);
@@ -1135,6 +1311,7 @@ pub fn session_close(sessions: State<'_, Sessions>, id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::vte::ansi::NamedColor;
 
     fn options(launch: Launch) -> SpawnOptions {
         SpawnOptions {
@@ -1146,6 +1323,18 @@ mod tests {
             clipboard: Box::new(|_| panic!("unexpected clipboard write")),
             app_name: "Twominal".into(),
             app_version: "0.0.0".into(),
+            palette: test_palette(),
+            dark: true,
+        }
+    }
+
+    fn test_palette() -> Palette {
+        let rgb = |r, g, b| term_core::Rgb { r, g, b };
+        Palette {
+            fg: rgb(0xd9, 0xdc, 0xe3),
+            bg: rgb(0x16, 0x18, 0x1d),
+            cursor: rgb(0xe8, 0xb0, 0x4a),
+            ansi: std::array::from_fn(|n| rgb(n as u8 * 16, 0x80, 0x40)),
         }
     }
 
@@ -1426,6 +1615,103 @@ mod tests {
             let expected: &[&str] = if allow_writes { &["hi"] } else { &[] };
             assert_eq!(stored, expected);
         }
+    }
+
+    /// Runs `script` with the terminal raw, then shows what came back to it, ESC as `E` and BEL
+    /// as `G`. `before_reading` runs once the script has printed `ready`.
+    fn replies_to(script: &str, before_reading: impl FnOnce(&Sessions)) -> String {
+        let sessions = Sessions::default();
+        let mut options = options(program(
+            "/bin/sh",
+            &[
+                "-c",
+                &format!(
+                    "stty raw -echo min 0 time 10; {script}; printf ready; sleep 0.5; \
+                     dd bs=1000 count=1 2>/dev/null | tr '\\033\\007' 'EG'"
+                ),
+            ],
+        ));
+        options.size = window_size(200, 5, 8.0, 16.0);
+        let rx = spawn_with(&sessions, options);
+        let mut text = String::new();
+        while !text.contains("ready") {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("ready") {
+                SessionEvent::Frame(frame) => {
+                    for row in frame.lines {
+                        text.extend(row.1.into_iter().map(|run| run.1));
+                    }
+                }
+                SessionEvent::Exited { .. } => panic!("exited early: {text:?}"),
+                _ => {}
+            }
+        }
+        before_reading(&sessions);
+        collect_until_exit(&rx).0
+    }
+
+    #[test]
+    fn programs_can_ask_for_colours() {
+        let text = replies_to(
+            r"printf '\033]11;?\007\033]10;?\007\033]4;1;?\007\033]4;196;?\007'",
+            |_| {},
+        );
+        for reply in [
+            "E]11;rgb:1616/1818/1d1dG",
+            "E]10;rgb:d9d9/dcdc/e3e3G",
+            "E]4;1;rgb:1010/8080/4040G",
+            "E]4;196;rgb:ffff/0000/0000G",
+        ] {
+            assert!(text.contains(reply), "{reply} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_colour_a_program_set_is_the_one_reported() {
+        let text = replies_to(r"printf '\033]11;#102030\007\033]11;?\007'", |_| {});
+        assert!(text.contains("E]11;rgb:1010/2020/3030G"), "{text:?}");
+    }
+
+    #[test]
+    fn colours_follow_the_theme() {
+        let sessions = Sessions::default();
+        let rx = spawn(&sessions, "/bin/sh", &["-c", "sleep 1"]);
+        let mut light = test_palette();
+        light.bg = term_core::Rgb { r: 1, g: 2, b: 3 };
+        sessions.set_palette(light, false);
+        // The query as alacritty hands it over, after the change reached the worker.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let format = Arc::new(move |rgb: term_core::Rgb| {
+            let _ = reply_tx.send(rgb);
+            "reply".to_owned()
+        });
+        let query = Event::ColorRequest(NamedColor::Background as usize, format);
+        sessions.send(1, WorkerMsg::Term(query)).unwrap();
+        let rgb = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((rgb.r, rgb.g, rgb.b), (1, 2, 3));
+        collect_until_exit(&rx);
+    }
+
+    #[test]
+    fn programs_can_ask_for_the_colour_scheme_and_subscribe() {
+        let text = replies_to(
+            r"printf '\033[?2031$p\033[?996n\033[?2031h\033[?2031$p'",
+            |sessions| sessions.set_palette(test_palette(), false),
+        );
+        let expected = "E[?2031;2$yE[?997;1nE[?2031;1$yE[?997;2n";
+        assert!(text.contains(expected), "{expected} in {text:?}");
+        assert!(
+            !text.contains(";0$y"),
+            "alacritty's own answer is gone: {text:?}"
+        );
+    }
+
+    #[test]
+    fn only_subscribers_hear_of_scheme_changes() {
+        let text = replies_to(r"printf '\033[?2031h\033[?2031l\033[?996n'", |sessions| {
+            sessions.set_palette(test_palette(), false)
+        });
+        assert!(text.contains("E[?997;1n"), "{text:?}");
+        assert!(!text.contains("997;2n"), "{text:?}");
     }
 
     #[test]

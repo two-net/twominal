@@ -79,6 +79,9 @@ const ACTIONS: &[Action] = &[
     custom("move-tab-left", "Move Tab Left", TABS, None),
     custom("move-tab-right", "Move Tab Right", TABS, None),
     custom("always-show-tab-bar", "Always Show Tab Bar", TABS, None),
+    custom("theme-system", "Theme: System", APP, None),
+    custom("theme-dark", "Theme: Dark", APP, None),
+    custom("theme-light", "Theme: Light", APP, None),
     custom("keyboard-shortcuts", "Keyboard Shortcuts", TABS, Some("CmdOrCtrl+Slash")),
     custom("welcome-tour", "Welcome Tour", TABS, None),
     // Copy and Select All act on the terminal's own selection, which the webview cannot see.

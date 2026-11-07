@@ -22,6 +22,8 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 alacritty_terminal = "0.26"
+# Only to name the poller in the pseudo-terminal traits. Already a dependency of alacritty_terminal.
+polling = "3"
 libc = "0.2"
 
 # The platform layer's macOS services (POR-02). All of these are already dependencies of Tauri.
@@ -48,6 +50,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSGraphics",
     "NSPasteboard",
     "NSResponder",
+    "NSWindow",
     "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
