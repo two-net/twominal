@@ -112,8 +112,11 @@ export class TabBar {
         if (!this.nav.hidden) element.classList.add("entering");
       }
       element.setAttribute("aria-selected", String(tab.id === this.model.activeId));
+      // A bell rang while the tab was in the background (TERM-16); its shell has exited (TERM-14).
+      element.classList.toggle("bell", Boolean(tab.bell));
+      element.classList.toggle("exited", Boolean(tab.exited));
       element.querySelector(".title").textContent = tab.title;
-      element.title = tab.title;
+      element.title = tab.exited ? `${tab.title} (exited)` : tab.title;
       element.style.transform = "";
       this.list.append(element);
       seen.add(tab.id);

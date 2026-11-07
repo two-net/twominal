@@ -7,6 +7,7 @@ pub mod appearance;
 pub mod clipboard;
 pub mod fonts;
 pub mod fs;
+pub mod keyboard;
 pub mod manpages;
 pub mod open;
 pub mod paths;
@@ -17,7 +18,10 @@ pub use shell::{home_dir, spawn_pty, Launch, PtySpec};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{foreground_pgid, locale_identifier, process_cwd, process_name};
+pub use macos::{
+    beep, foreground_pgid, install_quit_guard, locale_identifier, process_cwd, process_group,
+    process_name, shell_pid,
+};
 
 #[cfg(not(target_os = "macos"))]
 mod fallback {
@@ -39,6 +43,23 @@ mod fallback {
     pub fn locale_identifier() -> String {
         String::new()
     }
+
+    pub fn shell_pid(child: i32) -> i32 {
+        child
+    }
+
+    pub fn process_group(_pid: i32) -> Option<i32> {
+        None
+    }
+
+    pub fn beep() {}
+
+    pub fn install_quit_guard(_allow: impl Fn() -> bool + 'static) -> bool {
+        false
+    }
 }
 #[cfg(not(target_os = "macos"))]
-pub use fallback::{foreground_pgid, locale_identifier, process_cwd, process_name};
+pub use fallback::{
+    beep, foreground_pgid, install_quit_guard, locale_identifier, process_cwd, process_group,
+    process_name, shell_pid,
+};

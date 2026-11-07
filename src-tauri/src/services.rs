@@ -1,7 +1,8 @@
 //! Commands that give the frontend the platform services it uses directly: the clipboard
-//! (SI-05), installed fonts (SI-06) and the default handler for links and files (SI-09).
+//! (SI-05), installed fonts (SI-06), the default handler for links and files (SI-09) and the
+//! alert sound (TERM-16).
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::platform;
 use crate::session::Sessions;
@@ -36,4 +37,10 @@ pub async fn open_external(
         .and_then(|id| sessions.cwd(id))
         .unwrap_or_else(|| home.clone());
     platform::open::open(&target, &cwd, &home)
+}
+
+/// Plays the system alert sound for a bell, when the user turned bell sounds on (TERM-16).
+#[tauri::command]
+pub fn bell_sound(app: AppHandle) {
+    let _ = app.run_on_main_thread(platform::beep);
 }

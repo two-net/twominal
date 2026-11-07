@@ -2,24 +2,29 @@
 //!
 //! Each session has two threads. alacritty's event loop does the PTY I/O and parsing. A worker
 //! owns everything else: it is the only thread that locks the terminal on our side, paces frames
-//! to the renderer, answers terminal queries and keeps the title up to date. Commands only send
-//! messages to the worker, so they never block on the terminal lock and keep their order.
+//! to the renderer, answers terminal queries, keeps the title up to date, and holds the
+//! selection and Find state. Commands only send messages to the worker, so they never block on
+//! the terminal lock and keep their order; the few that need an answer wait for the worker's
+//! reply.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Line, Point};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{ClipboardType, Config, Osc52, TermMode};
+use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use alacritty_terminal::Term;
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -27,7 +32,10 @@ use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::platform::{self, Launch, PtySpec};
 use crate::settings::SettingsStore;
-use crate::term_core::{self, Frame, Size};
+use crate::term_core::find::{self, FindStatus};
+use crate::term_core::links::{self, Target};
+use crate::term_core::select::{self, SelectionKind};
+use crate::term_core::{self, Frame, Size, Span};
 use crate::title::{TitleState, Titles};
 
 /// Minimum time between two frames of one session.
@@ -36,6 +44,10 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 const ACTIVE_POLL: Duration = Duration::from_millis(250);
 /// How often they are checked while the session is quiet.
 const IDLE_POLL: Duration = Duration::from_secs(1);
+/// How often Find recounts its matches while output arrives.
+const RECOUNT_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a command waits for the worker to answer.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Messages from a session to its tab.
 #[derive(Clone, Debug, Serialize)]
@@ -43,6 +55,7 @@ const IDLE_POLL: Duration = Duration::from_secs(1);
 pub enum SessionEvent {
     Frame(Frame),
     Title(Titles),
+    Bell,
     Exited { code: Option<i32> },
 }
 
@@ -53,10 +66,42 @@ type ClipboardSink = Box<dyn Fn(String) + Send>;
 enum WorkerMsg {
     Term(Event),
     Input(Vec<u8>),
+    /// Bytes for the program that are not typing, such as mouse reports: the view stays put.
+    Report(Vec<u8>),
     Paste(String),
     Resize(WindowSize),
-    Scroll(i32),
+    Scroll(Scroll),
     Visible(bool),
+    Focus(bool),
+    Select {
+        kind: SelectionKind,
+        row: usize,
+        col: usize,
+        right: bool,
+    },
+    ExtendSelection {
+        row: usize,
+        col: usize,
+        right: bool,
+    },
+    ClearSelection,
+    SelectAll,
+    Copy(Sender<Option<String>>),
+    Find {
+        query: String,
+        case_sensitive: bool,
+        reply: Sender<FindStatus>,
+    },
+    FindStep {
+        up: bool,
+        reply: Sender<FindStatus>,
+    },
+    FindClose,
+    LinkAt {
+        row: usize,
+        col: usize,
+        reply: Sender<Option<FoundLink>>,
+    },
     Close,
 }
 
@@ -76,6 +121,9 @@ struct Session {
     tx: Sender<WorkerMsg>,
     master: Arc<File>,
     cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// The first process on the terminal: `login`, or the program itself.
+    child: i32,
+    exited: Arc<AtomicBool>,
 }
 
 /// What a new session runs and how big it starts.
@@ -92,10 +140,14 @@ pub struct SpawnOptions {
 }
 
 /// The terminal's configuration. Programs may at most write the clipboard, never read it
-/// (SEC-05).
+/// (SEC-05). The cursor is a blinking block until a program asks otherwise (Appendix C).
 fn term_config(scrollback: usize, allow_clipboard_writes: bool) -> Config {
     Config {
         scrolling_history: scrollback,
+        default_cursor_style: CursorStyle {
+            shape: CursorShape::Block,
+            blinking: true,
+        },
         // kitty_keyboard stays off: 0.26 can panic when its keyboard mode stack overflows.
         kitty_keyboard: false,
         osc52: if allow_clipboard_writes {
@@ -105,6 +157,21 @@ fn term_config(scrollback: usize, allow_clipboard_writes: bool) -> Config {
         },
         ..Config::default()
     }
+}
+
+/// A link or path under the pointer, as found in the grid, before it is checked.
+struct FoundLink {
+    /// An explicit OSC 8 hyperlink, rather than text that looks like one.
+    explicit: bool,
+    text: String,
+    span: Option<Span>,
+}
+
+/// A link the user can ⌘-click: what opens, and the cells to underline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Link {
+    pub target: String,
+    pub span: Option<Span>,
 }
 
 /// All sessions of the app, keyed by an id that is never reused.
@@ -130,6 +197,7 @@ impl Sessions {
         )?;
         // Our own handle on the master side, for `tcgetpgrp`, that outlives the event loop's.
         let master = Arc::new(pty.file().try_clone()?);
+        let child = pty.child().id() as i32;
 
         let (tx, rx) = mpsc::channel();
         let listener = Listener(tx.clone());
@@ -145,6 +213,7 @@ impl Sessions {
         event_loop.spawn();
 
         let cwd = Arc::new(Mutex::new(Some(options.cwd)));
+        let exited = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             rx,
             term,
@@ -157,11 +226,14 @@ impl Sessions {
             dirty: false,
             force_full: true,
             offset: 0,
+            new_output: false,
+            find: None,
             last_frame: Instant::now() - FRAME_INTERVAL,
             next_poll: Instant::now() + ACTIVE_POLL,
             titles: TitleState::default(),
             published: None,
             exit_code: None,
+            exited: exited.clone(),
             home: platform::home_dir(),
             app_name: options.app_name,
             cwd: cwd.clone(),
@@ -176,6 +248,8 @@ impl Sessions {
             tx,
             master,
             cwd,
+            child,
+            exited,
         };
         self.sessions.lock().unwrap().insert(id, session);
         Ok(id)
@@ -186,18 +260,58 @@ impl Sessions {
         let session = sessions
             .get(&id)
             .ok_or_else(|| format!("no session {id}"))?;
-        // The worker has stopped if the shell exited; the tab is about to close anyway.
+        // The worker has stopped if the tab is closing; nothing is left to do then.
         let _ = session.tx.send(msg);
         Ok(())
+    }
+
+    /// Sends a message that carries a reply channel and waits for the worker's answer.
+    fn request<R>(&self, id: u64, msg: impl FnOnce(Sender<R>) -> WorkerMsg) -> Result<R, String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(id, msg(tx))?;
+        rx.recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| format!("session {id} did not answer"))
     }
 
     /// The working directory of the session's foreground process, or the last one known.
     pub fn cwd(&self, id: u64) -> Option<PathBuf> {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions.get(&id)?;
+        if session.exited.load(Ordering::Relaxed) {
+            return session.cwd.lock().unwrap().clone();
+        }
         platform::foreground_pgid(session.master.as_raw_fd())
             .and_then(platform::process_cwd)
             .or_else(|| session.cwd.lock().unwrap().clone())
+    }
+
+    /// The name of the program running in the session, or `None` while the shell is idle at
+    /// its prompt or has exited (TERM-13).
+    pub fn busy_program(&self, id: u64) -> Option<String> {
+        let (master, child) = {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions.get(&id)?;
+            if session.exited.load(Ordering::Relaxed) {
+                return None;
+            }
+            (session.master.clone(), session.child)
+        };
+        let foreground = platform::foreground_pgid(master.as_raw_fd())?;
+        // Before the shell takes the terminal, `login` holds it.
+        if foreground == child
+            || Some(foreground) == platform::process_group(platform::shell_pid(child))
+        {
+            return None;
+        }
+        Some(platform::process_name(foreground).unwrap_or_else(|| "a program".into()))
+    }
+
+    /// The programs running in any session, for confirming a quit.
+    pub fn busy_programs(&self) -> Vec<String> {
+        let ids: Vec<u64> = self.sessions.lock().unwrap().keys().copied().collect();
+        ids.into_iter()
+            .filter_map(|id| self.busy_program(id))
+            .collect()
     }
 
     fn close(&self, id: u64) {
@@ -219,6 +333,54 @@ impl Sessions {
     }
 }
 
+/// Find's state while the find bar is open.
+struct FindState {
+    regex: RegexSearch,
+    /// Every match, top to bottom, as of the last count.
+    matches: Vec<Match>,
+    capped: bool,
+    /// The focused match, kept in step with output, and its place in `matches`.
+    focused: Option<(Match, usize)>,
+    /// Output arrived since the matches were counted.
+    stale: bool,
+    counted: Instant,
+}
+
+impl FindState {
+    fn status(&self) -> FindStatus {
+        FindStatus {
+            index: self.focused.as_ref().map(|(_, index)| index + 1),
+            count: self.matches.len(),
+            capped: self.capped,
+        }
+    }
+
+    /// Counts the matches again and keeps the focus on the same text, or the match nearest to
+    /// where it was.
+    fn recount<T>(&mut self, term: &Term<T>) {
+        let (matches, capped) = find::all_matches(term, &mut self.regex);
+        self.focused = self.focused.take().and_then(|(old, _)| {
+            let index = matches.iter().position(|found| *found == old).or_else(|| {
+                (0..matches.len())
+                    .min_by_key(|&i| (matches[i].start().line.0 - old.start().line.0).abs())
+            })?;
+            Some((matches[index].clone(), index))
+        });
+        self.matches = matches;
+        self.capped = capped;
+        self.stale = false;
+        self.counted = Instant::now();
+    }
+
+    /// Moves the focused match up by `lines`, as output pushed its text into history.
+    fn shift(&mut self, lines: i32) {
+        if let Some((found, _)) = &mut self.focused {
+            let up = |point: &Point| Point::new(Line(point.line.0 - lines), point.column);
+            *found = up(found.start())..=up(found.end());
+        }
+    }
+}
+
 struct Worker {
     rx: Receiver<WorkerMsg>,
     term: Arc<FairMutex<Term<Listener>>>,
@@ -231,13 +393,19 @@ struct Worker {
     visible: bool,
     dirty: bool,
     force_full: bool,
-    /// Display offset of the last frame; non-zero while scrolled back.
+    /// Display offset of the last frame, or as left by our own scrolling since; non-zero while
+    /// scrolled back.
     offset: usize,
+    /// Output arrived while scrolled back (TERM-07).
+    new_output: bool,
+    find: Option<FindState>,
     last_frame: Instant,
     next_poll: Instant,
     titles: TitleState,
     published: Option<Titles>,
     exit_code: Option<i32>,
+    /// The shell has exited. The worker keeps serving the tab, which may stay open (TERM-14).
+    exited: Arc<AtomicBool>,
     home: PathBuf,
     app_name: String,
     cwd: Arc<Mutex<Option<PathBuf>>>,
@@ -263,6 +431,7 @@ impl Worker {
                 }
             }
             if self.running {
+                self.recount_if_due();
                 self.render_if_due();
                 self.poll_if_due();
             }
@@ -270,17 +439,27 @@ impl Worker {
     }
 
     fn next_deadline(&self) -> Instant {
-        if self.dirty && self.visible {
-            self.next_poll.min(self.last_frame + FRAME_INTERVAL)
+        let mut deadline = if self.exited.load(Ordering::Relaxed) {
+            Instant::now() + Duration::from_secs(3600)
         } else {
             self.next_poll
+        };
+        if self.dirty && self.visible {
+            deadline = deadline.min(self.last_frame + FRAME_INTERVAL);
         }
+        if let Some(find) = self.find.as_ref().filter(|find| find.stale) {
+            deadline = deadline.min(find.counted + RECOUNT_INTERVAL);
+        }
+        deadline
     }
 
     fn handle(&mut self, msg: WorkerMsg) {
         match msg {
             WorkerMsg::Term(event) => self.handle_term_event(event),
             WorkerMsg::Input(bytes) => self.write(bytes),
+            WorkerMsg::Report(bytes) => {
+                let _ = self.pty.send(Msg::Input(bytes.into()));
+            }
             WorkerMsg::Paste(text) => {
                 let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
                 self.write(paste_bytes(&text, bracketed));
@@ -291,20 +470,68 @@ impl Worker {
                     cols: usize::from(size.num_cols),
                     rows: usize::from(size.num_lines),
                 };
-                self.term.lock().resize(grid);
+                let mut term = self.term.lock();
+                term.resize(grid);
+                self.offset = term.grid().display_offset();
+                drop(term);
                 let _ = self.pty.send(Msg::Resize(size));
                 self.dirty = true;
             }
-            WorkerMsg::Scroll(delta) => {
-                self.term.lock().scroll_display(Scroll::Delta(delta));
-                self.dirty = true;
-            }
+            WorkerMsg::Scroll(scroll) => self.scroll(scroll),
             WorkerMsg::Visible(visible) => {
                 self.visible = visible;
                 if visible {
                     self.force_full = true;
                     self.dirty = true;
                 }
+            }
+            WorkerMsg::Focus(focused) => {
+                if let Some(report) = term_core::focus_report(&self.term.lock(), focused) {
+                    let _ = self.pty.send(Msg::Input(report.into()));
+                }
+            }
+            WorkerMsg::Select {
+                kind,
+                row,
+                col,
+                right,
+            } => {
+                select::start(&mut self.term.lock(), kind, row, col, right);
+                self.dirty = true;
+            }
+            WorkerMsg::ExtendSelection { row, col, right } => {
+                select::extend(&mut self.term.lock(), row, col, right);
+                self.dirty = true;
+            }
+            WorkerMsg::ClearSelection => {
+                select::clear(&mut self.term.lock());
+                self.dirty = true;
+            }
+            WorkerMsg::SelectAll => {
+                select::select_all(&mut self.term.lock());
+                self.dirty = true;
+            }
+            WorkerMsg::Copy(reply) => {
+                let _ = reply.send(select::text(&self.term.lock()));
+            }
+            WorkerMsg::Find {
+                query,
+                case_sensitive,
+                reply,
+            } => {
+                let status = self.find(&query, case_sensitive);
+                let _ = reply.send(status);
+            }
+            WorkerMsg::FindStep { up, reply } => {
+                let status = self.find_step(up);
+                let _ = reply.send(status);
+            }
+            WorkerMsg::FindClose => {
+                self.find = None;
+                self.dirty = true;
+            }
+            WorkerMsg::LinkAt { row, col, reply } => {
+                let _ = reply.send(self.link_at(row, col));
             }
             WorkerMsg::Close => {
                 let _ = self.pty.send(Msg::Shutdown);
@@ -318,6 +545,12 @@ impl Worker {
             Event::Wakeup => {
                 self.dirty = true;
                 self.next_poll = self.next_poll.min(Instant::now() + ACTIVE_POLL);
+                if self.offset > 0 {
+                    self.new_output = true;
+                }
+                if let Some(find) = &mut self.find {
+                    find.stale = true;
+                }
             }
             Event::Title(title) => {
                 // The owner is whoever is in the foreground right now, not at the last poll.
@@ -343,17 +576,18 @@ impl Worker {
             // Programs never read the clipboard (SEC-05). The terminal is configured not to ask,
             // and a request that got through anyway is dropped unanswered.
             Event::ClipboardLoad(..) => {}
+            Event::Bell => (self.sink)(SessionEvent::Bell),
             Event::ChildExit(status) => self.exit_code = status.code(),
             Event::Exit => {
                 if self.dirty && self.visible {
                     self.render();
                 }
+                self.exited.store(true, Ordering::Relaxed);
                 (self.sink)(SessionEvent::Exited {
                     code: self.exit_code,
                 });
-                self.running = false;
             }
-            // Colour queries (THM-06), bell (TERM-16) and the rest come later.
+            // Colour queries (THM-06) and the rest come later.
             _ => {}
         }
     }
@@ -364,10 +598,102 @@ impl Worker {
         }
         // Typing returns the view to the bottom (TERM-07).
         if self.offset > 0 {
-            self.term.lock().scroll_display(Scroll::Bottom);
-            self.dirty = true;
+            self.scroll(Scroll::Bottom);
         }
         let _ = self.pty.send(Msg::Input(bytes.into()));
+    }
+
+    /// Scrolls the view on the user's behalf.
+    fn scroll(&mut self, scroll: Scroll) {
+        let mut term = self.term.lock();
+        term.scroll_display(scroll);
+        self.offset = term.grid().display_offset();
+        if self.offset == 0 {
+            self.new_output = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Opens or updates Find, focusing the newest match at or above the bottom of the view.
+    fn find(&mut self, query: &str, case_sensitive: bool) -> FindStatus {
+        self.dirty = true;
+        let Some(mut regex) = find::regex(query, case_sensitive) else {
+            self.find = None;
+            return FindStatus::default();
+        };
+        let mut term = self.term.lock();
+        let (matches, capped) = find::all_matches(&term, &mut regex);
+        let bottom = Line(term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32);
+        let index = matches
+            .iter()
+            .rposition(|found| found.start().line <= bottom)
+            .or((!matches.is_empty()).then_some(0));
+        let focused = index.map(|index| (matches[index].clone(), index));
+        if let Some((found, _)) = &focused {
+            term.scroll_to_point(*found.start());
+        }
+        self.offset = term.grid().display_offset();
+        drop(term);
+        let state = FindState {
+            regex,
+            matches,
+            capped,
+            focused,
+            stale: false,
+            counted: Instant::now(),
+        };
+        let status = state.status();
+        self.find = Some(state);
+        status
+    }
+
+    /// Focuses the next match up (older) or down (newer), wrapping around.
+    fn find_step(&mut self, up: bool) -> FindStatus {
+        let Some(find) = &mut self.find else {
+            return FindStatus::default();
+        };
+        let mut term = self.term.lock();
+        if find.stale {
+            find.recount(&term);
+        }
+        let count = find.matches.len();
+        if count > 0 {
+            let index = match (&find.focused, up) {
+                (Some((_, index)), true) => (index + count - 1) % count,
+                (Some((_, index)), false) => (index + 1) % count,
+                (None, true) => count - 1,
+                (None, false) => 0,
+            };
+            let found = find.matches[index].clone();
+            term.scroll_to_point(if up { *found.start() } else { *found.end() });
+            find.focused = Some((found, index));
+            self.offset = term.grid().display_offset();
+            self.dirty = true;
+        }
+        find.status()
+    }
+
+    fn recount_if_due(&mut self) {
+        let Some(find) = &mut self.find else { return };
+        if find.stale && find.counted.elapsed() >= RECOUNT_INTERVAL {
+            find.recount(&self.term.lock());
+            self.dirty = true;
+        }
+    }
+
+    /// The hyperlink or the token under viewport cell `(row, col)`.
+    fn link_at(&self, row: usize, col: usize) -> Option<FoundLink> {
+        let term = self.term.lock();
+        let point = select::grid_point(&term, row, col);
+        let (explicit, found) = match links::hyperlink_at(&term, point) {
+            Some(found) => (true, found),
+            None => (false, links::token_at(&term, point)?),
+        };
+        Some(FoundLink {
+            explicit,
+            span: Span::in_view(&term, found.start, found.end, false),
+            text: found.text,
+        })
     }
 
     fn render_if_due(&mut self) {
@@ -377,7 +703,32 @@ impl Worker {
     }
 
     fn render(&mut self) {
-        let frame = term_core::frame(&mut self.term.lock(), self.force_full);
+        let mut term = self.term.lock();
+        let mut frame = term_core::frame(&mut term, self.force_full);
+        // While scrolled back, output keeps the view still by raising the display offset as it
+        // pushes lines into history. Text found earlier has moved up by as many lines.
+        let pushed = frame.offset as i32 - self.offset as i32;
+        if pushed > 0 {
+            if let Some(find) = &mut self.find {
+                find.shift(pushed);
+            }
+        }
+        if frame.offset == 0 {
+            self.new_output = false;
+        }
+        if let Some(find) = &mut self.find {
+            frame.matches = find::visible_matches(&term, &mut find.regex)
+                .iter()
+                .filter_map(|found| Span::in_view(&term, *found.start(), *found.end(), false))
+                .collect();
+            frame.focused = find
+                .focused
+                .as_ref()
+                .and_then(|(found, _)| Span::in_view(&term, *found.start(), *found.end(), false));
+            frame.find = Some(find.status());
+        }
+        drop(term);
+        frame.new_output = self.new_output;
         self.offset = frame.offset;
         self.dirty = false;
         self.force_full = false;
@@ -387,7 +738,7 @@ impl Worker {
 
     fn poll_if_due(&mut self) {
         let now = Instant::now();
-        if now < self.next_poll {
+        if now < self.next_poll || self.exited.load(Ordering::Relaxed) {
             return;
         }
         self.next_poll = now + IDLE_POLL;
@@ -438,6 +789,31 @@ fn window_size(cols: u16, rows: u16, cell_width: f64, cell_height: f64) -> Windo
     }
 }
 
+/// Decides what a found link opens. Explicit hyperlinks and URLs open as they are; a path must
+/// exist, relative to the session's directory, and opens by its absolute path.
+fn resolve_link(found: FoundLink, cwd: Option<PathBuf>) -> Option<Link> {
+    let target = if found.explicit {
+        found.text
+    } else {
+        match links::classify(&found.text)? {
+            Target::Url(url) => url,
+            Target::Path(path) => {
+                let home = platform::home_dir();
+                let path = platform::paths::expand_tilde(&path, &home);
+                let path = cwd.unwrap_or(home).join(path);
+                if !path.exists() {
+                    return None;
+                }
+                path.to_string_lossy().into_owned()
+            }
+        }
+    };
+    Some(Link {
+        target,
+        span: found.span,
+    })
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn session_spawn(
@@ -485,6 +861,16 @@ pub fn session_input(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
     sessions.send(id, WorkerMsg::Input(data.into_bytes()))
 }
 
+/// Sends a mouse report (TERM-03), as raw bytes: legacy reports are not UTF-8.
+#[tauri::command]
+pub fn session_report(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::Report(bytes))
+}
+
 #[tauri::command]
 pub fn session_paste(sessions: State<'_, Sessions>, id: u64, text: String) -> Result<(), String> {
     sessions.send(id, WorkerMsg::Paste(text))
@@ -505,9 +891,20 @@ pub fn session_resize(
     )
 }
 
+/// Scrolls the view by `delta` lines (positive is up, into history), or to the bottom.
 #[tauri::command]
-pub fn session_scroll(sessions: State<'_, Sessions>, id: u64, delta: i32) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::Scroll(delta))
+pub fn session_scroll(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    delta: i32,
+    to_bottom: Option<bool>,
+) -> Result<(), String> {
+    let scroll = if to_bottom == Some(true) {
+        Scroll::Bottom
+    } else {
+        Scroll::Delta(delta)
+    };
+    sessions.send(id, WorkerMsg::Scroll(scroll))
 }
 
 #[tauri::command]
@@ -517,6 +914,117 @@ pub fn session_set_visible(
     visible: bool,
 ) -> Result<(), String> {
     sessions.send(id, WorkerMsg::Visible(visible))
+}
+
+/// Tells a program that asked (mode 1004) that its tab gained or lost focus.
+#[tauri::command]
+pub fn session_focus(sessions: State<'_, Sessions>, id: u64, focused: bool) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::Focus(focused))
+}
+
+/// Starts a selection at a viewport cell. `right`: the pointer is in the cell's right half.
+#[tauri::command]
+pub fn session_select(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    kind: SelectionKind,
+    row: usize,
+    col: usize,
+    right: bool,
+) -> Result<(), String> {
+    sessions.send(
+        id,
+        WorkerMsg::Select {
+            kind,
+            row,
+            col,
+            right,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn session_select_extend(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    row: usize,
+    col: usize,
+    right: bool,
+) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::ExtendSelection { row, col, right })
+}
+
+#[tauri::command]
+pub fn session_select_clear(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::ClearSelection)
+}
+
+#[tauri::command]
+pub fn session_select_all(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::SelectAll)
+}
+
+/// Copies the selection as plain text. Returns whether there was anything to copy.
+#[tauri::command]
+pub async fn session_copy(sessions: State<'_, Sessions>, id: u64) -> Result<bool, String> {
+    match sessions.request(id, WorkerMsg::Copy)? {
+        Some(text) if platform::clipboard::write_text(&text) => Ok(true),
+        Some(_) => Err("Couldn’t write to the clipboard.".into()),
+        None => Ok(false),
+    }
+}
+
+/// Opens Find with `query`, or updates it as the query changes.
+#[tauri::command]
+pub async fn session_find(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    query: String,
+    case_sensitive: bool,
+) -> Result<FindStatus, String> {
+    sessions.request(id, |reply| WorkerMsg::Find {
+        query,
+        case_sensitive,
+        reply,
+    })
+}
+
+/// Focuses the next match up (older) or down (newer).
+#[tauri::command]
+pub async fn session_find_step(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    up: bool,
+) -> Result<FindStatus, String> {
+    sessions.request(id, |reply| WorkerMsg::FindStep { up, reply })
+}
+
+#[tauri::command]
+pub fn session_find_close(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::FindClose)
+}
+
+/// The link or existing file path at a viewport cell, for ⌘-hover and ⌘-click (TERM-11).
+#[tauri::command]
+pub async fn session_link_at(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    row: usize,
+    col: usize,
+) -> Result<Option<Link>, String> {
+    let Some(found) = sessions.request(id, |reply| WorkerMsg::LinkAt { row, col, reply })? else {
+        return Ok(None);
+    };
+    Ok(resolve_link(found, sessions.cwd(id)))
+}
+
+/// The program running in the session, if any, so closing it can ask first (TERM-13).
+#[tauri::command]
+pub async fn session_busy_program(
+    sessions: State<'_, Sessions>,
+    id: u64,
+) -> Result<Option<String>, String> {
+    Ok(sessions.busy_program(id))
 }
 
 #[tauri::command]
@@ -575,7 +1083,7 @@ mod tests {
                     }
                 }
                 SessionEvent::Exited { code } => return (text, code),
-                SessionEvent::Title(_) => {}
+                SessionEvent::Title(_) | SessionEvent::Bell => {}
             }
         }
     }
@@ -729,6 +1237,126 @@ mod tests {
                 size.cell_height
             ),
             (1, 1000, 1, 60)
+        );
+    }
+
+    #[test]
+    fn a_session_still_answers_after_its_shell_exits() {
+        let sessions = Sessions::default();
+        let rx = spawn(&sessions, "/bin/sh", &["-c", "printf 'kept'"]);
+        collect_until_exit(&rx);
+        sessions.send(1, WorkerMsg::SelectAll).unwrap();
+        let copied = sessions.request(1, WorkerMsg::Copy).unwrap();
+        assert_eq!(copied.as_deref(), Some("kept"));
+        assert_eq!(
+            sessions.busy_program(1),
+            None,
+            "an exited shell runs nothing"
+        );
+    }
+
+    #[test]
+    fn find_counts_matches_and_steps_between_them() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", r"printf 'Needle\nhay\nneedle\n'"],
+        );
+        collect_until_exit(&rx);
+        let find = |query: &str| {
+            let query = query.to_owned();
+            sessions
+                .request(1, |reply| WorkerMsg::Find {
+                    query,
+                    case_sensitive: false,
+                    reply,
+                })
+                .unwrap()
+        };
+        let status = find("needle");
+        assert_eq!((status.index, status.count), (Some(2), 2), "newest first");
+        let step = |up| {
+            sessions
+                .request(1, |reply| WorkerMsg::FindStep { up, reply })
+                .unwrap()
+        };
+        assert_eq!(step(true).index, Some(1));
+        assert_eq!(step(true).index, Some(2), "wraps around");
+        assert_eq!(step(false).index, Some(1));
+        assert_eq!(find("").count, 0);
+    }
+
+    /// Runs `sleep` in a shell and checks that only it counts as busy, not the idle shell.
+    fn check_busy_program(launch: Launch) {
+        let sessions = Sessions::default();
+        let rx = spawn_with(&sessions, options(launch));
+        let wait_for = |expected: Option<&str>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let busy = sessions.busy_program(1);
+                if busy.as_deref() == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "still {busy:?}, expected {expected:?}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        sessions
+            .send(1, WorkerMsg::Input(b"sleep 30\r".to_vec()))
+            .unwrap();
+        wait_for(Some("sleep"));
+        sessions
+            .send(1, WorkerMsg::Input(b"\x03".to_vec()))
+            .unwrap();
+        // Back at the prompt, the shell itself is not a running program.
+        wait_for(None);
+        sessions
+            .send(1, WorkerMsg::Input(b"exit\r".to_vec()))
+            .unwrap();
+        collect_until_exit(&rx);
+    }
+
+    #[test]
+    fn busy_program_names_the_program_in_the_foreground() {
+        check_busy_program(program("/bin/zsh", &["-f", "-i"]));
+    }
+
+    #[test]
+    fn a_login_shell_at_its_prompt_is_not_busy() {
+        // The shell runs under `login`, which belongs to root.
+        check_busy_program(Launch::LoginShell(Some(PathBuf::from("/bin/sh"))));
+    }
+
+    #[test]
+    fn links_open_urls_and_existing_paths_only() {
+        let found = |text: &str, explicit| FoundLink {
+            explicit,
+            text: text.into(),
+            span: None,
+        };
+        let dir = std::env::temp_dir().join(format!("twominal-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), b"").unwrap();
+        let target = |text: &str, explicit| {
+            resolve_link(found(text, explicit), Some(dir.clone())).map(|link| link.target)
+        };
+        assert_eq!(
+            target("https://example.com", false).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            target("src/main.rs:12:5", false),
+            Some(dir.join("src/main.rs").to_string_lossy().into_owned())
+        );
+        assert_eq!(target("src/missing.rs", false), None);
+        assert_eq!(
+            target("x-custom:thing", true).as_deref(),
+            Some("x-custom:thing"),
+            "explicit links show their real target; opening decides"
         );
     }
 }

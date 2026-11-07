@@ -81,9 +81,17 @@ const ACTIONS: &[Action] = &[
     custom("always-show-tab-bar", "Always Show Tab Bar", TABS, None),
     custom("keyboard-shortcuts", "Keyboard Shortcuts", TABS, Some("CmdOrCtrl+Slash")),
     custom("welcome-tour", "Welcome Tour", TABS, None),
-    predefined("copy", "Copy", TERMINAL, "CmdOrCtrl+C"),
+    // Copy and Select All act on the terminal's own selection, which the webview cannot see.
+    custom("copy", "Copy", TERMINAL, Some("CmdOrCtrl+C")),
     predefined("paste", "Paste", TERMINAL, "CmdOrCtrl+V"),
-    predefined("select-all", "Select All", TERMINAL, "CmdOrCtrl+A"),
+    custom("select-all", "Select All", TERMINAL, Some("CmdOrCtrl+A")),
+    custom("find", "Find…", TERMINAL, Some("CmdOrCtrl+F")),
+    custom("find-next", "Find Next", TERMINAL, Some("CmdOrCtrl+G")),
+    custom("find-previous", "Find Previous", TERMINAL, Some("CmdOrCtrl+Shift+G")),
+    // ⌘+ (⇧⌘=) zooms in too; a menu item takes one key, and = is the + key unshifted.
+    custom("zoom-in", "Bigger", TERMINAL, Some("CmdOrCtrl+Equal")),
+    custom("zoom-out", "Smaller", TERMINAL, Some("CmdOrCtrl+Minus")),
+    custom("zoom-reset", "Actual Size", TERMINAL, Some("CmdOrCtrl+0")),
     predefined("minimize", "Minimize", APP, "CmdOrCtrl+M"),
     predefined("fullscreen", "Enter Full Screen", APP, "Ctrl+CmdOrCtrl+F"),
     predefined("hide", "Hide Twominal", APP, "CmdOrCtrl+H"),
@@ -233,6 +241,7 @@ mod tests {
         assert_eq!(display("Ctrl+CmdOrCtrl+F"), "⌃⌘F");
         assert_eq!(display("CmdOrCtrl+Alt+H"), "⌥⌘H");
         assert_eq!(display("CmdOrCtrl+1"), "⌘1");
+        assert_eq!(display("CmdOrCtrl+Equal"), "⌘=");
         assert_eq!(display("Shift+Alt+KeyT"), "⌥⇧T");
     }
 

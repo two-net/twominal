@@ -22,9 +22,26 @@ const FLAG = {
 const ANY_UNDERLINE =
   FLAG.UNDERLINE | FLAG.DOUBLE_UNDERLINE | FLAG.CURLY_UNDERLINE | FLAG.DOTTED_UNDERLINE | FLAG.DASHED_UNDERLINE;
 
-export const MODE = { APP_CURSOR: 1, BRACKETED_PASTE: 1 << 1, ALT_SCREEN: 1 << 2, SHOW_CURSOR: 1 << 3 };
+export const MODE = {
+  APP_CURSOR: 1,
+  BRACKETED_PASTE: 1 << 1,
+  ALT_SCREEN: 1 << 2,
+  SHOW_CURSOR: 1 << 3,
+  APP_KEYPAD: 1 << 4,
+  FOCUS_IN_OUT: 1 << 5,
+};
 
 const CURSOR_SHAPES = ["block", "underline", "beam", "hollow"];
+
+/** Font sizes the terminal may zoom to, in points (USA-06). */
+export const FONT_SIZE = { MIN: 8, MAX: 72, DEFAULT: 13 };
+
+/** The font size after a zoom action (TERM-15): one point bigger or smaller, or the default. */
+export function zoomedFontSize(size, action) {
+  if (action === "zoom-reset") return FONT_SIZE.DEFAULT;
+  const step = action === "zoom-in" ? 1 : action === "zoom-out" ? -1 : 0;
+  return Math.max(FONT_SIZE.MIN, Math.min(FONT_SIZE.MAX, size + step));
+}
 
 /** CSS for a colour from a frame: theme variables for defaults and the 16 colours, else RGB. */
 export function cssColor(color) {
@@ -43,6 +60,41 @@ export function cssColor(color) {
 
 function rgb(r, g, b) {
   return "#" + [r, g, b].map((value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+// Characters the Terminal Core may put several of in one run, one cell each. Anything else is a
+// run of its own: one cell, or two when wide.
+const PLAIN = /^[\x20-\x7e─-▟]*$/;
+
+/** How many cells a run covers. */
+export function runCells([, text, , , flags]) {
+  if (flags & FLAG.WIDE) return 2;
+  return PLAIN.test(text) ? text.length : 1;
+}
+
+/**
+ * The rectangles of a span of cells, `[startRow, startCol, endRow, endCol, block]` with both
+ * ends included, on a grid `cols` wide. A block covers the same columns on every row; otherwise
+ * the span runs like text.
+ *
+ * @returns {{row: number, col: number, rows: number, cols: number}[]}
+ */
+export function spanRects([startRow, startCol, endRow, endCol, block], cols) {
+  if (block) {
+    const left = Math.min(startCol, endCol);
+    return [{ row: startRow, col: left, rows: endRow - startRow + 1, cols: Math.abs(endCol - startCol) + 1 }];
+  }
+  if (startRow === endRow) return [{ row: startRow, col: startCol, rows: 1, cols: endCol - startCol + 1 }];
+  const rects = [{ row: startRow, col: startCol, rows: 1, cols: cols - startCol }];
+  if (endRow - startRow > 1) rects.push({ row: startRow + 1, col: 0, rows: endRow - startRow - 1, cols });
+  rects.push({ row: endRow, col: 0, rows: 1, cols: endCol + 1 });
+  return rects;
+}
+
+/** What the exit banner says (TERM-14). `code` is null when a signal ended the shell. */
+export function exitMessage(code) {
+  if (code === null || code === undefined) return "The shell was terminated.";
+  return code === 0 ? "The shell exited." : `The shell exited with status ${code}.`;
 }
 
 /** Measures one terminal cell in the current font, rounded to device pixels vertically. */
@@ -81,18 +133,26 @@ export class TerminalView {
     this.element.className = "terminal";
     this.grid = document.createElement("div");
     this.grid.className = "grid";
+    // Selection, Find matches and the hovered link, drawn over the text.
+    this.marks = document.createElement("div");
+    this.marks.className = "marks";
     this.cursorElement = document.createElement("div");
     this.cursorElement.className = "cursor";
     this.cursorElement.hidden = true;
-    this.grid.append(this.cursorElement);
+    this.grid.append(this.marks, this.cursorElement);
     this.element.append(this.grid);
     parent.append(this.element);
 
     this.rowElements = [];
     this.rowRuns = [];
+    this.cols = 0;
     this.mode = 0;
     this.offset = 0;
     this.cursor = null;
+    this.shift = 0;
+    this.newOutput = false;
+    this.find = null;
+    this.layers = { selection: "null", matches: "[]", focused: "null", link: "null" };
   }
 
   show() {
@@ -115,10 +175,12 @@ export class TerminalView {
 
   /** Moves the content up by `rows` to make room for an overlay. Presentation only. */
   setShift(rows) {
+    this.shift = rows;
     this.grid.style.transform = rows > 0 ? `translateY(calc(${-rows} * var(--cell-h)))` : "";
   }
 
   applyFrame(frame) {
+    this.cols = frame.cols;
     this.setRowCount(frame.rows);
     const drawn = new Set();
     for (const [row, runs] of frame.lines) {
@@ -137,7 +199,36 @@ export class TerminalView {
     }
     this.mode = frame.mode;
     this.offset = frame.offset;
+    this.newOutput = frame.newOutput;
+    this.find = frame.find ?? null;
     this.placeCursor(frame.cursor);
+    this.setLayer("selection", frame.selection ? [frame.selection] : null);
+    this.setLayer("matches", frame.matches);
+    this.setLayer("focused", frame.focused ? [frame.focused] : null);
+  }
+
+  /** Underlines the link under the pointer (TERM-11), or nothing. */
+  setLink(span) {
+    this.setLayer("link", span ? [span] : null);
+  }
+
+  /** Redraws one kind of mark when its spans changed. */
+  setLayer(kind, spans) {
+    const key = JSON.stringify(spans ?? null);
+    if (this.layers[kind] === key) return;
+    this.layers[kind] = key;
+    for (const old of this.marks.querySelectorAll(`.${kind}`)) old.remove();
+    for (const span of spans ?? []) {
+      for (const rect of spanRects(span, this.cols)) {
+        const mark = document.createElement("div");
+        mark.className = `mark ${kind}`;
+        mark.style.left = `calc(${rect.col} * var(--cell-w))`;
+        mark.style.top = `calc(${rect.row} * var(--cell-h))`;
+        mark.style.width = `calc(${rect.cols} * var(--cell-w))`;
+        mark.style.height = `calc(${rect.rows} * var(--cell-h))`;
+        this.marks.append(mark);
+      }
+    }
   }
 
   setRowCount(count) {
@@ -145,7 +236,7 @@ export class TerminalView {
       const row = document.createElement("div");
       row.className = "row";
       row.style.setProperty("--row", String(this.rowElements.length));
-      this.grid.insertBefore(row, this.cursorElement);
+      this.grid.insertBefore(row, this.marks);
       this.rowElements.push(row);
       this.rowRuns.push(null);
     }
@@ -167,7 +258,7 @@ export class TerminalView {
       element.hidden = true;
       return;
     }
-    const [row, col, shape] = cursor;
+    const [row, col, shape, blink] = cursor;
     const { text, wide } = this.cellAt(row, col);
     element.hidden = false;
     element.className = `cursor ${CURSOR_SHAPES[shape] ?? "block"}`;
@@ -176,39 +267,20 @@ export class TerminalView {
     element.style.width = wide ? "calc(2 * var(--cell-w))" : "";
     // A block cursor redraws the character it covers in the cursor's text colour.
     element.textContent = shape === 0 ? text : "";
+    // Programs may ask for a steady cursor (TERM-03).
+    if (!blink) return;
     // Restart the blink whenever the cursor moves, so it is visible while typing.
     if (!previous || previous[0] !== row || previous[1] !== col) void element.offsetWidth;
     element.classList.add("blink");
   }
 
-  /**
-   * The text of `range` within this view, one line per row, or null if the range lies outside
-   * it. Rows are positioned boxes, so the browser's own text of a selection runs them together.
-   */
-  selectedText(range) {
-    if (!range.intersectsNode(this.grid)) return null;
-    const lines = [];
-    for (const row of this.rowElements) {
-      if (!range.intersectsNode(row)) continue;
-      const part = document.createRange();
-      part.selectNodeContents(row);
-      if (row.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
-      if (row.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
-      lines.push(part.toString());
-    }
-    // Dragging past the last line selects the empty rows below it; leave them out.
-    while (lines.length > 1 && lines.at(-1) === "") lines.pop();
-    return lines.join("\n");
-  }
-
   cellAt(row, col) {
-    for (const [start, text, , , flags] of this.rowRuns[row] ?? []) {
-      if (flags & FLAG.WIDE) {
-        if (col === start || col === start + 1) return { text, wide: true };
-        continue;
-      }
-      const chars = Array.from(text);
-      if (col >= start && col < start + chars.length) return { text: chars[col - start], wide: false };
+    for (const run of this.rowRuns[row] ?? []) {
+      const [start, text, , , flags] = run;
+      const cells = runCells(run);
+      if (col < start || col >= start + cells) continue;
+      if (flags & FLAG.WIDE) return { text, wide: true };
+      return { text: cells === 1 ? text : text[col - start], wide: false };
     }
     return { text: " ", wide: false };
   }
@@ -223,9 +295,20 @@ export class TerminalView {
     failure.append(title, detail);
     this.grid.replaceChildren(failure);
   }
+
+  /** Keeps the last screen and says that the shell has exited (TERM-14). */
+  showExit(message) {
+    const banner = document.createElement("div");
+    banner.className = "exit-banner";
+    banner.setAttribute("role", "status");
+    banner.textContent = message;
+    this.element.append(banner);
+    this.cursorElement.hidden = true;
+  }
 }
 
-function drawRun([col, text, fg, bg, flags, underlineColor]) {
+function drawRun(run) {
+  const [col, text, fg, bg, flags, underlineColor] = run;
   const span = document.createElement("span");
   span.textContent = text;
   span.style.left = `calc(${col} * var(--cell-w))`;
@@ -234,8 +317,7 @@ function drawRun([col, text, fg, bg, flags, underlineColor]) {
   if (fore !== FG) span.style.color = cssColor(fore);
   if (back !== BG) {
     span.style.backgroundColor = cssColor(back);
-    const cells = flags & FLAG.WIDE ? 2 : Array.from(text).length;
-    span.style.width = `calc(${cells} * var(--cell-w))`;
+    span.style.width = `calc(${runCells(run)} * var(--cell-w))`;
   }
   if (flags & FLAG.HIDDEN) span.style.color = "transparent";
 

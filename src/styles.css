@@ -12,6 +12,10 @@
   --cursor: #e8b04a;
   --cursor-text: #16181d;
   --selection: rgb(232 176 74 / 0.28);
+  --match: rgb(111 203 214 / 0.22);
+  --match-focused: rgb(111 203 214 / 0.5);
+  --link: #9cbeff;
+  --error: #f0717a;
   --dialog-bg: #1e2128;
   --shadow: rgb(0 0 0 / 0.45);
 
@@ -61,6 +65,10 @@
   --cursor: #9a6a00;
   --cursor-text: #f6f7f9;
   --selection: rgb(154 106 0 / 0.2);
+  --match: rgb(19 124 135 / 0.16);
+  --match-focused: rgb(19 124 135 / 0.38);
+  --link: #2f5fc4;
+  --error: #c4323f;
   --dialog-bg: #f6f7f9;
   --shadow: rgb(20 24 32 / 0.2);
 
@@ -210,6 +218,21 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   box-shadow: inset 0 0 0 1.5px var(--cursor);
 }
 
+/* A bell rang in a background tab (TERM-16). */
+.tab.bell .mark {
+  visibility: visible;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.tab.exited .title {
+  opacity: 0.6;
+  font-style: italic;
+}
+
 .tab .title {
   flex: 1;
   min-width: 0;
@@ -267,6 +290,27 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   background: var(--term-bg);
 }
 
+/* The visual bell (TERM-16): a brief fade, the same with reduced motion. */
+#terminal-area::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: var(--term-fg);
+  opacity: 0;
+  pointer-events: none;
+}
+
+#terminal-area.bell::after {
+  animation: bell-flash 180ms var(--ease-out);
+}
+
+@keyframes bell-flash {
+  from {
+    opacity: 0.12;
+  }
+}
+
 #views,
 #overlay-layer {
   position: absolute;
@@ -281,14 +325,13 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   pointer-events: auto;
 }
 
+/* Text is selected by the terminal itself (TERM-09), not by the webview. */
 .terminal {
   position: absolute;
   inset: 0;
   font-family: var(--mono-font);
   font-size: var(--term-font-size);
   line-height: var(--cell-h);
-  -webkit-user-select: text;
-  user-select: text;
   cursor: text;
 }
 
@@ -296,8 +339,8 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   display: none;
 }
 
-.terminal ::selection {
-  background: var(--selection);
+#terminal-area.over-link .terminal {
+  cursor: pointer;
 }
 
 .grid {
@@ -336,6 +379,36 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
 
 .d {
   opacity: 0.6;
+}
+
+/* Selection, Find matches and the link under the pointer, over the text. */
+.marks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.mark {
+  position: absolute;
+}
+
+.mark.selection {
+  background: var(--selection);
+}
+
+.mark.matches {
+  border-radius: 2px;
+  background: var(--match);
+}
+
+.mark.focused {
+  border-radius: 2px;
+  background: var(--match-focused);
+  box-shadow: 0 0 0 1px var(--ansi-6);
+}
+
+.mark.link {
+  border-bottom: 1px solid var(--link);
 }
 
 .cursor {
@@ -402,6 +475,66 @@ body.window-focused .cursor.blink {
   font-size: 14px;
 }
 
+/* The shell exited and the tab stays open (TERM-14). */
+.exit-banner {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--chrome);
+  color: var(--muted);
+  font-family: var(--ui-font);
+  font-size: 12px;
+  text-align: center;
+  animation: overlay-in 160ms var(--ease-out);
+}
+
+/* Output arrived while scrolled back (TERM-07). */
+.new-output {
+  position: absolute;
+  right: 18px;
+  bottom: 12px;
+  z-index: 3;
+  padding: 3px 11px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--cursor);
+  color: var(--cursor-text);
+  box-shadow: 0 4px 14px var(--shadow);
+  font: 600 12px var(--ui-font);
+  animation: overlay-in 160ms var(--ease-out);
+}
+
+.new-output[hidden] {
+  display: none;
+}
+
+/* The real target of the link under the pointer (SEC-06). */
+.link-target {
+  position: absolute;
+  z-index: 4;
+  max-width: min(640px, 80%);
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--dialog-bg);
+  color: var(--term-fg);
+  box-shadow: 0 4px 14px var(--shadow);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.link-target[hidden] {
+  display: none;
+}
+
 /* The input element sits at the cursor so input-method windows open there. */
 #input {
   position: absolute;
@@ -437,6 +570,76 @@ body.window-focused .cursor.blink {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   line-height: calc(var(--cell-h) - 4px);
+}
+
+/* Find (TERM-10) */
+.find-bar {
+  position: absolute;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: calc(2 * var(--cell-h) - 4px);
+  min-height: 26px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--chrome);
+  box-shadow: 0 6px 18px var(--shadow);
+  font-family: var(--ui-font);
+  font-size: 12px;
+  animation: overlay-in 140ms var(--ease-out);
+}
+
+.find-bar input {
+  width: 200px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  outline: none;
+  background: var(--term-bg);
+  color: var(--term-fg);
+  font: inherit;
+}
+
+.find-bar input:focus {
+  border-color: var(--cursor);
+}
+
+.find-bar.no-results input {
+  border-color: var(--error);
+}
+
+.find-count {
+  min-width: 72px;
+  padding: 0 6px;
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.find-bar button {
+  display: grid;
+  place-items: center;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+}
+
+.find-bar button:hover {
+  background: var(--line);
+  color: var(--term-fg);
+}
+
+.find-bar .find-case[aria-pressed="true"] {
+  background: var(--line);
+  color: var(--term-fg);
+  font-weight: 600;
 }
 
 .test-overlay {
@@ -533,6 +736,24 @@ dialog h2 {
   font-weight: 600;
 }
 
+.dialog-actions button.secondary {
+  background: transparent;
+  color: var(--term-fg);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-weight: 500;
+}
+
+/* Confirming before running programs end (TERM-13) */
+#confirm {
+  width: 400px;
+}
+
+.confirm-message {
+  margin: 8px 0 0;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
 .hint {
   flex: 1;
   margin: 0;
@@ -623,6 +844,9 @@ dialog h2 {
 
 :root[data-motion="reduced"] .tab.entering,
 :root[data-motion="reduced"] .test-overlay,
+:root[data-motion="reduced"] .find-bar,
+:root[data-motion="reduced"] .new-output,
+:root[data-motion="reduced"] .exit-banner,
 :root[data-motion="reduced"] dialog[open] {
   animation-name: fade-in;
 }

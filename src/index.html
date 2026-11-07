@@ -17,6 +17,8 @@
     <main id="terminal-area">
       <div id="views"></div>
       <div id="overlay-layer"></div>
+      <button id="new-output" class="new-output" type="button" tabindex="-1" hidden>New output ↓</button>
+      <div id="link-target" class="link-target" role="tooltip" hidden></div>
       <textarea
         id="input"
         aria-label="Terminal input"
@@ -32,6 +34,15 @@
       <div class="shortcut-groups"></div>
       <form method="dialog" class="dialog-actions">
         <button value="done">Done</button>
+      </form>
+    </dialog>
+
+    <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+      <h2 id="confirm-title" class="confirm-title"></h2>
+      <p id="confirm-message" class="confirm-message"></p>
+      <form method="dialog" class="dialog-actions">
+        <button value="cancel" class="secondary">Cancel</button>
+        <button value="confirm" autofocus>Close</button>
       </form>
     </dialog>
 

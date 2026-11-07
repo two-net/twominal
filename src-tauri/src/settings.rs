@@ -27,6 +27,15 @@ pub struct Settings {
     pub allow_clipboard_writes: bool,
     /// Shortcut overrides: action id → accelerator, `""` to unbind (SET-05).
     pub keymap: BTreeMap<String, String>,
+    /// What each Option key does (TERM-12). Default: left Meta, right Character (Q-02).
+    pub left_option_key: OptionKey,
+    pub right_option_key: OptionKey,
+    /// Close the tab when its shell exits, or keep it showing the exit status (TERM-14).
+    pub when_shell_exits: ShellExit,
+    /// Flash the terminal on a bell (TERM-16).
+    pub visual_bell: bool,
+    /// Play the system alert sound on a bell (TERM-16).
+    pub bell_sound: bool,
 }
 
 impl Default for Settings {
@@ -37,8 +46,30 @@ impl Default for Settings {
             shell: None,
             allow_clipboard_writes: true,
             keymap: BTreeMap::new(),
+            left_option_key: OptionKey::Meta,
+            right_option_key: OptionKey::Character,
+            when_shell_exits: ShellExit::Close,
+            visual_bell: true,
+            bell_sound: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OptionKey {
+    /// Types special characters and accents, as in other macOS apps.
+    Character,
+    /// Sends Alt combinations (ESC plus the key) to programs.
+    Meta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShellExit {
+    Close,
+    #[allow(dead_code)] // Chosen in the settings file (#18).
+    Keep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -187,6 +218,17 @@ mod tests {
             (light.theme, light.motion, light.contrast),
             (Theme::Light, Motion::Reduced, Contrast::Normal)
         );
+    }
+
+    #[test]
+    fn terminal_defaults_follow_appendix_c() {
+        let settings = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(settings["scrollbackLines"], 10_000);
+        assert_eq!(settings["leftOptionKey"], "meta");
+        assert_eq!(settings["rightOptionKey"], "character");
+        assert_eq!(settings["whenShellExits"], "close");
+        assert_eq!(settings["visualBell"], true);
+        assert_eq!(settings["bellSound"], false);
     }
 
     #[test]

@@ -13,8 +13,9 @@ const TILDE_KEYS = {
 };
 const SS3_KEYS = { F1: "P", F2: "Q", F3: "R", F4: "S" };
 
-// What a physical key types on a US layout, unshifted and shifted. Option-as-Meta sends these,
-// because the event's own `key` is the special character Option would type.
+// What a physical key types on a US layout, unshifted and shifted. Option-as-Meta sends the
+// layout's character, because the event's own `key` is the special character Option would type.
+// The platform supplies the user's layout; this is the fallback.
 const US_KEYS = {
   Backquote: "`~", Minus: "-_", Equal: "=+", BracketLeft: "[{", BracketRight: "]}", Backslash: "\\|",
   Semicolon: ";:", Quote: "'\"", Comma: ",<", Period: ".>", Slash: "/?", Space: "  ",
@@ -22,10 +23,22 @@ const US_KEYS = {
 const SHIFTED_DIGITS = ")!@#$%^&*(";
 
 /**
+ * Whether Option acts as Meta for this key press: some Option key that is down is set to Meta
+ * (TERM-12). `down` tracks which Option keys are held; `settings` holds each one's setting,
+ * "meta" or "character".
+ *
+ * @param {{AltLeft: boolean, AltRight: boolean}} down
+ * @param {{leftOptionKey?: string, rightOptionKey?: string}} settings
+ */
+export function optionIsMeta(down, settings) {
+  return (down.AltLeft && settings.leftOptionKey === "meta") || (down.AltRight && settings.rightOptionKey === "meta");
+}
+
+/**
  * Returns the bytes for a key press, or null to leave it to the input element (or the menu).
  *
  * @param {{key: string, code: string, ctrlKey: boolean, altKey: boolean, shiftKey: boolean, metaKey: boolean}} event
- * @param {{appCursor?: boolean, optionAsMeta?: boolean}} mode
+ * @param {{appCursor?: boolean, optionAsMeta?: boolean, layout?: Record<string, [string, string]>}} mode
  */
 export function encodeKey(event, mode = {}) {
   const { key, code, ctrlKey: ctrl, altKey: alt, shiftKey: shift, metaKey: cmd } = event;
@@ -65,7 +78,7 @@ export function encodeKey(event, mode = {}) {
     if (control !== null) return withMeta(control);
   }
   if (meta) {
-    const base = usChar(code, shift);
+    const base = mode.layout?.[code]?.[shift ? 1 : 0] ?? usChar(code, shift);
     if (base !== null) return "\x1b" + base;
   }
   return null;

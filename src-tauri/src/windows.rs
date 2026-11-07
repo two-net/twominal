@@ -1,29 +1,51 @@
-//! Windows: creation, focus tracking and per-window bootstrap data.
+//! Windows: creation, focus tracking, per-window bootstrap data, and saving and restoring them
+//! across launches (TERM-18). Quitting asks first while programs run (TERM-13).
 //!
 //! Each window is one webview with its own tab bar; native window tabbing stays off. Tabs are
 //! owned by the window's frontend, sessions by `Sessions`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, EventTarget, Manager, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 
 use crate::keymap::{self, Binding};
+use crate::platform::keyboard::LayoutMap;
 use crate::session::Sessions;
 use crate::settings::{Appearance, Settings, SettingsStore};
-use crate::state::StateStore;
+use crate::state::{SavedWindow, StateStore, WindowFrame};
+
+/// The tabs a new window opens with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Restore {
+    /// Each tab's working directory, in order.
+    pub tabs: Vec<PathBuf>,
+    pub active: usize,
+}
 
 #[derive(Default)]
 pub struct Windows {
     next: AtomicU32,
     /// The window focused last. Kept after it loses focus to a panel, like macOS's main window.
     focused: Mutex<Option<String>>,
-    /// Where each new window's first tab starts.
-    initial_cwd: Mutex<HashMap<String, PathBuf>>,
+    /// The tabs each new window starts with, until its page asks for them.
+    restore: Mutex<HashMap<String, Restore>>,
+    /// Each window's tabs as its frontend last reported them: session ids and the active index.
+    tabs: Mutex<HashMap<String, (Vec<u64>, usize)>>,
+    /// The current keyboard layout, for Option-as-Meta (TERM-12).
+    keyboard: Mutex<LayoutMap>,
+    /// The user confirmed quitting with programs running.
+    quit_confirmed: AtomicBool,
+    /// The windows were saved for this quit.
+    saved: AtomicBool,
 }
 
 impl Windows {
@@ -40,33 +62,78 @@ impl Windows {
         if focused.as_deref() == Some(label) {
             *focused = None;
         }
-        self.initial_cwd.lock().unwrap().remove(label);
+        self.restore.lock().unwrap().remove(label);
+        self.tabs.lock().unwrap().remove(label);
+    }
+
+    pub fn set_keyboard_layout(&self, layout: LayoutMap) {
+        *self.keyboard.lock().unwrap() = layout;
     }
 }
 
 /// Opens a window whose first tab starts in `cwd`, or in the home directory.
 pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindow> {
+    let restore = cwd.map(|cwd| Restore {
+        tabs: vec![cwd],
+        active: 0,
+    });
+    open_with(app, restore, None)
+}
+
+/// Reopens a window saved at the last quit.
+pub fn reopen(app: &AppHandle, saved: SavedWindow) -> tauri::Result<WebviewWindow> {
+    let frame = saved.frame.filter(|frame| on_screen(app, frame));
+    let restore = (!saved.tabs.is_empty()).then(|| Restore {
+        active: saved.active.min(saved.tabs.len() - 1),
+        tabs: saved.tabs,
+    });
+    open_with(app, restore, frame)
+}
+
+fn open_with(
+    app: &AppHandle,
+    restore: Option<Restore>,
+    frame: Option<WindowFrame>,
+) -> tauri::Result<WebviewWindow> {
     let windows = app.state::<Windows>();
     let label = format!("win-{}", windows.next.fetch_add(1, Ordering::Relaxed) + 1);
-    if let Some(cwd) = cwd {
+    if let Some(restore) = restore {
         windows
-            .initial_cwd
+            .restore
             .lock()
             .unwrap()
-            .insert(label.clone(), cwd);
+            .insert(label.clone(), restore);
     }
     // The page starts in the current appearance; `appearance-changed` keeps it there.
     let appearance = app.state::<SettingsStore>().appearance();
-    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .initialization_script(appearance.init_script())
         .background_color(background(appearance))
         .title(&app.package_info().name)
         .inner_size(800.0, 600.0)
-        .min_inner_size(360.0, 200.0)
-        .build()?;
+        .min_inner_size(360.0, 200.0);
+    if let Some(frame) = frame {
+        builder = builder
+            .position(frame.x, frame.y)
+            .inner_size(frame.width.max(360.0), frame.height.max(200.0));
+    }
+    let window = builder.build()?;
     // A new window becomes key; its focus event can arrive before it is registered.
     windows.set_focused(&label);
     Ok(window)
+}
+
+/// Whether a saved window's top-left corner is on a connected display, so it can be reached.
+fn on_screen(app: &AppHandle, frame: &WindowFrame) -> bool {
+    app.available_monitors().is_ok_and(|monitors| {
+        monitors.iter().any(|monitor| {
+            let scale = monitor.scale_factor();
+            let position = monitor.position().to_logical::<f64>(scale);
+            let size = monitor.size().to_logical::<f64>(scale);
+            (position.x..position.x + size.width).contains(&frame.x)
+                && (position.y..position.y + size.height).contains(&frame.y)
+        })
+    })
 }
 
 /// Repaints every window's background in the effective theme. macOS draws the title bar in the
@@ -98,13 +165,98 @@ pub fn menu_target(app: &AppHandle) -> Option<String> {
         })
 }
 
+/// Saves the open windows, their tabs' directories and their frames for the next launch
+/// (TERM-18). Windows closed before quitting are not reopened. Runs once per quit.
+pub fn save_for_relaunch(app: &AppHandle) {
+    let windows = app.state::<Windows>();
+    if windows.saved.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let sessions = app.state::<Sessions>();
+    let focused = windows.focused();
+    let mut saved: Vec<(bool, u32, SavedWindow)> = Vec::new();
+    for (label, (ids, active)) in windows.tabs.lock().unwrap().iter() {
+        let Some(window) = app.get_webview_window(label) else {
+            continue;
+        };
+        let mut tabs = Vec::new();
+        let mut active_tab = 0;
+        for (index, &id) in ids.iter().enumerate() {
+            if let Some(cwd) = sessions.cwd(id) {
+                if index == *active {
+                    active_tab = tabs.len();
+                }
+                tabs.push(cwd);
+            }
+        }
+        if tabs.is_empty() {
+            continue;
+        }
+        let number = label
+            .strip_prefix("win-")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let frontmost = focused.as_deref() == Some(label.as_str());
+        saved.push((
+            frontmost,
+            number,
+            SavedWindow {
+                tabs,
+                active: active_tab,
+                frame: window_frame(&window),
+            },
+        ));
+    }
+    // Reopened in this order, so the window that was in front ends up in front again.
+    saved.sort_by_key(|(frontmost, number, _)| (*frontmost, *number));
+    let saved = saved.into_iter().map(|(_, _, window)| window).collect();
+    if let Err(err) = app.state::<StateStore>().save_windows(saved) {
+        eprintln!("Couldn’t save the open windows: {err}");
+    }
+}
+
+fn window_frame(window: &WebviewWindow) -> Option<WindowFrame> {
+    let scale = window.scale_factor().ok()?;
+    let position = window.outer_position().ok()?.to_logical::<f64>(scale);
+    let size = window.inner_size().ok()?.to_logical::<f64>(scale);
+    Some(WindowFrame {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    })
+}
+
+/// Decides whether the app may quit now (TERM-13). With programs running it asks in the front
+/// window instead, which quits through `app_quit` once confirmed.
+pub fn allow_quit(app: &AppHandle) -> bool {
+    let windows = app.state::<Windows>();
+    if !windows.quit_confirmed.load(Ordering::SeqCst) {
+        let busy = app.state::<Sessions>().busy_programs();
+        if !busy.is_empty() {
+            if let Some(label) = menu_target(app) {
+                // A quit from the Dock may come while another app is in front.
+                if let Some(window) = app.get_webview_window(&label) {
+                    let _ = window.set_focus();
+                }
+                let _ = app.emit_to(EventTarget::webview_window(label), "confirm-quit", busy);
+                return false;
+            }
+        }
+    }
+    save_for_relaunch(app);
+    true
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInit {
-    initial_cwd: Option<PathBuf>,
+    /// The tabs to open, or `None` for one tab in the home directory.
+    restore: Option<Restore>,
     settings: Settings,
     appearance: Appearance,
     keymap: Vec<Binding>,
+    keyboard_layout: LayoutMap,
     tour_pending: bool,
     debug: bool,
 }
@@ -119,8 +271,9 @@ pub fn window_init(
 ) -> WindowInit {
     let settings = store.get();
     WindowInit {
-        initial_cwd: windows.initial_cwd.lock().unwrap().remove(window.label()),
+        restore: windows.restore.lock().unwrap().remove(window.label()),
         keymap: keymap::bindings(&settings.keymap),
+        keyboard_layout: windows.keyboard.lock().unwrap().clone(),
         settings,
         appearance: store.appearance(),
         tour_pending: state.take_tour_pending(),
@@ -137,4 +290,27 @@ pub async fn window_open(
 ) -> Result<(), String> {
     let cwd = cwd_from.and_then(|id| sessions.cwd(id));
     open(&app, cwd).map(drop).map_err(|err| err.to_string())
+}
+
+/// Records a window's tabs, in order, for restoring after a relaunch.
+#[tauri::command]
+pub fn window_tabs_changed(
+    window: WebviewWindow,
+    windows: State<'_, Windows>,
+    sessions: Vec<u64>,
+    active: usize,
+) {
+    windows
+        .tabs
+        .lock()
+        .unwrap()
+        .insert(window.label().to_owned(), (sessions, active));
+}
+
+/// Quits after the user confirmed it with programs running.
+#[tauri::command]
+pub fn app_quit(app: AppHandle, windows: State<'_, Windows>) {
+    windows.quit_confirmed.store(true, Ordering::SeqCst);
+    save_for_relaunch(&app);
+    app.exit(0);
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { encodeKey } from "../../src/js/keys.js";
+import { encodeKey, optionIsMeta } from "../../src/js/keys.js";
 
 const key = (key, code = key, mods = {}) => ({
   key,
@@ -51,6 +51,31 @@ test("Option is Meta only when the mode says so", () => {
   assert.equal(encodeKey(optionB, { optionAsMeta: false }), null, "types ∫ through the input element");
   assert.equal(encodeKey(key("¯", "Period", { altKey: true, shiftKey: true }), { optionAsMeta: true }), "\x1b>");
   assert.equal(encodeKey(key("Backspace", "Backspace", { altKey: true }), { optionAsMeta: true }), "\x1b\x7f");
+});
+
+test("Meta sends the character of the user's own keyboard layout", () => {
+  // On Dvorak, the key in the US "B" position types "x".
+  const dvorak = { KeyB: ["x", "X"], Period: ["v", "V"] };
+  assert.equal(encodeKey(key("≈", "KeyB", { altKey: true }), { optionAsMeta: true, layout: dvorak }), "\x1bx");
+  assert.equal(
+    encodeKey(key("◊", "Period", { altKey: true, shiftKey: true }), { optionAsMeta: true, layout: dvorak }),
+    "\x1bV",
+  );
+  assert.equal(
+    encodeKey(key("∂", "KeyD", { altKey: true }), { optionAsMeta: true, layout: dvorak }),
+    "\x1bd",
+    "keys missing from the layout fall back to US positions",
+  );
+});
+
+test("each Option key is Meta or Character by its own setting", () => {
+  const defaults = { leftOptionKey: "meta", rightOptionKey: "character" };
+  assert.equal(optionIsMeta({ AltLeft: true, AltRight: false }, defaults), true);
+  assert.equal(optionIsMeta({ AltLeft: false, AltRight: true }, defaults), false);
+  assert.equal(optionIsMeta({ AltLeft: false, AltRight: false }, defaults), false);
+  const swapped = { leftOptionKey: "character", rightOptionKey: "meta" };
+  assert.equal(optionIsMeta({ AltLeft: true, AltRight: false }, swapped), false);
+  assert.equal(optionIsMeta({ AltLeft: false, AltRight: true }, swapped), true);
 });
 
 test("printable text and ⌘ shortcuts are left alone", () => {

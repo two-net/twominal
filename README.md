@@ -33,11 +33,11 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `serde`, `serde_json` | Data sent to the frontend and the app state file. |
 | `alacritty_terminal` | Terminal Core: escape-sequence parser, grid, scrollback, reflow and damage tracking, plus the pseudo-terminal and its I/O loop. |
 | `libc` | macOS process queries for window titles (foreground process, its name and directory), and the account's login shell. Already a dependency of Tauri. |
-| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, the clipboard, the user's locale, and opening links and files. Already dependencies of Tauri. |
+| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, the clipboard, the user's locale, opening links and files, the alert sound, and asking before quitting while programs run. Already dependencies of Tauri. |
 | `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
 
-Gzipped manual pages are read with the system's `gzip` rather than a decompression crate.
+Gzipped manual pages are read with the system's `gzip` rather than a decompression crate. The keyboard layout, which Option-as-Meta needs, is read from the Carbon framework directly rather than through a crate.
 
 ## Files
 

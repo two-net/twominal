@@ -1,10 +1,15 @@
-//! macOS process queries for window titles (UI-03), and the user's locale (SI-02).
+//! macOS process queries for window titles (UI-03) and close confirmations (TERM-13), the
+//! user's locale (SI-02), the system beep (TERM-16) and the quit guard (TERM-13).
 
+use std::cell::RefCell;
 use std::ffi::{c_void, CStr};
 use std::mem;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 
+use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+use objc2::{sel, MainThreadMarker};
+use objc2_app_kit::NSApplication;
 use objc2_foundation::NSLocale;
 
 /// The user's language and region as a locale identifier, e.g. `en_GB` or `zh-Hans_CN`.
@@ -33,11 +38,25 @@ fn name_of(pid: i32) -> Option<String> {
     let mut buf = [0u8; 256];
     let len = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
     if len <= 0 {
-        return None;
+        // Processes of other users, such as `login` and `sudo`, which run as root, refuse their
+        // name; their executable's path is still readable.
+        return executable_name(pid);
     }
     let name = String::from_utf8_lossy(&buf[..len as usize]);
     // Login shells run as `-zsh`.
     Some(name.trim_start_matches('-').to_owned()).filter(|name| !name.is_empty())
+}
+
+/// The file name of `pid`'s executable.
+fn executable_name(pid: i32) -> Option<String> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len =
+        unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&buf[..len as usize]).into_owned());
+    Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
 fn cwd_of(pid: i32) -> Option<PathBuf> {
@@ -62,19 +81,106 @@ fn cwd_of(pid: i32) -> Option<PathBuf> {
 }
 
 fn group_member(pgid: i32) -> Option<i32> {
-    let mut pids = [0 as libc::pid_t; 16];
-    let bytes = unsafe {
-        libc::proc_listpgrppids(
-            pgid,
-            pids.as_mut_ptr().cast::<c_void>(),
-            mem::size_of_val(&pids) as libc::c_int,
-        )
+    list_pids(|buffer, size| unsafe { libc::proc_listpgrppids(pgid, buffer, size) })
+        .into_iter()
+        .find(|&pid| pid != pgid)
+}
+
+/// The direct children of `pid`.
+fn child_pids(pid: i32) -> Vec<i32> {
+    list_pids(|buffer, size| unsafe { libc::proc_listchildpids(pid, buffer, size) })
+}
+
+/// Runs a libproc listing into a zeroed buffer and returns the pids it wrote. The listings
+/// disagree on whether they return a count or a byte size, so the buffer itself is read.
+fn list_pids(list: impl FnOnce(*mut c_void, libc::c_int) -> libc::c_int) -> Vec<i32> {
+    let mut pids = [0 as libc::pid_t; 64];
+    let result = list(
+        pids.as_mut_ptr().cast::<c_void>(),
+        mem::size_of_val(&pids) as libc::c_int,
+    );
+    if result < 0 {
+        return Vec::new();
+    }
+    pids.into_iter().filter(|&pid| pid > 0).collect()
+}
+
+/// The shell under a terminal's first process. macOS starts it through `login`, which runs the
+/// shell as its child; anything else is the shell itself.
+pub fn shell_pid(child: i32) -> i32 {
+    if name_of(child).as_deref() == Some("login") {
+        child_pids(child).into_iter().min().unwrap_or(child)
+    } else {
+        child
+    }
+}
+
+/// The process group of `pid`.
+pub fn process_group(pid: i32) -> Option<i32> {
+    let pgid = unsafe { libc::getpgid(pid) };
+    (pgid > 0).then_some(pgid)
+}
+
+/// Plays the system alert sound.
+pub fn beep() {
+    objc2_app_kit::NSBeep();
+}
+
+thread_local! {
+    /// Decides whether the app may quit. Main thread only, like AppKit's delegate calls.
+    static QUIT_GUARD: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
+}
+
+/// `-[NSApplicationDelegate applicationShouldTerminate:]`.
+extern "C-unwind" fn should_terminate(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _sender: *mut AnyObject,
+) -> usize {
+    const TERMINATE_CANCEL: usize = 0;
+    const TERMINATE_NOW: usize = 1;
+    let quit = QUIT_GUARD.with(|guard| guard.borrow().as_ref().is_none_or(|allow| allow()));
+    if quit {
+        TERMINATE_NOW
+    } else {
+        TERMINATE_CANCEL
+    }
+}
+
+/// Asks `allow` before the app quits by any route: the Quit menu item, the Dock, or logging
+/// out. When it returns false the quit is cancelled; the caller quits later by other means, such
+/// as `AppHandle::exit`, which does not ask again.
+///
+/// The windowing library's app delegate does not implement `applicationShouldTerminate:`, so
+/// the method is added to its class. Returns false if that was not possible.
+/// Must be called on the main thread, after the windowing library set up the app; elsewhere it
+/// does nothing and returns false.
+pub fn install_quit_guard(allow: impl Fn() -> bool + 'static) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
     };
-    let count = usize::try_from(bytes).ok()? / mem::size_of::<libc::pid_t>();
-    pids[..count.min(pids.len())]
-        .iter()
-        .copied()
-        .find(|&pid| pid > 0 && pid != pgid)
+    QUIT_GUARD.with(|guard| *guard.borrow_mut() = Some(Box::new(allow)));
+    let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else {
+        return false;
+    };
+    let object: &AnyObject = (*delegate).as_ref();
+    let class: *const AnyClass = object.class();
+    // SAFETY: the function has the signature of the selector, described by the type encoding
+    // (`NSUInteger` result, receiver, selector, sender). Adding a method fails, rather than
+    // replacing anything, if the class already has one.
+    unsafe {
+        let imp: Imp = mem::transmute::<
+            extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+            Imp,
+        >(should_terminate);
+        objc2::ffi::class_addMethod(
+            class.cast_mut(),
+            sel!(applicationShouldTerminate:),
+            imp,
+            c"Q@:@".as_ptr(),
+        )
+        .as_bool()
+    }
 }
 
 #[cfg(test)]
@@ -89,7 +195,33 @@ mod tests {
     }
 
     #[test]
+    fn processes_of_other_users_have_names() {
+        // launchd runs as root, like `login` above every shell.
+        assert_eq!(process_name(1).as_deref(), Some("launchd"));
+    }
+
+    #[test]
     fn unknown_process_has_no_name() {
         assert_eq!(process_name(i32::MAX), None);
+    }
+
+    #[test]
+    fn lists_children_and_groups() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let own = std::process::id() as i32;
+        assert!(child_pids(own).contains(&pid), "{:?}", child_pids(own));
+        assert_eq!(
+            process_group(pid),
+            process_group(own),
+            "children share the group"
+        );
+        assert!(group_member(process_group(own).unwrap()).is_some());
+        assert_eq!(shell_pid(pid), pid, "only login has a shell under it");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createActionRouter } from "../../src/js/actions.js";
-import { sheetGroups } from "../../src/js/dialogs.js";
+import { runningMessage, sheetGroups } from "../../src/js/dialogs.js";
+import { fieldKeyAction, statusText } from "../../src/js/find-bar.js";
 import { indicatorItems } from "../../src/js/indicators.js";
-import { cssColor } from "../../src/js/terminal-view.js";
+import { cssColor, exitMessage, runCells, spanRects, zoomedFontSize } from "../../src/js/terminal-view.js";
 
 test("indicators appear only for reported states", () => {
   assert.deepEqual(indicatorItems({ vimMode: null, private: false, scl: null }), []);
@@ -64,4 +65,65 @@ test("colours map to theme variables, the 256-colour palette and RGB", () => {
   assert.equal(cssColor(196), "#ff0000");
   assert.equal(cssColor(244), "#808080");
   assert.equal(cssColor(0x1000000 | 0x0a0b0c), "#0a0b0c");
+});
+
+test("runs cover one cell per plain character, else one cell or two when wide", () => {
+  assert.equal(runCells([0, "ls -la", -1, -2, 0, -1]), 6);
+  assert.equal(runCells([0, "──│", -1, -2, 0, -1]), 3);
+  assert.equal(runCells([0, "e\u0301", -1, -2, 0, -1]), 1, "a combining mark takes no cell");
+  assert.equal(runCells([0, "→", -1, -2, 0, -1]), 1);
+  assert.equal(runCells([0, "中", -1, -2, 1 << 11, -1]), 2);
+});
+
+test("spans become rectangles: text runs line by line, blocks stay square", () => {
+  assert.deepEqual(spanRects([2, 3, 2, 5, false], 80), [{ row: 2, col: 3, rows: 1, cols: 3 }]);
+  assert.deepEqual(spanRects([1, 70, 4, 9, false], 80), [
+    { row: 1, col: 70, rows: 1, cols: 10 },
+    { row: 2, col: 0, rows: 2, cols: 80 },
+    { row: 4, col: 0, rows: 1, cols: 10 },
+  ]);
+  assert.deepEqual(spanRects([1, 70, 2, 9, false], 80).length, 2, "no middle when the rows touch");
+  assert.deepEqual(spanRects([1, 9, 4, 3, true], 80), [{ row: 1, col: 3, rows: 4, cols: 7 }]);
+});
+
+test("zoom steps by a point between 8 and 72", () => {
+  assert.equal(zoomedFontSize(13, "zoom-in"), 14);
+  assert.equal(zoomedFontSize(13, "zoom-out"), 12);
+  assert.equal(zoomedFontSize(30, "zoom-reset"), 13);
+  assert.equal(zoomedFontSize(72, "zoom-in"), 72);
+  assert.equal(zoomedFontSize(8, "zoom-out"), 8);
+});
+
+test("the exit banner gives the status, or says a signal ended the shell", () => {
+  assert.equal(exitMessage(0), "The shell exited.");
+  assert.equal(exitMessage(127), "The shell exited with status 127.");
+  assert.equal(exitMessage(null), "The shell was terminated.");
+});
+
+test("find shows where it stands", () => {
+  assert.equal(statusText(null, ""), "");
+  assert.equal(statusText({ index: null, count: 0, capped: false }, "x"), "No results");
+  assert.equal(statusText({ index: 3, count: 17, capped: false }, "x"), "3 of 17");
+  assert.equal(statusText({ index: 1, count: 10000, capped: true }, "x"), "1 of 10,000+");
+  assert.equal(statusText({ index: null, count: 4, capped: false }, "x"), "4 matches");
+});
+
+test("in the find field, return goes up to older output and shift-return down", () => {
+  assert.equal(fieldKeyAction({ key: "Enter", shiftKey: false }), "up");
+  assert.equal(fieldKeyAction({ key: "Enter", shiftKey: true }), "down");
+  assert.equal(fieldKeyAction({ key: "Escape", shiftKey: false }), "close");
+  assert.equal(fieldKeyAction({ key: "a", shiftKey: false }), null);
+  assert.equal(fieldKeyAction({ key: "Enter", shiftKey: false, isComposing: true }), null);
+});
+
+test("confirmations name the running programs", () => {
+  assert.equal(runningMessage(["vim"], "tab"), "“vim” is still running. Closing the tab will end it.");
+  assert.equal(
+    runningMessage(["vim", "npm", "vim"], "window"),
+    "“vim” and “npm” are still running. Closing the window will end them.",
+  );
+  assert.equal(
+    runningMessage(["a", "b", "c", "d", "e"], "quit"),
+    "“a”, “b” and 3 more programs are still running. Quitting Twominal will end them.",
+  );
 });

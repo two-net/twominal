@@ -1,33 +1,46 @@
 // App and UI for one window: tabs, input routing, titles, overlays and dialogs.
+//
+// Every input event has one destination, decided here (SRS §6). Keys go to an open dialog or the
+// find bar when it has focus, else to the active tab's program. The mouse opens links with ⌘,
+// goes to a program that tracks the mouse, or selects text.
 
 import { createActionRouter } from "./actions.js";
 import { applyAppearance } from "./appearance.js";
-import { openDialog, openShortcutsSheet } from "./dialogs.js";
+import { confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
+import { FindBar } from "./find-bar.js";
 import { Indicators } from "./indicators.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
-import { encodeKey } from "./keys.js";
+import { encodeKey, optionIsMeta } from "./keys.js";
+import { BUTTON, MOUSE, cellAt, encodeMouse, selectionKind, tracksMouse, wantsReport } from "./mouse.js";
 import { OverlayHost } from "./overlays.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
-import { MODE, TerminalView, fitGrid, measureCell } from "./terminal-view.js";
+import { FONT_SIZE, MODE, TerminalView, exitMessage, fitGrid, measureCell, zoomedFontSize } from "./terminal-view.js";
 
 const appWindow = currentWindow();
 const init = await invoke("window_init");
 let settings = init.settings;
+let keyboardLayout = init.keyboardLayout;
 applyAppearance(document.documentElement, init.appearance);
 
 const area = document.getElementById("terminal-area");
 const views = document.getElementById("views");
 const input = document.getElementById("input");
+const newOutputButton = document.getElementById("new-output");
+const linkTarget = document.getElementById("link-target");
 const shortcutsDialog = document.getElementById("shortcuts");
 const tourDialog = document.getElementById("tour");
+const confirmElement = document.getElementById("confirm");
 
-const cell = measureCell(views);
+// Per window (TERM-15).
+let fontSize = FONT_SIZE.DEFAULT;
+let cell = measureCell(views);
 let grid = fitGrid(views, cell);
+let windowFocused = document.hasFocus();
 
 const tabs = new TabModel();
 const tabBar = new TabBar(document.getElementById("tabbar"), tabs, {
   onSelect: (id) => activate(id),
-  onClose: (id) => closeTab(id),
+  onClose: (id) => requestCloseTab(id),
   onNew: () => runAction("new-tab"),
   onMove: (id, index) => moveTab(id, index),
 });
@@ -36,9 +49,29 @@ const overlays = new OverlayHost(document.getElementById("overlay-layer"), {
   setShift: (rows) => tabs.active?.view.setShift(rows),
 });
 const indicators = new Indicators(overlays);
+const findBar = new FindBar({
+  search: (query, caseSensitive) => withSession((id) => invoke("session_find", { id, query, caseSensitive })),
+  step: (up) => withSession((id) => invoke("session_find_step", { id, up })),
+  show: (element) => overlays.show("find", element, { anchor: "top", height: 2 }),
+  hide: () => overlays.hide("find"),
+  closed: () => {
+    withSession((id) => invoke("session_find_close", { id }));
+    input.focus();
+  },
+});
 
 let resolveFirstFrame;
 const firstFrame = new Promise((resolve) => (resolveFirstFrame = resolve));
+
+/** Calls the active tab's session, if it has one; failures resolve to null. */
+function withSession(call) {
+  const id = tabs.active?.session;
+  if (!id) return Promise.resolve(null);
+  return call(id).catch((error) => {
+    console.warn(error);
+    return null;
+  });
+}
 
 // Tabs and sessions
 
@@ -76,7 +109,9 @@ async function openTab({ cwd = null, cwdFrom = null } = {}) {
     return;
   }
   if (tabs.activeId !== tab.id) invoke("session_set_visible", { id: tab.session, visible: false });
+  else reportFocus(tab, windowFocused);
   if (grid !== asked) resizeSession(tab);
+  reportTabs();
 }
 
 function onSessionEvent(tab, event) {
@@ -86,6 +121,8 @@ function onSessionEvent(tab, event) {
       if (tab === tabs.active) {
         overlays.layout();
         placeInput();
+        showNewOutput();
+        if (findBar.isOpen && event.find) findBar.setStatus(event.find);
       }
       resolveFirstFrame();
       break;
@@ -95,8 +132,17 @@ function onSessionEvent(tab, event) {
       tabBar.render();
       if (tab === tabs.active) appWindow.setTitle(event.window);
       break;
+    case "bell":
+      ring(tab);
+      break;
     case "exited":
-      closeTab(tab.id);
+      if (settings.whenShellExits === "keep") {
+        tab.exited = true;
+        tab.view.showExit(exitMessage(event.code));
+        tabBar.render();
+      } else {
+        closeTab(tab.id);
+      }
       break;
   }
 }
@@ -106,19 +152,32 @@ function showActive(previous = null) {
   const tab = tabs.active;
   if (previous && previous !== tab) {
     previous.view.hide();
-    if (previous.session) invoke("session_set_visible", { id: previous.session, visible: false });
+    previous.view.setLink(null);
+    if (previous.session) {
+      invoke("session_set_visible", { id: previous.session, visible: false });
+      if (windowFocused) reportFocus(previous, false);
+      if (findBar.isOpen) invoke("session_find_close", { id: previous.session });
+    }
   }
   if (tab) {
     tab.view.show();
-    if (tab.session && previous !== tab) invoke("session_set_visible", { id: tab.session, visible: true });
+    tab.bell = false;
+    if (tab.session && previous !== tab) {
+      invoke("session_set_visible", { id: tab.session, visible: true });
+      if (windowFocused) reportFocus(tab, true);
+      if (findBar.isOpen) findBar.search();
+    }
     appWindow.setTitle(tab.windowTitle);
     indicators.render(tab.indicators);
     overlays.layout();
     placeInput();
   }
+  clearLink();
+  showNewOutput();
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
   tabBar.render();
-  input.focus();
+  reportTabs();
+  if (!findBar.hasFocus()) input.focus();
 }
 
 function activate(id) {
@@ -132,7 +191,25 @@ function cycleTab(delta) {
 }
 
 function moveTab(id, index) {
-  if (tabs.move(id, index)) tabBar.render({ flip: true });
+  if (!tabs.move(id, index)) return;
+  tabBar.render({ flip: true });
+  reportTabs();
+}
+
+/** Closes a tab, first asking if a program other than the idle shell runs in it (TERM-13). */
+async function requestCloseTab(id) {
+  const tab = tabs.get(id);
+  if (!tab) return;
+  const program = await busyProgram(tab);
+  if (program) {
+    const confirmed = await confirmDialog(confirmElement, {
+      title: "Close this tab?",
+      message: runningMessage([program], "tab"),
+      confirm: "Close",
+    });
+    if (!confirmed) return;
+  }
+  closeTab(id);
 }
 
 function closeTab(id) {
@@ -143,10 +220,46 @@ function closeTab(id) {
   tab.view.destroy();
   if (tab.session) invoke("session_close", { id: tab.session });
   if (tabs.count === 0) {
-    appWindow.close();
+    // Already confirmed, or nothing ran: close without asking again.
+    appWindow.destroy();
     return;
   }
   showActive(wasActive ? null : previous);
+}
+
+function busyProgram(tab) {
+  if (!tab.session || tab.exited) return Promise.resolve(null);
+  return invoke("session_busy_program", { id: tab.session }).catch(() => null);
+}
+
+// Closing the window by any means asks first while programs run (TERM-13).
+appWindow.onCloseRequested(async (event) => {
+  const programs = (await Promise.all(tabs.tabs.map(busyProgram))).filter(Boolean);
+  if (programs.length === 0) return;
+  const confirmed = await confirmDialog(confirmElement, {
+    title: "Close this window?",
+    message: runningMessage(programs, "window"),
+    confirm: "Close",
+  });
+  if (!confirmed) event.preventDefault();
+});
+
+listenHere("confirm-quit", async (event) => {
+  const confirmed = await confirmDialog(confirmElement, {
+    title: "Quit Twominal?",
+    message: runningMessage(event.payload, "quit"),
+    confirm: "Quit",
+  });
+  if (confirmed) invoke("app_quit");
+});
+
+/** Tells the backend this window's tabs, so they reopen after a relaunch (TERM-18). */
+function reportTabs() {
+  const live = tabs.tabs.filter((tab) => tab.session);
+  invoke("window_tabs_changed", {
+    sessions: live.map((tab) => tab.session),
+    active: Math.max(0, live.indexOf(tabs.active)),
+  });
 }
 
 function resizeSession(tab) {
@@ -160,19 +273,77 @@ function resizeSession(tab) {
   });
 }
 
-let resizeTimer;
+/** Fits the grid to the window and tells every session its new size (TERM-08). */
+function refit() {
+  const next = fitGrid(views, cell);
+  if (next.cols === grid.cols && next.rows === grid.rows) return;
+  grid = next;
+  tabs.tabs.forEach(resizeSession);
+  overlays.layout();
+  placeInput();
+}
+
+// Reported once per frame while the window is being resized, so programs redraw as it changes.
+let resizeFrame = 0;
 new ResizeObserver(() => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => {
-    const next = fitGrid(views, cell);
-    if (next.cols === grid.cols && next.rows === grid.rows) return;
-    grid = next;
-    tabs.tabs.forEach(resizeSession);
-    overlays.layout();
-  }, 40);
+  resizeFrame ||= requestAnimationFrame(() => {
+    resizeFrame = 0;
+    refit();
+  });
 }).observe(views);
 
-// Input: every key goes to the active tab's session; ⌘ shortcuts go to the menu.
+/** Zooms this window's text (TERM-15). */
+function zoom(action) {
+  const size = zoomedFontSize(fontSize, action);
+  if (size === fontSize) return;
+  fontSize = size;
+  document.documentElement.style.setProperty("--term-font-size", `${size}px`);
+  cell = measureCell(views);
+  // The cells changed size even if their number did not.
+  grid = { cols: 0, rows: 0 };
+  refit();
+}
+
+// Scrollback (TERM-07): a view scrolled back stays put while output arrives, and says so.
+
+function showNewOutput() {
+  newOutputButton.hidden = !tabs.active?.view.newOutput;
+}
+
+newOutputButton.addEventListener("click", () => {
+  withSession((id) => invoke("session_scroll", { id, delta: 0, toBottom: true }));
+  input.focus();
+});
+
+// The bell (TERM-16): a brief flash, a mark on a background tab, and optionally a sound.
+
+function ring(tab) {
+  const now = performance.now();
+  if (now - (tab.lastBell ?? -Infinity) < 100) return;
+  tab.lastBell = now;
+  if (settings.bellSound) invoke("bell_sound");
+  if (!settings.visualBell) return;
+  if (tab === tabs.active) {
+    area.classList.remove("bell");
+    void area.offsetWidth;
+    area.classList.add("bell");
+  } else {
+    tab.bell = true;
+    tabBar.render();
+  }
+}
+
+area.addEventListener("animationend", (event) => {
+  if (event.animationName === "bell-flash") area.classList.remove("bell");
+});
+
+// Focus reporting (TERM-03): programs that ask learn when their tab gains or loses focus.
+
+function reportFocus(tab, focused) {
+  if (tab?.session && !tab.exited) invoke("session_focus", { id: tab.session, focused });
+}
+
+// Keyboard: every key goes to the active tab's session; ⌘ shortcuts go to the menu.
 
 /** Puts the input element at the cursor, so input-method windows open there. */
 function placeInput() {
@@ -183,23 +354,33 @@ function placeInput() {
 }
 
 function send(data) {
-  const session = tabs.active?.session;
-  if (session && data) invoke("session_input", { id: session, data });
+  const tab = tabs.active;
+  if (tab?.session && !tab.exited && data) invoke("session_input", { id: tab.session, data });
 }
 
-// Left Option is Meta and right Option types characters, the TERM-12 default.
+// Which Option keys are down; each is Meta or Character by its setting (TERM-12).
 const optionDown = { AltLeft: false, AltRight: false };
+let metaDown = false;
 
 input.addEventListener("keydown", onKeydown);
 
 /** Sends special keys to the session. Text arrives through the input element instead. */
 function onKeydown(event) {
   if (event.code in optionDown) optionDown[event.code] = true;
-  if (event.isComposing || event.keyCode === 229) return;
+  const optionAsMeta = optionIsMeta(optionDown, settings);
+  if (event.isComposing || event.keyCode === 229) {
+    // Input methods and dead keys compose text. With Option as Meta, a dead key (⌥E, ⌥U, …) has
+    // already begun composing an accent when its keydown arrives: drop that and send Meta.
+    if (composing) composeKeydowns++;
+    const deadKeyAsMeta = optionAsMeta && event.altKey && !event.metaKey && composeKeydowns <= 1;
+    if (!deadKeyAsMeta) return;
+    cancelComposition();
+  }
   const view = tabs.active?.view;
   const bytes = encodeKey(event, {
     appCursor: Boolean(view && view.mode & MODE.APP_CURSOR),
-    optionAsMeta: optionDown.AltLeft && !optionDown.AltRight,
+    optionAsMeta,
+    layout: keyboardLayout,
   });
   if (bytes === null) return;
   event.preventDefault();
@@ -211,14 +392,30 @@ input.addEventListener("keyup", (event) => {
 });
 
 let composing = false;
-input.addEventListener("compositionstart", () => (composing = true));
+// Keys pressed since the composition began; the first one began it.
+let composeKeydowns = 0;
+let discarding = false;
+input.addEventListener("compositionstart", () => {
+  composing = true;
+  composeKeydowns = 0;
+});
 input.addEventListener("compositionend", () => {
   composing = false;
-  flushInput();
+  if (!discarding) flushInput();
 });
 input.addEventListener("input", (event) => {
-  if (!composing && !event.isComposing) flushInput();
+  if (!discarding && !composing && !event.isComposing) flushInput();
 });
+
+/** Ends the composition in progress without sending its text. */
+function cancelComposition() {
+  discarding = true;
+  input.blur();
+  input.focus();
+  input.value = "";
+  composing = false;
+  discarding = false;
+}
 
 function flushInput() {
   const text = input.value;
@@ -226,31 +423,31 @@ function flushInput() {
   send(text);
 }
 
-// Copying puts plain text on the clipboard, without the terminal's colours and fonts (SI-05).
-document.addEventListener("copy", (event) => {
-  const selection = window.getSelection();
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
-  const range = selection.getRangeAt(0);
-  const text = tabs.active?.view.selectedText(range) ?? selection.toString();
-  if (!text) return;
-  event.preventDefault();
-  invoke("clipboard_write_text", { text });
-});
-
 input.addEventListener("paste", (event) => {
   event.preventDefault();
   const text = event.clipboardData?.getData("text/plain");
-  const session = tabs.active?.session;
-  if (text && session) invoke("session_paste", { id: session, text });
+  const tab = tabs.active;
+  if (text && tab?.session && !tab.exited) invoke("session_paste", { id: tab.session, text });
 });
 
-// Keys typed while the terminal text is selected still reach the shell, and so does ⌘V. Other ⌘
-// shortcuts leave focus alone: moving it would drop the selection before Copy sees it.
+// Keys typed while focus is elsewhere in the window still reach the shell, and so does ⌘V.
 document.addEventListener(
   "keydown",
   (event) => {
+    if (event.key === "Meta") {
+      metaDown = true;
+      if (pointer.inside) hoverLink(pointerCell());
+    }
+    // ⌘+ zooms in like ⌘=, which is the menu's shortcut. With ⌘ held, WebKit may report the
+    // unshifted key, so the physical key counts too.
+    const plus = event.key === "+" || (event.code === "Equal" && event.shiftKey);
+    if (event.metaKey && !event.ctrlKey && !event.altKey && plus) {
+      event.preventDefault();
+      zoom("zoom-in");
+      return;
+    }
     if (event.metaKey && event.key.toLowerCase() !== "v") return;
-    if (document.activeElement === input || document.querySelector("dialog[open]")) return;
+    if (document.activeElement === input || findBar.hasFocus() || document.querySelector("dialog[open]")) return;
     input.focus();
     // This event was already aimed elsewhere, so the input's own handler won't see it. Text still
     // lands in the input, now focused; special keys such as ⌃U or ↩ are sent from here.
@@ -259,11 +456,157 @@ document.addEventListener(
   { capture: true },
 );
 
-area.addEventListener("mouseup", () => {
-  if (window.getSelection()?.isCollapsed !== false) input.focus();
+document.addEventListener("keyup", (event) => {
+  if (event.key === "Meta") {
+    metaDown = false;
+    clearLink();
+  }
 });
 
+// Copy and Select All act on the terminal's selection, or on the find field when it has focus.
+
+function copy() {
+  const field = document.activeElement;
+  if (field instanceof HTMLInputElement) {
+    const text = field.value.slice(field.selectionStart ?? 0, field.selectionEnd ?? 0);
+    if (text) invoke("clipboard_write_text", { text });
+    return;
+  }
+  withSession((id) => invoke("session_copy", { id }));
+}
+
+function selectAll() {
+  const field = document.activeElement;
+  if (field instanceof HTMLInputElement) field.select();
+  else withSession((id) => invoke("session_select_all", { id }));
+}
+
+// Mouse (TERM-09, TERM-03, TERM-11)
+
+/** The last pointer position, for showing a link when ⌘ goes down without a move. */
+const pointer = { x: 0, y: 0, inside: false };
+/** The button held down over the terminal: reporting to the program, or selecting. */
+let drag = null;
+let lastMotion = null;
 let wheelLines = 0;
+
+function cellFromPoint(x, y) {
+  const rect = views.getBoundingClientRect();
+  return cellAt(x - rect.left, y - rect.top, { cell, grid, shift: tabs.active?.view.shift ?? 0 });
+}
+
+function pointerCell() {
+  return cellFromPoint(pointer.x, pointer.y);
+}
+
+const cellKey = (at) => `${at.row}:${at.col}:${at.right}`;
+
+/** Sends a mouse report to the active tab's program. */
+function report(action, button, at, event) {
+  const tab = tabs.active;
+  if (!tab?.session || tab.exited) return;
+  const modifiers = { shift: event.shiftKey, alt: event.altKey, ctrl: event.ctrlKey };
+  const bytes = encodeMouse({ action, button, row: at.row, col: at.col, ...modifiers }, tab.view.mode);
+  if (bytes) invoke("session_report", { id: tab.session, bytes });
+}
+
+area.addEventListener("mousedown", (event) => {
+  if (event.target.closest("#overlay-layer > *, .new-output")) return;
+  const tab = tabs.active;
+  if (!tab?.session) return;
+  event.preventDefault();
+  input.focus();
+  const at = cellFromPoint(event.clientX, event.clientY);
+
+  if (event.metaKey) {
+    if (event.button === 0) openLinkAt(at);
+    return;
+  }
+  // ⇧ bypasses a program that tracks the mouse, so text can still be selected.
+  const tracking = tracksMouse(tab.view.mode);
+  if (tracking && !event.shiftKey) {
+    if (event.button > 2) return;
+    report("press", event.button, at, event);
+    drag = { tab, reporting: true, button: event.button, last: cellKey(at) };
+    return;
+  }
+  if (event.button !== 0) return;
+  const id = tab.session;
+  if (event.shiftKey && !tracking && event.detail === 1) {
+    invoke("session_select_extend", { id, row: at.row, col: at.col, right: at.right });
+  } else {
+    const kind = selectionKind(event.detail, event.altKey);
+    invoke("session_select", { id, kind, row: at.row, col: at.col, right: at.right });
+  }
+  drag = { tab, reporting: false, at, last: cellKey(at), scroll: 0, timer: 0 };
+});
+
+document.addEventListener("mousemove", (event) => {
+  const rect = views.getBoundingClientRect();
+  pointer.x = event.clientX;
+  pointer.y = event.clientY;
+  pointer.inside =
+    event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom;
+  if (drag) {
+    dragTo(cellFromPoint(event.clientX, event.clientY), event);
+    return;
+  }
+  const tab = tabs.active;
+  if (!tab?.session || !pointer.inside || event.target.closest?.("#overlay-layer > *")) {
+    clearLink();
+    return;
+  }
+  const at = cellFromPoint(event.clientX, event.clientY);
+  // ⌘ may have gone down while another window had focus.
+  metaDown = event.metaKey;
+  if (event.metaKey) hoverLink(at);
+  else clearLink();
+  if (!event.shiftKey && wantsReport("move", tab.view.mode, false) && cellKey(at) !== lastMotion) {
+    lastMotion = cellKey(at);
+    report("move", BUTTON.NONE, at, event);
+  }
+});
+
+function dragTo(at, event) {
+  if (drag.reporting) {
+    if (cellKey(at) !== drag.last && wantsReport("move", drag.tab.view.mode, true)) {
+      drag.last = cellKey(at);
+      report("move", drag.button, at, event);
+    }
+    return;
+  }
+  drag.at = at;
+  if (cellKey(at) !== drag.last) {
+    drag.last = cellKey(at);
+    invoke("session_select_extend", { id: drag.tab.session, row: at.row, col: at.col, right: at.right });
+  }
+  // Dragging past the top or bottom scrolls and keeps selecting.
+  dragScroll(at.above ? 1 : at.below ? -1 : 0);
+}
+
+function dragScroll(direction) {
+  if (direction === drag.scroll) return;
+  clearInterval(drag.timer);
+  drag.scroll = direction;
+  if (!direction) return;
+  const current = drag;
+  current.timer = setInterval(() => {
+    const id = current.tab.session;
+    const row = direction > 0 ? 0 : grid.rows - 1;
+    invoke("session_scroll", { id, delta: direction });
+    invoke("session_select_extend", { id, row, col: current.at.col, right: current.at.right });
+  }, 50);
+}
+
+document.addEventListener("mouseup", (event) => {
+  if (!drag) return;
+  if (drag.reporting) report("release", drag.button, cellFromPoint(event.clientX, event.clientY), event);
+  clearInterval(drag.timer);
+  drag = null;
+});
+
+area.addEventListener("contextmenu", (event) => event.preventDefault());
+
 area.addEventListener(
   "wheel",
   (event) => {
@@ -274,10 +617,15 @@ area.addEventListener(
     const lines = Math.trunc(wheelLines);
     if (lines === 0) return;
     wheelLines -= lines;
-    if (tab.view.mode & MODE.ALT_SCREEN) {
-      // Full-screen programs such as less and Vim scroll with arrow keys.
+    const mode = tab.view.mode;
+    if (tracksMouse(mode) && !event.shiftKey) {
+      const at = cellFromPoint(event.clientX, event.clientY);
+      const button = lines < 0 ? BUTTON.WHEEL_UP : BUTTON.WHEEL_DOWN;
+      for (let i = 0; i < Math.abs(lines); i++) report("wheel", button, at, event);
+    } else if (mode & MODE.ALT_SCREEN && mode & MOUSE.ALTERNATE_SCROLL) {
+      // Full-screen programs such as less scroll with arrow keys.
       const key = lines < 0 ? "ArrowUp" : "ArrowDown";
-      send(encodeKey({ key, code: key }, { appCursor: Boolean(tab.view.mode & MODE.APP_CURSOR) }).repeat(Math.abs(lines)));
+      send(encodeKey({ key, code: key }, { appCursor: Boolean(mode & MODE.APP_CURSOR) }).repeat(Math.abs(lines)));
     } else {
       invoke("session_scroll", { id: tab.session, delta: -lines });
     }
@@ -285,28 +633,128 @@ area.addEventListener(
   { passive: false },
 );
 
+// Links (TERM-11, SEC-06): with ⌘ held, the link under the pointer is underlined and its real
+// target shown; ⌘-click opens it, only once it has been shown.
+
+const hover = { key: null, link: null, pending: false, next: null };
+
+function spanContains([startRow, startCol, endRow, endCol], { row, col }) {
+  if (row < startRow || row > endRow) return false;
+  if (row === startRow && col < startCol) return false;
+  return !(row === endRow && col > endCol);
+}
+
+function hoverLink(at) {
+  if (hover.link?.span && spanContains(hover.link.span, at)) return;
+  const key = `${at.row}:${at.col}`;
+  if (key === hover.key) return;
+  hover.key = key;
+  if (hover.pending) hover.next = at;
+  else lookUpLink(at);
+}
+
+async function lookUpLink(at) {
+  const tab = tabs.active;
+  if (!tab?.session) return;
+  hover.pending = true;
+  const link = await invoke("session_link_at", { id: tab.session, row: at.row, col: at.col }).catch(() => null);
+  hover.pending = false;
+  if (hover.next) {
+    const next = hover.next;
+    hover.next = null;
+    lookUpLink(next);
+    return;
+  }
+  if (!metaDown || tab !== tabs.active) return;
+  showLink(tab, link);
+}
+
+function showLink(tab, link) {
+  hover.link = link;
+  tab.view.setLink(link?.span ?? null);
+  area.classList.toggle("over-link", Boolean(link));
+  if (!link) {
+    linkTarget.hidden = true;
+    return;
+  }
+  showTooltip(link.target);
+}
+
+function showTooltip(text) {
+  linkTarget.textContent = text;
+  linkTarget.hidden = false;
+  const areaRect = area.getBoundingClientRect();
+  const width = linkTarget.offsetWidth;
+  const height = linkTarget.offsetHeight;
+  let left = pointer.x - areaRect.left + 12;
+  let top = pointer.y - areaRect.top + 18;
+  if (left + width > areaRect.width - 4) left = Math.max(4, areaRect.width - width - 4);
+  if (top + height > areaRect.height - 4) top = pointer.y - areaRect.top - height - 8;
+  linkTarget.style.left = `${left}px`;
+  linkTarget.style.top = `${Math.max(4, top)}px`;
+}
+
+function clearLink() {
+  hover.key = null;
+  hover.next = null;
+  if (!hover.link && linkTarget.hidden) return;
+  hover.link = null;
+  tabs.active?.view.setLink(null);
+  area.classList.remove("over-link");
+  linkTarget.hidden = true;
+}
+
+function openLinkAt(at) {
+  const tab = tabs.active;
+  const link = hover.link;
+  if (!link?.span || !spanContains(link.span, at)) {
+    // Not shown yet: show it first (SEC-06).
+    hoverLink(at);
+    return;
+  }
+  invoke("open_external", { target: link.target, cwdFrom: tab.session }).catch((error) => showTooltip(String(error)));
+}
+
 function setWindowFocused(focused) {
+  windowFocused = focused;
   document.body.classList.toggle("window-focused", focused);
-  if (!focused) optionDown.AltLeft = optionDown.AltRight = false;
+  if (!focused) {
+    optionDown.AltLeft = optionDown.AltRight = false;
+    metaDown = false;
+    clearLink();
+  }
+  reportFocus(tabs.active, focused);
 }
 window.addEventListener("focus", () => setWindowFocused(true));
 window.addEventListener("blur", () => setWindowFocused(false));
-setWindowFocused(document.hasFocus());
+setWindowFocused(windowFocused);
 
-for (const dialog of [shortcutsDialog, tourDialog]) dialog.addEventListener("close", () => input.focus());
+for (const dialog of [shortcutsDialog, tourDialog, confirmElement]) {
+  dialog.addEventListener("close", () => {
+    if (!findBar.hasFocus()) input.focus();
+  });
+}
 
 // Actions
 
 const runAction = createActionRouter({
   "new-tab": () => openTab({ cwdFrom: tabs.active?.session ?? null }),
   "new-window": () => invoke("window_open", { cwdFrom: tabs.active?.session ?? null }),
-  "close-tab": () => tabs.active && closeTab(tabs.activeId),
+  "close-tab": () => tabs.active && requestCloseTab(tabs.activeId),
   "close-window": () => appWindow.close(),
   "prev-tab": () => cycleTab(-1),
   "next-tab": () => cycleTab(1),
   selectTab: (index) => tabs.tabs[index] && activate(tabs.tabs[index].id),
   "move-tab-left": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) - 1),
   "move-tab-right": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) + 1),
+  copy: () => copy(),
+  "select-all": () => selectAll(),
+  find: () => findBar.open(),
+  "find-next": () => findBar.step(false),
+  "find-previous": () => findBar.step(true),
+  "zoom-in": () => zoom("zoom-in"),
+  "zoom-out": () => zoom("zoom-out"),
+  "zoom-reset": () => zoom("zoom-reset"),
   "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, init.keymap),
   "welcome-tour": () => openDialog(tourDialog),
   "show-test-overlay": () => toggleTestOverlay(),
@@ -314,6 +762,7 @@ const runAction = createActionRouter({
 
 listenHere("menu-action", (event) => runAction(event.payload));
 listenAll("appearance-changed", (event) => applyAppearance(document.documentElement, event.payload));
+listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
 listenAll("settings-changed", (event) => {
   settings = event.payload;
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
@@ -350,9 +799,12 @@ function toggleTestOverlay() {
   overlays.show("test", list, { anchor: "below", height: TEST_ITEMS.length + 1 });
 }
 
-// Start
+// Start: the tabs of this window from the last quit (TERM-18), or one tab (TERM-01).
 
-openTab({ cwd: init.initialCwd });
+const restore = init.restore ?? { tabs: [null], active: 0 };
+for (const cwd of restore.tabs) openTab({ cwd });
+const first = tabs.tabs[restore.active];
+if (first) activate(first.id);
 
 // Shown after the splash screen once it exists (SPL); until then, after the first frame.
 if (init.tourPending) {

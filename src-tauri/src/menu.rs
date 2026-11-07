@@ -72,10 +72,17 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .item(&item("close-window")?)
         .build()?;
 
+    let find = SubmenuBuilder::new(app, "Find")
+        .item(&item("find")?)
+        .item(&item("find-next")?)
+        .item(&item("find-previous")?)
+        .build()?;
     let edit = SubmenuBuilder::new(app, "Edit")
-        .copy()
+        .item(&item("copy")?)
         .paste()
-        .select_all()
+        .item(&item("select-all")?)
+        .separator()
+        .item(&find)
         .build()?;
 
     let always_show_tab_bar = CheckMenuItemBuilder::with_id(
@@ -85,6 +92,10 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     .checked(settings.always_show_tab_bar)
     .build(app)?;
     let mut view = SubmenuBuilder::new(app, "View")
+        .item(&item("zoom-in")?)
+        .item(&item("zoom-out")?)
+        .item(&item("zoom-reset")?)
+        .separator()
         .item(&always_show_tab_bar)
         .separator()
         .fullscreen();

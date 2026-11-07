@@ -1,4 +1,5 @@
-//! App state that is not a setting, such as whether the welcome tour was shown (UI-07).
+//! App state that is not a setting: whether the welcome tour was shown (UI-07), and the windows
+//! to reopen after a relaunch (TERM-18).
 
 use std::fs;
 use std::io;
@@ -14,10 +15,32 @@ use crate::platform::fs::write_private_atomic;
 /// Bump when the tour's content changes enough to show it again.
 pub const TOUR_VERSION: u32 = 1;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppState {
     pub tour_version_seen: u32,
+    /// The windows open when the app last quit, frontmost last.
+    pub windows: Vec<SavedWindow>,
+}
+
+/// A window to reopen: its tabs' working directories and where it was.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SavedWindow {
+    /// Each tab's working directory, in tab order.
+    pub tabs: Vec<PathBuf>,
+    /// The index of the active tab.
+    pub active: usize,
+    pub frame: Option<WindowFrame>,
+}
+
+/// A window's position and inner size, in logical points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 pub struct StateStore {
@@ -51,6 +74,18 @@ impl StateStore {
     pub fn mark_tour_seen(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.tour_version_seen = TOUR_VERSION;
+        self.save(&state)
+    }
+
+    /// The windows saved at the last quit.
+    pub fn saved_windows(&self) -> Vec<SavedWindow> {
+        self.state.lock().unwrap().windows.clone()
+    }
+
+    /// Records the windows open as the app quits.
+    pub fn save_windows(&self, windows: Vec<SavedWindow>) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.windows = windows;
         self.save(&state)
     }
 
@@ -95,6 +130,37 @@ mod tests {
             |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn saved_windows_survive_a_relaunch() {
+        let path = temp_path("windows");
+        let windows = vec![SavedWindow {
+            tabs: vec!["/tmp".into(), "/Users/me/src".into()],
+            active: 1,
+            frame: Some(WindowFrame {
+                x: 10.0,
+                y: 20.0,
+                width: 800.0,
+                height: 600.0,
+            }),
+        }];
+        let store = StateStore::load(path.clone());
+        store.mark_tour_seen().unwrap();
+        store.save_windows(windows.clone()).unwrap();
+        let reloaded = StateStore::load(path);
+        assert_eq!(reloaded.saved_windows(), windows);
+        assert!(!reloaded.take_tour_pending(), "other state is kept");
+    }
+
+    #[test]
+    fn state_from_before_saved_windows_still_loads() {
+        let path = temp_path("old");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, br#"{"tourVersionSeen": 1}"#).unwrap();
+        let store = StateStore::load(path);
+        assert!(store.saved_windows().is_empty());
+        assert!(!store.take_tour_pending());
     }
 
     #[test]
