@@ -2,6 +2,24 @@
 //
 // Until the smart command line exists, the line being edited is the cursor row.
 
+import { FADE_IN, FADE_OUT, MOTION, play, whenFinished } from "./motion.js";
+
+/** Overlays drop in and lift out; with reduced motion they only fade (ANI-01, ANI-05). */
+const OVERLAY_IN = {
+  full: [
+    { opacity: 0, transform: "translateY(-4px)" },
+    { opacity: 1, transform: "none" },
+  ],
+  reduced: FADE_IN,
+};
+const OVERLAY_OUT = {
+  full: [
+    { opacity: 1, transform: "none" },
+    { opacity: 0, transform: "translateY(-4px)" },
+  ],
+  reduced: FADE_OUT,
+};
+
 /**
  * Places an overlay `height` rows tall on a view `rows` rows tall.
  *
@@ -49,8 +67,9 @@ function clamp(value, min, max) {
 }
 
 /**
- * Mounts overlays over the terminal and keeps them placed as the cursor moves.
- * Shifting is presentation only: the terminal view is moved, never the grid itself.
+ * Mounts overlays over the terminal and keeps them placed as the cursor moves. Each one, such as
+ * the find bar, the indicators, the completion menu and history search, animates as it opens
+ * and closes. Shifting is presentation only: the terminal view is moved, never the grid itself.
  */
 export class OverlayHost {
   /**
@@ -61,22 +80,59 @@ export class OverlayHost {
     this.layer = layer;
     this.view = view;
     this.overlays = new Map();
+    /** Elements of closed overlays, fading out, and how. */
+    this.leaving = new Map();
   }
 
-  /** Shows `element` as overlay `id`. `height` is in rows. */
+  /**
+   * Shows `element` as overlay `id`. `height` is in rows. Showing the overlay that is already
+   * there only places it again; one still closing comes straight back.
+   */
   show(id, element, { anchor, height = 1 }) {
-    this.hide(id);
+    const current = this.overlays.get(id);
+    if (current && current.element !== element) this.hide(id);
+    const opening = current?.element !== element;
+    this.stopLeaving(element);
     this.overlays.set(id, { element, anchor, height });
-    this.layer.append(element);
+    if (opening) this.layer.append(element);
     this.layout();
+    if (opening) play(element, OVERLAY_IN, { duration: MOTION.ENTER_MS, easing: MOTION.EASE_OUT });
   }
 
+  /** Closes overlay `id` at once; its element fades out after, taking no more input. */
   hide(id) {
     const overlay = this.overlays.get(id);
     if (!overlay) return;
-    overlay.element.remove();
     this.overlays.delete(id);
     this.layout();
+    this.leave(overlay.element);
+  }
+
+  leave(element) {
+    const fade = play(element, OVERLAY_OUT, { duration: MOTION.LEAVE_MS, easing: MOTION.EASE_IN, fill: "forwards" });
+    if (!fade) {
+      element.remove();
+      return;
+    }
+    element.classList.add("leaving");
+    this.leaving.set(element, fade);
+    whenFinished(fade, () => {
+      if (this.leaving.get(element) !== fade) return;
+      this.leaving.delete(element);
+      element.classList.remove("leaving");
+      element.remove();
+      // Its end state holds it invisible; drop it, since the same element may open again.
+      fade.cancel();
+    });
+  }
+
+  /** Cuts short `element` fading out, as it opens again (ANI-04). */
+  stopLeaving(element) {
+    const fade = this.leaving.get(element);
+    if (!fade) return;
+    this.leaving.delete(element);
+    fade.cancel();
+    element.classList.remove("leaving");
   }
 
   has(id) {

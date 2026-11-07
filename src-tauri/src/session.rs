@@ -66,7 +66,8 @@ const READY_AT_LATEST: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SessionEvent {
-    Frame(Frame),
+    /// Boxed: a frame is far bigger than the other events.
+    Frame(Box<Frame>),
     Title(Titles),
     Bell,
     /// The shell waits for input, once per session and never after `Exited` (SPL-03). Keys typed
@@ -89,7 +90,8 @@ enum WorkerMsg {
     Report(Vec<u8>),
     Paste(String),
     Resize(WindowSize),
-    Scroll(Scroll),
+    /// A scroll on the user's behalf, numbered by the page when it wants to see it applied.
+    Scroll(Scroll, Option<u32>),
     Visible(bool),
     Focus(bool),
     Select {
@@ -369,6 +371,7 @@ impl Sessions {
             force_full: true,
             offset: 0,
             new_output: false,
+            scroll_seq: 0,
             find: None,
             last_frame: Instant::now() - FRAME_INTERVAL,
             next_poll: Instant::now() + ACTIVE_POLL,
@@ -552,6 +555,9 @@ struct Worker {
     offset: usize,
     /// Output arrived while scrolled back (TERM-07).
     new_output: bool,
+    /// The number of the last scroll the page asked for, echoed in frames so it knows which
+    /// frame first shows it (smooth scrolling, ANI-01).
+    scroll_seq: u32,
     find: Option<FindState>,
     last_frame: Instant,
     next_poll: Instant,
@@ -689,7 +695,12 @@ impl Worker {
                 let _ = self.pty.send(Msg::Resize(size));
                 self.dirty = true;
             }
-            WorkerMsg::Scroll(scroll) => self.scroll(scroll),
+            WorkerMsg::Scroll(scroll, seq) => {
+                self.scroll(scroll);
+                if let Some(seq) = seq {
+                    self.scroll_seq = seq;
+                }
+            }
             WorkerMsg::Visible(visible) => {
                 self.visible = visible;
                 if visible {
@@ -1002,11 +1013,12 @@ impl Worker {
         }
         drop(term);
         frame.new_output = self.new_output;
+        frame.scroll_seq = self.scroll_seq;
         self.offset = frame.offset;
         self.dirty = false;
         self.force_full = false;
         self.last_frame = Instant::now();
-        (self.sink)(SessionEvent::Frame(frame));
+        (self.sink)(SessionEvent::Frame(Box::new(frame)));
     }
 
     fn poll_if_due(&mut self) {
@@ -1167,20 +1179,22 @@ pub fn session_resize(
     )
 }
 
-/// Scrolls the view by `delta` lines (positive is up, into history), or to the bottom.
+/// Scrolls the view by `delta` lines (positive is up, into history), or to the bottom. Frames
+/// echo `seq` from the first one that shows this scroll.
 #[tauri::command]
 pub fn session_scroll(
     sessions: State<'_, Sessions>,
     id: u64,
     delta: i32,
     to_bottom: Option<bool>,
+    seq: Option<u32>,
 ) -> Result<(), String> {
     let scroll = if to_bottom == Some(true) {
         Scroll::Bottom
     } else {
         Scroll::Delta(delta)
     };
-    sessions.send(id, WorkerMsg::Scroll(scroll))
+    sessions.send(id, WorkerMsg::Scroll(scroll, seq))
 }
 
 #[tauri::command]
@@ -1404,6 +1418,56 @@ mod tests {
         let (text, code) = collect_until_exit(&rx);
         assert!(text.contains("got:ping"), "frames were: {text:?}");
         assert_eq!(code, Some(0));
+    }
+
+    /// The next frame that `matches`, within 10 s.
+    fn frame_where(rx: &Receiver<SessionEvent>, matches: impl Fn(&Frame) -> bool) -> Frame {
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a matching frame should arrive")
+            {
+                SessionEvent::Frame(frame) if matches(&frame) => return *frame,
+                SessionEvent::Exited { .. } => panic!("the session exited first"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn frames_say_which_scroll_they_show() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", "seq 1 50; printf done; sleep 5"],
+        );
+        let row_text =
+            |runs: &[term_core::Run]| runs.iter().map(|run| run.1.as_str()).collect::<String>();
+        frame_where(&rx, |frame| {
+            frame
+                .lines
+                .iter()
+                .any(|row| row_text(&row.1).contains("done"))
+        });
+
+        sessions
+            .send(1, WorkerMsg::Scroll(Scroll::Delta(3), Some(7)))
+            .unwrap();
+        let frame = frame_where(&rx, |frame| frame.scroll_seq == 7);
+        assert_eq!(
+            frame.offset, 3,
+            "the frame that echoes the number shows the scroll"
+        );
+        assert!(frame.above.is_some() && frame.below.is_some());
+
+        // Scrolls the page doesn't number leave the last number alone.
+        sessions
+            .send(1, WorkerMsg::Scroll(Scroll::Bottom, None))
+            .unwrap();
+        let frame = frame_where(&rx, |frame| frame.offset == 0);
+        assert_eq!(frame.scroll_seq, 7);
+        assert_eq!(frame.below, None);
     }
 
     /// Waits for `Ready` or `Exited`; returns whether it was `Ready`, how long it took, and the

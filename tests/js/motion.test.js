@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+import { MOTION, finishFinite, keyframesFor, motionLevel, watchVisibility } from "../../src/js/motion.js";
+
+const FULL = [{ transform: "translateY(4px)" }, { transform: "none" }];
+const FADE = [{ opacity: 0 }, { opacity: 1 }];
+
+test("full motion moves, reduced only fades, off plays nothing (ANI-05)", () => {
+  assert.equal(keyframesFor("full", { full: FULL, reduced: FADE }), FULL);
+  assert.equal(keyframesFor("reduced", { full: FULL, reduced: FADE }), FADE);
+  assert.equal(keyframesFor("reduced", { full: FULL }), null, "movement with no fade to stand in");
+  assert.equal(keyframesFor("off", { full: FULL, reduced: FADE }), null);
+});
+
+test("the motion level comes from the root, full unless it says otherwise", () => {
+  assert.equal(motionLevel({ dataset: { motion: "reduced" } }), "reduced");
+  assert.equal(motionLevel({ dataset: { motion: "off" } }), "off");
+  assert.equal(motionLevel({ dataset: { motion: "full" } }), "full");
+  assert.equal(motionLevel({ dataset: {} }), "full");
+});
+
+test("every duration lasts 100–300 ms (ANI-02)", () => {
+  for (const [name, value] of Object.entries(MOTION)) {
+    if (!name.endsWith("_MS")) continue;
+    assert.ok(value >= 100 && value <= 300, `${name} = ${value}`);
+  }
+});
+
+/** A stand-in for an animation that records how it ended. */
+function fakeAnimation(iterations) {
+  return {
+    effect: { getTiming: () => ({ iterations }) },
+    finished: false,
+    finish() {
+      if (this.effect === null) throw new Error("InvalidStateError");
+      this.finished = true;
+    },
+  };
+}
+
+test("going out of sight finishes animations that end, and leaves endless ones (ANI-06)", () => {
+  const fade = fakeAnimation(1);
+  const blink = fakeAnimation(Infinity);
+  const broken = { ...fakeAnimation(1), effect: null };
+  finishFinite([fade, blink, broken]);
+  assert.equal(fade.finished, true);
+  assert.equal(blink.finished, false);
+});
+
+test("the root says while the window can't be seen", () => {
+  const listeners = [];
+  const running = fakeAnimation(1);
+  const doc = {
+    hidden: false,
+    documentElement: { dataset: {} },
+    addEventListener: (type, listener) => listeners.push([type, listener]),
+    getAnimations: () => [running],
+  };
+  watchVisibility(doc);
+  assert.equal(listeners[0][0], "visibilitychange");
+  assert.equal("hidden" in doc.documentElement.dataset, false);
+
+  doc.hidden = true;
+  listeners[0][1]();
+  assert.equal(doc.documentElement.dataset.hidden, "");
+  assert.equal(running.finished, true);
+
+  doc.hidden = false;
+  listeners[0][1]();
+  assert.equal("hidden" in doc.documentElement.dataset, false);
+});
+
+// The stylesheet's animations and transitions keep to ANI-02 too.
+
+const css = readFileSync(new URL("../../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+
+/** Splits at commas outside parentheses. */
+function splitTop(value, separator) {
+  const parts = [];
+  let depth = 0;
+  let current = "";
+  for (const char of value) {
+    if (char === "(") depth++;
+    if (char === ")") depth--;
+    if (depth === 0 && (separator === " " ? /\s/.test(char) : char === separator)) {
+      if (current.trim()) parts.push(current.trim());
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => ({
+  selector: selector.trim(),
+  declarations: body
+    .split(";")
+    .map((declaration) => declaration.split(":"))
+    .filter((parts) => parts.length >= 2)
+    .map(([property, ...value]) => [property.trim(), value.join(":").replace("!important", "").trim()]),
+}));
+
+const tokens = new Map(
+  rules.filter((rule) => rule.selector === ":root").flatMap((rule) => rule.declarations),
+);
+
+/** A time in ms, from a literal or a token that holds one, else null. */
+function timeMs(token) {
+  const name = token.match(/^var\((--[\w-]+)\)$/)?.[1];
+  const value = name ? tokens.get(name) : token;
+  const time = value?.match(/^(\d*\.?\d+)(ms|s)$/);
+  if (!time) return null;
+  return Number(time[1]) * (time[2] === "s" ? 1000 : 1);
+}
+
+test("every animation and transition in the styles lasts 100–300 ms (ANI-02)", () => {
+  let checked = 0;
+  for (const { selector, declarations } of rules) {
+    // The splash has its own timing (SPL-01), and a blink is a period, not a change.
+    if (/splash|wordmark/.test(selector)) continue;
+    for (const [property, value] of declarations) {
+      if (!/^(animation|transition)(-duration)?$/.test(property)) continue;
+      if (/cursor-blink/.test(value) || value === "none") continue;
+      for (const item of splitTop(value, ",")) {
+        const duration = splitTop(item, " ").map(timeMs).find((time) => time !== null);
+        if (duration === undefined) continue;
+        checked++;
+        // A zero duration is an instant switch, as with Animations off.
+        assert.ok(duration === 0 || (duration >= 100 && duration <= 300), `${selector} { ${property}: ${value} }`);
+      }
+    }
+  }
+  assert.ok(checked > 10, `checked ${checked} durations`);
+});
+
+test("the stylesheet's motion tokens match motion.js", () => {
+  assert.equal(timeMs("var(--motion-enter)"), MOTION.ENTER_MS);
+  assert.equal(timeMs("var(--motion-leave)"), MOTION.LEAVE_MS);
+  assert.equal(timeMs("var(--motion-morph)"), MOTION.MORPH_MS);
+  assert.equal(timeMs("var(--motion-settle)"), MOTION.SETTLE_MS);
+  assert.equal(tokens.get("--ease-out"), MOTION.EASE_OUT);
+  assert.equal(tokens.get("--ease-in"), MOTION.EASE_IN);
+});
+
+test("animations off and out of sight have rules of their own (ANI-05, ANI-06)", () => {
+  assert.ok(rules.some((rule) => rule.selector.includes(':root[data-motion="off"] *')));
+  assert.ok(rules.some((rule) => rule.selector.includes(":root[data-hidden] *")));
+});

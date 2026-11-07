@@ -7,8 +7,10 @@ import { fieldKeyAction, statusText } from "../../src/js/find-bar.js";
 import { indicatorItems } from "../../src/js/indicators.js";
 import {
   cssColor,
+  cursorScales,
   exitMessage,
   failureReason,
+  glide,
   rowText,
   runCells,
   spanRects,
@@ -168,4 +170,21 @@ test("the shell list marks the login shell and selects the shell in use", () => 
     true,
     "a shell that can't run isn't listed; the login shell is offered instead",
   );
+});
+
+test("the cursor scales into a 2 px bar or underline (ANI-01)", () => {
+  assert.deepEqual(cursorScales({ width: 8, height: 16 }), { beamX: 0.25, underlineY: 0.125 });
+  assert.deepEqual(cursorScales({ width: 0, height: 1 }), { beamX: 1, underlineY: 1 }, "never bigger than the cell");
+});
+
+test("the smooth cursor glides from its old cell, with a trail along a row (ANI-07)", () => {
+  assert.equal(glide(null, [0, 0, 0, true]), null, "nothing to glide from");
+  assert.equal(glide([2, 5, 0, true], [2, 5, 2, true]), null, "a shape change is no move");
+  assert.deepEqual(glide([2, 5, 0, true], [2, 8, 0, true]), {
+    dx: -3,
+    dy: 0,
+    trail: { row: 2, col: 5, cols: 4, toRight: true },
+  });
+  assert.deepEqual(glide([2, 8, 0, true], [2, 6, 0, true]).trail, { row: 2, col: 6, cols: 3, toRight: false });
+  assert.deepEqual(glide([1, 8, 0, true], [2, 0, 0, true]), { dx: 8, dy: -1, trail: null }, "no trail across rows");
 });

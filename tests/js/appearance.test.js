@@ -90,6 +90,21 @@ test("reduced motion switches the theme at once", () => {
   assert.equal(root.dataset.motion, "reduced");
 });
 
+test("with animations off, or out of sight, the theme switches at once", () => {
+  const root = fakeRoot();
+  const doc = fakeDocument();
+  applyAppearance(root, DARK);
+  changeAppearance(root, { ...LIGHT, motion: "off" }, doc);
+  assert.equal(doc.fades, 0);
+  assert.equal(root.dataset.theme, "light");
+  assert.equal(root.dataset.motion, "off");
+
+  doc.hidden = true;
+  changeAppearance(root, DARK, doc);
+  assert.equal(doc.fades, 0, "a hidden window doesn't cross-fade (ANI-06)");
+  assert.equal(root.dataset.theme, "dark");
+});
+
 test("only a change of look fades", () => {
   const root = fakeRoot();
   const doc = fakeDocument();

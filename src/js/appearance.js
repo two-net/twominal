@@ -6,7 +6,7 @@
 const KEYS = ["theme", "motion", "contrast"];
 
 /**
- * Sets `data-theme` ("dark" | "light"), `data-motion` ("full" | "reduced") and `data-contrast`
+ * Sets `data-theme` ("dark" | "light"), `data-motion` ("full" | "reduced" | "off") and `data-contrast`
  * ("normal" | "more") on `root`, and each colour of the theme as a custom property, e.g.
  * `--term-bg`. The backend's init script does the same before the page first draws.
  *
@@ -34,16 +34,18 @@ function changesLook(root, appearance) {
 
 /**
  * Applies a new appearance. A new look cross-fades the whole window (THM-04); with reduced
- * motion, or a webview that cannot cross-fade, it switches at once. Running programs only see
- * new colours, so nothing they draw is disturbed (THM-02).
+ * motion or animations off, in a window out of sight (ANI-06), or in a webview that cannot
+ * cross-fade, it switches at once. A cross-fade started during another cuts it short (ANI-04).
+ * Running programs only see new colours, so nothing they draw is disturbed (THM-02).
  *
  * @param {{ dataset: Record<string, string>, style: CSSStyleDeclaration }} root
  * @param {{ theme: string, motion: string, contrast: string, colors: Record<string, string> }} appearance
- * @param {{ startViewTransition?: (update: () => void) => unknown }} doc
+ * @param {{ hidden?: boolean, startViewTransition?: (update: () => void) => unknown }} doc
  */
 export function changeAppearance(root, appearance, doc) {
   const fade =
     appearance?.motion === "full" &&
+    !doc?.hidden &&
     typeof doc?.startViewTransition === "function" &&
     changesLook(root, appearance);
   if (fade) doc.startViewTransition(() => applyAppearance(root, appearance));

@@ -12,11 +12,13 @@ test("the splash stays for its entrance, then until the shell is ready, but neve
   assert.equal(full(null), SPLASH.MAX_MS, "a shell still starting gets the indicator at 2 s");
 });
 
-test("with reduced motion the splash goes as soon as the shell is ready", () => {
-  const reduced = (readyAt) => splashCloseTime({ motion: "reduced", readyAt });
-  assert.equal(reduced(120), 120);
-  assert.equal(reduced(0), 0);
-  assert.equal(reduced(null), SPLASH.MAX_MS);
+test("with reduced motion or animations off the splash goes as soon as the shell is ready", () => {
+  for (const motion of ["reduced", "off"]) {
+    const close = (readyAt) => splashCloseTime({ motion, readyAt });
+    assert.equal(close(120), 120, motion);
+    assert.equal(close(0), 0, motion);
+    assert.equal(close(null), SPLASH.MAX_MS, motion);
+  }
 });
 
 test("the splash's timings stay within the SRS limits", () => {

@@ -1,6 +1,8 @@
 // Tabs (UI-02): the window's tab list and its tab bar. The window's frontend owns its tabs;
 // each tab holds the id of its session.
 
+import { FADE_OUT, MOTION, play, whenFinished } from "./motion.js";
+
 export class TabModel {
   constructor() {
     this.tabs = [];
@@ -77,8 +79,14 @@ export function tabBarVisible(count, alwaysShow) {
   return Boolean(alwaysShow) || count > 1;
 }
 
-// Follows the effective appearance (appearance.js), not the OS directly.
-const reducedMotion = () => document.documentElement.dataset.motion === "reduced";
+/** A closed tab drops away and fades; with reduced motion it only fades (ANI-01, ANI-05). */
+const TAB_OUT = {
+  full: [
+    { opacity: 1, transform: "none" },
+    { opacity: 0, transform: "translateY(6px)" },
+  ],
+  reduced: FADE_OUT,
+};
 
 export class TabBar {
   /**
@@ -92,6 +100,9 @@ export class TabBar {
     this.model = model;
     this.handlers = handlers;
     this.elements = new Map();
+    /** Closed tabs still fading out, and the slides of tabs moving to a new place. */
+    this.ghosts = new Set();
+    this.slides = new WeakMap();
     nav.querySelector(".new-tab").addEventListener("click", () => handlers.onNew());
     this.list.addEventListener("pointerdown", (event) => this.startDrag(event));
   }
@@ -100,9 +111,18 @@ export class TabBar {
     this.nav.hidden = !visible;
   }
 
-  /** Brings the bar up to date. With `flip`, tabs that changed place slide there. */
+  /**
+   * Brings the bar up to date. New tabs fade in and closed ones fade out where they were. With
+   * `flip`, or when tabs opened or closed, tabs that changed place slide there. The model is
+   * already up to date: this only shows it, and a new render cuts short whatever the last one
+   * started (ANI-04).
+   */
   render({ flip = false } = {}) {
-    const before = flip ? this.positions() : new Map();
+    const closed = [...this.elements.keys()].filter((id) => !this.model.get(id));
+    const opened = this.model.tabs.some((tab) => !this.elements.has(tab.id));
+    // Measured only when something moves, since titles render often.
+    const before = flip || opened || closed.length > 0 ? this.positions() : null;
+    this.clearGhosts();
     const seen = new Set();
     for (const tab of this.model.tabs) {
       let element = this.elements.get(tab.id);
@@ -121,29 +141,72 @@ export class TabBar {
       this.list.append(element);
       seen.add(tab.id);
     }
-    for (const [id, element] of this.elements) {
-      if (!seen.has(id)) {
-        element.remove();
-        this.elements.delete(id);
-      }
+    for (const id of closed) {
+      this.leave(this.elements.get(id), before.get(id));
+      this.elements.delete(id);
     }
-    if (flip && !reducedMotion()) this.slideFrom(before);
+    if (before) this.slideFrom(before);
   }
 
+  /** Where each tab is drawn now, mid-slide included, relative to the list. */
   positions() {
-    return new Map([...this.elements].map(([id, element]) => [id, element.getBoundingClientRect().left]));
+    const origin = this.list.getBoundingClientRect().left;
+    return new Map(
+      [...this.elements].map(([id, element]) => {
+        const rect = element.getBoundingClientRect();
+        return [id, { left: rect.left - origin, width: rect.width }];
+      }),
+    );
   }
 
+  /** Slides tabs from where they were drawn to their new places, from wherever they are now. */
   slideFrom(before) {
-    for (const [id, left] of before) {
-      const element = this.elements.get(id);
-      const dx = element ? left - element.getBoundingClientRect().left : 0;
+    const moving = [...this.elements].filter(([id]) => before.has(id));
+    for (const [, element] of moving) this.slides.get(element)?.cancel();
+    const origin = this.list.getBoundingClientRect().left;
+    for (const [id, element] of moving) {
+      const dx = before.get(id).left - (element.getBoundingClientRect().left - origin);
       if (Math.abs(dx) < 1) continue;
-      element.animate([{ transform: `translateX(${dx}px)` }, { transform: "none" }], {
-        duration: 160,
-        easing: "cubic-bezier(0.2, 0.8, 0.2, 1)",
-      });
+      const slide = play(
+        element,
+        { full: [{ transform: `translateX(${dx}px)` }, { transform: "none" }] },
+        { duration: MOTION.ENTER_MS, easing: MOTION.EASE_OUT },
+      );
+      if (slide) this.slides.set(element, slide);
     }
+  }
+
+  /** Lets a closed tab fade out where it was, out of the way of the others. */
+  leave(element, place) {
+    if (this.nav.hidden || !place) {
+      element.remove();
+      return;
+    }
+    element.classList.remove("entering", "dragging");
+    element.classList.add("ghost");
+    element.setAttribute("aria-hidden", "true");
+    element.removeAttribute("role");
+    element.style.left = `${place.left}px`;
+    element.style.width = `${place.width}px`;
+    const fade = play(element, TAB_OUT, { duration: MOTION.LEAVE_MS, easing: MOTION.EASE_IN, fill: "forwards" });
+    if (!fade) {
+      element.remove();
+      return;
+    }
+    this.ghosts.add(element);
+    whenFinished(fade, () => {
+      this.ghosts.delete(element);
+      element.remove();
+    });
+  }
+
+  /** Removes closed tabs still fading out. */
+  clearGhosts() {
+    for (const ghost of this.ghosts) {
+      for (const animation of ghost.getAnimations()) animation.cancel();
+      ghost.remove();
+    }
+    this.ghosts.clear();
   }
 
   createTab(id) {
@@ -206,7 +269,7 @@ export class TabBar {
   dropIndex(dragged, x) {
     let index = 0;
     for (const other of this.list.children) {
-      if (other === dragged) continue;
+      if (other === dragged || other.classList.contains("ghost")) continue;
       const rect = other.getBoundingClientRect();
       if (x > rect.left + rect.width / 2) index++;
     }

@@ -12,8 +12,10 @@ import { FindBar } from "./find-bar.js";
 import { Indicators } from "./indicators.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
 import { encodeKey, holdInput, optionIsMeta } from "./keys.js";
+import { MOTION, motionLevel, watchVisibility } from "./motion.js";
 import { BUTTON, MOUSE, cellAt, encodeMouse, selectionKind, tracksMouse, wantsReport } from "./mouse.js";
 import { OverlayHost } from "./overlays.js";
+import { ScrollTracker } from "./scroll.js";
 import { Splash, splashKey } from "./splash.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
 import {
@@ -32,6 +34,8 @@ const init = await invoke("window_init");
 let settings = init.settings;
 let keyboardLayout = init.keyboardLayout;
 applyAppearance(document.documentElement, init.appearance);
+// Animations and the cursor blink pause while the window can't be seen (ANI-06).
+watchVisibility(document);
 
 // The splash screen (SPL), in the window in front at a cold start only (SPL-08). A reloaded
 // page still has the layer from the init script, so it goes at once.
@@ -127,7 +131,7 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
     title: "Twominal",
     windowTitle: "Twominal",
     session: null,
-    view: new TerminalView(views),
+    view: new TerminalView(views, { smoothCursor: () => settings.smoothCursor }),
     // Reported by Vim mode, private mode and the smart command line once they exist (UI-05).
     indicators: { vimMode: null, private: false, scl: null },
     // Where the shell starts, kept for Retry.
@@ -248,6 +252,8 @@ function onSessionEvent(tab, event) {
     case "frame":
       tab.view.applyFrame(event);
       if (tab === tabs.active) {
+        // In the same task as the frame, so a scrolled line hands over without a jump.
+        followScroll(tab, event);
         overlays.layout();
         placeInput();
         showNewOutput();
@@ -296,6 +302,7 @@ function showActive(previous = null) {
       if (findBar.isOpen) invoke("session_find_close", { id: previous.session });
     }
   }
+  resetScroll();
   if (tab) {
     tab.view.show();
     tab.bell = false;
@@ -422,6 +429,7 @@ function refit() {
   const next = fitGrid(views, cell);
   if (next.cols === grid.cols && next.rows === grid.rows) return;
   grid = next;
+  resetScroll();
   tabs.tabs.forEach(resizeSession);
   overlays.layout();
   placeInput();
@@ -455,6 +463,7 @@ function showNewOutput() {
 }
 
 newOutputButton.addEventListener("click", () => {
+  resetScroll();
   withSession((id) => invoke("session_scroll", { id, delta: 0, toBottom: true }));
   input.focus();
 });
@@ -501,6 +510,8 @@ function placeInput() {
 function send(data) {
   const tab = tabs.active;
   if (!tab || tab.exited || tab.failed || !data) return;
+  // Typing returns the view to the bottom, on a whole line.
+  if (scroll.active) resetScroll();
   if (tab.ready && tab.session) invoke("session_input", { id: tab.session, data });
   else holdInput(tab.pending, { text: data });
 }
@@ -644,7 +655,9 @@ let wheelLines = 0;
 
 function cellFromPoint(x, y) {
   const rect = views.getBoundingClientRect();
-  return cellAt(x - rect.left, y - rect.top, { cell, grid, shift: tabs.active?.view.shift ?? 0 });
+  const view = tabs.active?.view;
+  const shift = (view?.shift ?? 0) - (view?.pixelScroll ?? 0);
+  return cellAt(x - rect.left, y - rect.top, { cell, grid, shift });
 }
 
 function pointerCell() {
@@ -765,11 +778,18 @@ area.addEventListener(
     const tab = tabs.active;
     if (!tab?.session) return;
     event.preventDefault();
+    const mode = tab.view.mode;
+    // The scrollback itself, rather than a program, scrolls.
+    const scrollback = !(tracksMouse(mode) && !event.shiftKey) && !(mode & MODE.ALT_SCREEN);
+    if (scrollback && event.deltaMode === WheelEvent.DOM_DELTA_PIXEL && motionLevel() === "full") {
+      smoothScroll(tab, -event.deltaY / cell.height);
+      return;
+    }
+    if (scroll.active) resetScroll();
     wheelLines += event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY : event.deltaY / cell.height;
     const lines = Math.trunc(wheelLines);
     if (lines === 0) return;
     wheelLines -= lines;
-    const mode = tab.view.mode;
     if (tracksMouse(mode) && !event.shiftKey) {
       const at = cellFromPoint(event.clientX, event.clientY);
       const button = lines < 0 ? BUTTON.WHEEL_UP : BUTTON.WHEEL_DOWN;
@@ -784,6 +804,86 @@ area.addEventListener(
   },
   { passive: false },
 );
+
+// Smooth scrolling (ANI-01): under full motion the scrollback follows the trackpad pixel by
+// pixel, and comes to rest on a whole line once the fingers stop. Programs that take the wheel,
+// and reduced or no motion, scroll by whole lines as above.
+
+const scroll = new ScrollTracker();
+/** How long after the last wheel event a scroll counts as ended, momentum included. */
+const SETTLE_AFTER_MS = 120;
+let settleTimer = 0;
+/** The view easing onto a whole line, and when that ends. */
+let settling = null;
+
+const edges = (view) => ({ canUp: view.canUp, canDown: view.canDown });
+
+function drawScroll(tab) {
+  tab.view.setPixelScroll(scroll.offset(edges(tab.view)));
+}
+
+function sendScroll(tab, request) {
+  if (request) invoke("session_scroll", { id: tab.session, delta: request.lines, seq: request.seq });
+}
+
+function smoothScroll(tab, lines) {
+  clearTimeout(settleTimer);
+  if (settling) {
+    // Carry on from where the view is drawn, mid-ease (ANI-04).
+    scroll.resumeFrom(tab.view.drawnPixelScroll(cell.height));
+    stopSettling();
+  }
+  sendScroll(tab, scroll.wheel(lines));
+  drawScroll(tab);
+  settleTimer = setTimeout(() => settle(tab), SETTLE_AFTER_MS);
+}
+
+/** Eases the view onto the nearest whole line, then hands that line to the session. */
+function settle(tab) {
+  if (tab !== tabs.active || !scroll.active) return;
+  // A scroll still on its way could arrive mid-ease; wait for it.
+  if (scroll.pending() !== 0) {
+    settleTimer = setTimeout(() => settle(tab), 20);
+    return;
+  }
+  scroll.settle(edges(tab.view));
+  tab.view.setSettling(true);
+  drawScroll(tab);
+  settling = { view: tab.view, timer: setTimeout(() => land(tab), MOTION.SETTLE_MS + 20) };
+}
+
+function land(tab) {
+  stopSettling();
+  if (tab !== tabs.active) return;
+  sendScroll(tab, scroll.land());
+  drawScroll(tab);
+}
+
+function stopSettling() {
+  if (!settling) return;
+  clearTimeout(settling.timer);
+  settling.view.setSettling(false);
+  settling = null;
+}
+
+/** Brings the scroll in progress up to date with a frame of the active tab. */
+function followScroll(tab, frame) {
+  if (!scroll.active) return;
+  if (tab.view.mode & MODE.ALT_SCREEN) {
+    resetScroll();
+    return;
+  }
+  scroll.ack(frame.scrollSeq);
+  drawScroll(tab);
+}
+
+/** Drops the scroll in progress and draws the view where its frame puts it. */
+function resetScroll() {
+  clearTimeout(settleTimer);
+  stopSettling();
+  scroll.reset();
+  tabs.active?.view.setPixelScroll(0);
+}
 
 // Links (TERM-11, SEC-06): with ⌘ held, the link under the pointer is underlined and its real
 // target shown; ⌘-click opens it, only once it has been shown.

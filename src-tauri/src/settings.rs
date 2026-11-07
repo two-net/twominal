@@ -43,6 +43,10 @@ pub struct Settings {
     pub show_splash: bool,
     /// Dark, Light, or follow the OS (THM-01).
     pub theme: ThemeSetting,
+    /// How much moves (ANI-05).
+    pub animations: AnimationSetting,
+    /// The cursor glides to its new position, under Full motion only (ANI-07).
+    pub smooth_cursor: bool,
     /// Colours that replace the theme's, by token (THM-09). Set in the settings file (#18).
     pub colors: ColorOverrides,
 }
@@ -62,6 +66,8 @@ impl Default for Settings {
             bell_sound: false,
             show_splash: true,
             theme: ThemeSetting::System,
+            animations: AnimationSetting::System,
+            smooth_cursor: false,
             colors: ColorOverrides::default(),
         }
     }
@@ -84,6 +90,29 @@ impl ThemeSetting {
             Self::System => None,
             Self::Dark => Some(Theme::Dark),
             Self::Light => Some(Theme::Light),
+        }
+    }
+}
+
+/// The Animations setting (ANI-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnimationSetting {
+    /// Full, or Reduced while the OS's Reduce Motion is on.
+    System,
+    Full,
+    Reduced,
+    Off,
+}
+
+impl AnimationSetting {
+    /// The effective motion, given whether the OS asks for reduced motion.
+    pub fn motion(self, reduce_motion: bool) -> Motion {
+        match self {
+            Self::System if reduce_motion => Motion::Reduced,
+            Self::System | Self::Full => Motion::Full,
+            Self::Reduced => Motion::Reduced,
+            Self::Off => Motion::Off,
         }
     }
 }
@@ -117,7 +146,10 @@ pub enum ShellExit {
 #[serde(rename_all = "camelCase")]
 pub enum Motion {
     Full,
+    /// Short fades instead of movement and scaling.
     Reduced,
+    /// No animation at all.
+    Off,
 }
 
 /// How every window looks right now. The frontend sets the first three as `data-*` attributes on
@@ -133,8 +165,8 @@ pub struct Appearance {
 
 impl Appearance {
     /// The Theme setting, else the OS, picks the theme (THM-01, THM-02). Contrast follows the
-    /// OS's Increase Contrast (THM-08). Until the Animations setting exists (ANI-05), motion
-    /// follows Reduce Motion.
+    /// OS's Increase Contrast (THM-08). The Animations setting, else the OS's Reduce Motion,
+    /// picks the motion (ANI-05).
     pub fn resolve(settings: &Settings, os: OsAppearance) -> Self {
         let theme =
             settings
@@ -152,11 +184,7 @@ impl Appearance {
         };
         Self {
             theme,
-            motion: if os.reduce_motion {
-                Motion::Reduced
-            } else {
-                Motion::Full
-            },
+            motion: settings.animations.motion(os.reduce_motion),
             contrast,
             colors: Palette::new(theme, contrast, overrides),
         }
@@ -324,6 +352,41 @@ mod tests {
     }
 
     #[test]
+    fn the_animations_setting_overrides_reduce_motion_unless_system() {
+        for (setting, normal, reduce) in [
+            (AnimationSetting::System, Motion::Full, Motion::Reduced),
+            (AnimationSetting::Full, Motion::Full, Motion::Full),
+            (AnimationSetting::Reduced, Motion::Reduced, Motion::Reduced),
+            (AnimationSetting::Off, Motion::Off, Motion::Off),
+        ] {
+            let settings = Settings {
+                animations: setting,
+                ..Settings::default()
+            };
+            for (reduce_motion, motion) in [(false, normal), (true, reduce)] {
+                let os = OsAppearance {
+                    reduce_motion,
+                    ..OsAppearance::default()
+                };
+                assert_eq!(
+                    Appearance::resolve(&settings, os).motion,
+                    motion,
+                    "{setting:?}, Reduce Motion {reduce_motion}"
+                );
+            }
+        }
+        let off = Appearance::resolve(
+            &Settings {
+                animations: AnimationSetting::Off,
+                ..Settings::default()
+            },
+            OsAppearance::default(),
+        );
+        assert_eq!(serde_json::to_value(&off).unwrap()["motion"], "off");
+        assert!(off.init_script().contains(r#"root.dataset.motion = "off""#));
+    }
+
+    #[test]
     fn colour_overrides_apply_to_their_own_theme() {
         let mut settings = Settings::default();
         settings
@@ -353,6 +416,8 @@ mod tests {
         assert_eq!(settings["bellSound"], false);
         assert_eq!(settings["showSplash"], true);
         assert_eq!(settings["theme"], "system");
+        assert_eq!(settings["animations"], "system");
+        assert_eq!(settings["smoothCursor"], false);
     }
 
     #[test]

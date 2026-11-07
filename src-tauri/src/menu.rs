@@ -10,7 +10,7 @@ use tauri::menu::{
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Wry};
 
 use crate::keymap;
-use crate::settings::{SettingsStore, ThemeSetting};
+use crate::settings::{AnimationSetting, Settings, SettingsStore, ThemeSetting};
 use crate::windows;
 
 /// The Theme setting's menu items (THM-01), in menu order.
@@ -20,10 +20,37 @@ const THEMES: [(&str, ThemeSetting); 3] = [
     ("theme-light", ThemeSetting::Light),
 ];
 
+/// The Animations setting's menu items (ANI-05), in menu order.
+const ANIMATIONS: [(&str, AnimationSetting); 4] = [
+    ("animations-system", AnimationSetting::System),
+    ("animations-full", AnimationSetting::Full),
+    ("animations-reduced", AnimationSetting::Reduced),
+    ("animations-off", AnimationSetting::Off),
+];
+
 /// Menu items whose state follows settings.
 pub struct MenuHandles {
     always_show_tab_bar: CheckMenuItem<Wry>,
     themes: Vec<CheckMenuItem<Wry>>,
+    animations: Vec<CheckMenuItem<Wry>>,
+    smooth_cursor: CheckMenuItem<Wry>,
+}
+
+impl MenuHandles {
+    /// Brings every check item in line with `settings`. A check item toggles itself when
+    /// chosen, so every one is set, the chosen one included.
+    fn sync(&self, settings: &Settings) {
+        let _ = self
+            .always_show_tab_bar
+            .set_checked(settings.always_show_tab_bar);
+        for (item, &(_, theme)) in self.themes.iter().zip(&THEMES) {
+            let _ = item.set_checked(settings.theme == theme);
+        }
+        for (item, &(_, animations)) in self.animations.iter().zip(&ANIMATIONS) {
+            let _ = item.set_checked(settings.animations == animations);
+        }
+        let _ = self.smooth_cursor.set_checked(settings.smooth_cursor);
+    }
 }
 
 /// Builds the menu and sets it as the app menu.
@@ -106,25 +133,40 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         keymap::find(&bindings, "always-show-tab-bar").label,
         settings.always_show_tab_bar,
     )?;
-    // Within View ▸ Theme the items need no "Theme:" of their own.
+    // Within View ▸ Theme and View ▸ Animations the items need no prefix of their own.
+    let choice = |id: &str, prefix: &str, checked: bool| {
+        let label = keymap::find(&bindings, id).label;
+        check(id, label.strip_prefix(prefix).unwrap_or(label), checked)
+    };
     let themes = THEMES
         .iter()
-        .map(|&(id, theme)| {
-            let label = keymap::find(&bindings, id).label;
-            let short = label.strip_prefix("Theme: ").unwrap_or(label);
-            check(id, short, settings.theme == theme)
-        })
+        .map(|&(id, theme)| choice(id, "Theme: ", settings.theme == theme))
         .collect::<tauri::Result<Vec<_>>>()?;
     let mut theme = SubmenuBuilder::new(app, "Theme");
     for item in &themes {
         theme = theme.item(item);
     }
+    let animations = ANIMATIONS
+        .iter()
+        .map(|&(id, setting)| choice(id, "Animations: ", settings.animations == setting))
+        .collect::<tauri::Result<Vec<_>>>()?;
+    let smooth_cursor = check(
+        "smooth-cursor",
+        keymap::find(&bindings, "smooth-cursor").label,
+        settings.smooth_cursor,
+    )?;
+    let mut motion = SubmenuBuilder::new(app, "Animations");
+    for item in &animations {
+        motion = motion.item(item);
+    }
+    let motion = motion.separator().item(&smooth_cursor).build()?;
     let mut view = SubmenuBuilder::new(app, "View")
         .item(&item("zoom-in")?)
         .item(&item("zoom-out")?)
         .item(&item("zoom-reset")?)
         .separator()
         .item(&theme.build()?)
+        .item(&motion)
         .item(&always_show_tab_bar)
         .separator()
         .fullscreen();
@@ -165,36 +207,42 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     app.manage(MenuHandles {
         always_show_tab_bar,
         themes,
+        animations,
+        smooth_cursor,
     });
     Ok(())
 }
 
-/// Sets the Theme setting (THM-01) and brings every window into it.
-fn choose_theme(app: &AppHandle, theme: ThemeSetting) {
-    let settings = app
-        .state::<SettingsStore>()
-        .update(app, |settings| settings.theme = theme);
-    // A check item toggles itself when chosen, so every one is set, the chosen one included.
-    for (item, &(_, item_theme)) in app.state::<MenuHandles>().themes.iter().zip(&THEMES) {
-        let _ = item.set_checked(settings.theme == item_theme);
-    }
-    windows::apply_appearance(app);
+/// Changes a setting from the menu and brings the menu's check items in line. Every window
+/// hears of it through `settings-changed`, and `appearance-changed` when it changes the look or
+/// the motion.
+fn change(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
+    let settings = app.state::<SettingsStore>().update(app, change);
+    app.state::<MenuHandles>().sync(&settings);
 }
 
 pub fn handle(app: &AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
     if id == "always-show-tab-bar" {
-        let settings = app.state::<SettingsStore>().update(app, |settings| {
+        change(app, |settings| {
             settings.always_show_tab_bar = !settings.always_show_tab_bar
         });
-        let _ = app
-            .state::<MenuHandles>()
-            .always_show_tab_bar
-            .set_checked(settings.always_show_tab_bar);
         return;
     }
     if let Some(&(_, theme)) = THEMES.iter().find(|(theme_id, _)| *theme_id == id) {
-        choose_theme(app, theme);
+        // The Theme setting (THM-01): the title bars and sessions follow too.
+        change(app, |settings| settings.theme = theme);
+        windows::apply_appearance(app);
+        return;
+    }
+    if let Some(&(_, animations)) = ANIMATIONS.iter().find(|(item_id, _)| *item_id == id) {
+        change(app, |settings| settings.animations = animations);
+        return;
+    }
+    if id == "smooth-cursor" {
+        change(app, |settings| {
+            settings.smooth_cursor = !settings.smooth_cursor
+        });
         return;
     }
 

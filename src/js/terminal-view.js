@@ -1,6 +1,8 @@
 // Terminal view: draws one session's frames. Frames are plain data from the Terminal Core and
 // are only ever written with textContent and CSSOM, never parsed as HTML.
 
+import { FADE_IN, MOTION, motionLevel, play, whenFinished } from "./motion.js";
+
 const FG = -1;
 const BG = -2;
 const RGB = 0x1000000;
@@ -121,6 +123,34 @@ export function rowText(runs) {
   return text.trimEnd();
 }
 
+/**
+ * How a full-cell cursor shrinks into a bar 2 px wide or an underline 2 px tall, as scale
+ * factors, so a shape change can animate as a transform (ANI-01).
+ *
+ * @param {{width: number, height: number}} cell
+ */
+export function cursorScales(cell) {
+  const scale = (size) => (size > 0 ? Math.min(1, 2 / size) : 1);
+  return { beamX: scale(cell.width), underlineY: scale(cell.height) };
+}
+
+/**
+ * How the cursor moves from `previous` to `next` (`[row, col, …]`), for the smooth cursor
+ * (ANI-07): where it starts relative to where it lands, in cells, and the trail it leaves along a
+ * row. Null when it doesn't move.
+ *
+ * @returns {{dx: number, dy: number, trail: {row: number, col: number, cols: number, toRight: boolean} | null} | null}
+ */
+export function glide(previous, next) {
+  if (!previous || !next) return null;
+  const [prevRow, prevCol] = previous;
+  const [row, col] = next;
+  if (row === prevRow && col === prevCol) return null;
+  const trail =
+    row === prevRow ? { row, col: Math.min(col, prevCol), cols: Math.abs(col - prevCol) + 1, toRight: col > prevCol } : null;
+  return { dx: prevCol - col, dy: prevRow - row, trail };
+}
+
 /** Measures one terminal cell in the current font, rounded to device pixels vertically. */
 export function measureCell(container) {
   const probe = document.createElement("div");
@@ -137,8 +167,12 @@ export function measureCell(container) {
 
   const ratio = window.devicePixelRatio || 1;
   const cell = { width: rect.width / 80, height: Math.round(rect.height * ratio) / ratio };
-  document.documentElement.style.setProperty("--cell-w", `${cell.width}px`);
-  document.documentElement.style.setProperty("--cell-h", `${cell.height}px`);
+  const root = document.documentElement.style;
+  root.setProperty("--cell-w", `${cell.width}px`);
+  root.setProperty("--cell-h", `${cell.height}px`);
+  const { beamX, underlineY } = cursorScales(cell);
+  root.setProperty("--cursor-beam-x", String(beamX));
+  root.setProperty("--cursor-underline-y", String(underlineY));
   return cell;
 }
 
@@ -152,18 +186,33 @@ export function fitGrid(container, cell) {
 }
 
 export class TerminalView {
-  constructor(parent) {
+  /**
+   * @param {HTMLElement} parent
+   * @param {{ smoothCursor?: () => boolean }} options `smoothCursor`: whether the Smooth Cursor
+   *   Motion setting is on (ANI-07).
+   */
+  constructor(parent, { smoothCursor = () => false } = {}) {
+    this.smoothCursor = smoothCursor;
     this.element = document.createElement("div");
     this.element.className = "terminal";
     this.grid = document.createElement("div");
     this.grid.className = "grid";
+    // The lines just above and below the view, shown while it is scrolled by part of a line.
+    this.edges = { above: edgeRow(-1), below: edgeRow(0) };
     // Selection, Find matches and the hovered link, drawn over the text.
     this.marks = document.createElement("div");
     this.marks.className = "marks";
+    // The cursor is a bar that scales into each shape, so shape changes animate (ANI-01), with
+    // the character under a block cursor drawn over it.
     this.cursorElement = document.createElement("div");
     this.cursorElement.className = "cursor";
     this.cursorElement.hidden = true;
-    this.grid.append(this.marks, this.cursorElement);
+    this.cursorShape = document.createElement("div");
+    this.cursorShape.className = "cursor-shape";
+    this.cursorChar = document.createElement("div");
+    this.cursorChar.className = "cursor-char";
+    this.cursorElement.append(this.cursorShape, this.cursorChar);
+    this.grid.append(this.edges.above, this.edges.below, this.marks, this.cursorElement);
     this.element.append(this.grid);
     parent.append(this.element);
 
@@ -174,6 +223,14 @@ export class TerminalView {
     this.offset = 0;
     this.cursor = null;
     this.shift = 0;
+    /** How far the view is drawn from its frame for smooth scrolling, in lines (positive: down). */
+    this.pixelScroll = 0;
+    /** Whether the latest frame has a line above the view, and one below it. */
+    this.canUp = false;
+    this.canDown = false;
+    /** The smooth cursor's glide in progress (ANI-07), and set when the next move must not glide. */
+    this.glideAnimation = null;
+    this.still = true;
     this.newOutput = false;
     this.find = null;
     this.layers = { selection: "null", matches: "[]", focused: "null", link: "null" };
@@ -184,11 +241,14 @@ export class TerminalView {
 
   show() {
     this.element.hidden = false;
+    // The first frame after showing moves the cursor without a glide.
+    this.still = true;
   }
 
   hide() {
     this.element.hidden = true;
     this.setShift(0);
+    this.setPixelScroll(0);
   }
 
   destroy() {
@@ -206,7 +266,31 @@ export class TerminalView {
     this.grid.style.transform = rows > 0 ? `translateY(calc(${-rows} * var(--cell-h)))` : "";
   }
 
+  /**
+   * Draws the view `lines` from where its frame puts it, positive moving the content down, for
+   * smooth scrolling. Presentation only, like the shift.
+   */
+  setPixelScroll(lines) {
+    this.pixelScroll = lines;
+    this.grid.style.translate = lines ? `0 calc(${lines} * var(--cell-h))` : "";
+    this.grid.classList.toggle("pixel-scrolled", lines !== 0);
+  }
+
+  /** Eases the view to its pixel scroll while `on`, as a scroll comes to rest. */
+  setSettling(on) {
+    this.grid.classList.toggle("settling", on);
+  }
+
+  /** Where the view is drawn now, in lines from its frame, including an easing in progress. */
+  drawnPixelScroll(cellHeight) {
+    const translate = getComputedStyle(this.grid).translate;
+    const y = Number.parseFloat(translate.split(" ")[1] ?? "0");
+    return Number.isFinite(y) && cellHeight > 0 ? y / cellHeight : this.pixelScroll;
+  }
+
   applyFrame(frame) {
+    // A new size means the cursor jumps rather than glides.
+    if (frame.cols !== this.cols || frame.rows !== this.rowElements.length) this.still = true;
     this.cols = frame.cols;
     this.setRowCount(frame.rows);
     const drawn = new Set();
@@ -224,6 +308,10 @@ export class TerminalView {
         this.drawRow(row);
       }
     }
+    this.edges.above.replaceChildren(...(frame.above ?? []).map(drawRun));
+    this.edges.below.replaceChildren(...(frame.below ?? []).map(drawRun));
+    this.canUp = Boolean(frame.above);
+    this.canDown = Boolean(frame.below);
     this.mode = frame.mode;
     this.offset = frame.offset;
     this.newOutput = frame.newOutput;
@@ -271,6 +359,7 @@ export class TerminalView {
       this.rowElements.pop().remove();
       this.rowRuns.pop();
     }
+    this.edges.below.style.setProperty("--row", String(count));
   }
 
   drawRow(row) {
@@ -281,24 +370,80 @@ export class TerminalView {
     const previous = this.cursor;
     this.cursor = cursor;
     const element = this.cursorElement;
+    const still = this.still;
+    this.still = false;
     if (!cursor) {
       element.hidden = true;
       return;
     }
     const [row, col, shape, blink] = cursor;
     const { text, wide } = this.cellAt(row, col);
+    const moved = !previous || previous[0] !== row || previous[1] !== col;
+    // The smooth cursor starts from where the cursor is drawn now, even mid-glide (ANI-07).
+    const glideFrom = moved && !still && !element.hidden && this.wantsGlide() ? element.getBoundingClientRect() : null;
     element.hidden = false;
-    element.className = `cursor ${CURSOR_SHAPES[shape] ?? "block"}`;
+    element.className = `cursor ${CURSOR_SHAPES[shape] ?? "block"}${wide ? " wide" : ""}`;
     element.style.left = `calc(${col} * var(--cell-w))`;
     element.style.top = `calc(${row} * var(--cell-h))`;
-    element.style.width = wide ? "calc(2 * var(--cell-w))" : "";
-    // A block cursor redraws the character it covers in the cursor's text colour.
-    element.textContent = shape === 0 ? text : "";
+    // A block cursor redraws the character it covers in the cursor's text colour; other shapes
+    // fade it out as they shrink.
+    this.cursorChar.textContent = text;
+    // A new shape scales into place by its transition; with reduced motion it fades in instead.
+    // A hollow cursor, or any cursor in a window in the background, shows only its outline.
+    if (previous && previous[2] !== shape && shape !== 3 && document.body.classList.contains("window-focused")) {
+      play(this.cursorShape, { reduced: FADE_IN }, { duration: MOTION.MORPH_MS, easing: MOTION.EASE_OUT });
+    }
+    if (glideFrom) this.glideCursor(glideFrom, previous, cursor);
     // Programs may ask for a steady cursor (TERM-03).
     if (!blink) return;
     // Restart the blink whenever the cursor moves, so it is visible while typing.
-    if (!previous || previous[0] !== row || previous[1] !== col) void element.offsetWidth;
+    if (moved) void element.offsetWidth;
     element.classList.add("blink");
+  }
+
+  /** Whether the smooth cursor is on and may move now: full motion only (ANI-07). */
+  wantsGlide() {
+    return this.smoothCursor() && motionLevel() === "full" && !document.hidden;
+  }
+
+  /** Glides the cursor from `from`, where it was drawn, to its new cell, leaving a short trail. */
+  glideCursor(from, previous, cursor) {
+    this.glideAnimation?.cancel();
+    this.glideAnimation = null;
+    const to = this.cursorElement.getBoundingClientRect();
+    const dx = from.left - to.left;
+    const dy = from.top - to.top;
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+    const animation = play(
+      this.cursorElement,
+      { full: [{ translate: `${dx}px ${dy}px` }, { translate: "0px 0px" }] },
+      { duration: MOTION.GLIDE_MS, easing: MOTION.EASE_OUT },
+    );
+    if (!animation) return;
+    this.glideAnimation = animation;
+    whenFinished(animation, () => {
+      if (this.glideAnimation === animation) this.glideAnimation = null;
+    });
+    const trail = glide(previous, cursor)?.trail;
+    if (trail) this.leaveTrail(trail);
+  }
+
+  /** A bar over the cells the cursor crossed, shrinking towards where it landed. */
+  leaveTrail({ row, col, cols, toRight }) {
+    const trail = document.createElement("div");
+    trail.className = "cursor-trail";
+    trail.style.left = `calc(${col} * var(--cell-w))`;
+    trail.style.top = `calc(${row} * var(--cell-h))`;
+    trail.style.width = `calc(${cols} * var(--cell-w))`;
+    trail.style.transformOrigin = toRight ? "right center" : "left center";
+    this.grid.insertBefore(trail, this.cursorElement);
+    const animation = play(
+      trail,
+      { full: [{ opacity: 0.35, transform: "scaleX(1)" }, { opacity: 0, transform: "scaleX(0)" }] },
+      { duration: MOTION.TRAIL_MS, easing: MOTION.EASE_OUT, fill: "forwards" },
+    );
+    if (animation) animation.finished.finally(() => trail.remove()).catch(() => {});
+    else trail.remove();
   }
 
   cellAt(row, col) {
@@ -404,6 +549,15 @@ export class TerminalView {
     this.element.append(banner);
     this.cursorElement.hidden = true;
   }
+}
+
+/** A row for the line just beyond an edge of the view. */
+function edgeRow(row) {
+  const element = document.createElement("div");
+  element.className = "row edge";
+  element.setAttribute("aria-hidden", "true");
+  element.style.setProperty("--row", String(row));
+  return element;
 }
 
 function drawRun(run) {

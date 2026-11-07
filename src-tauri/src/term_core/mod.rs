@@ -201,6 +201,13 @@ pub struct Frame {
     pub mode: u32,
     /// Lines scrolled back into history; 0 means the view follows output.
     pub offset: usize,
+    /// The line just above the view, while history holds one, and the line just below it, while
+    /// scrolled back. Sent with every frame, so a view moved by a fraction of a line for smooth
+    /// scrolling (ANI-01) has the line coming in.
+    pub above: Option<Vec<Run>>,
+    pub below: Option<Vec<Run>>,
+    /// The last scroll the page asked for that this frame shows. Filled in by the session.
+    pub scroll_seq: u32,
     /// The selected cells in view (TERM-09).
     pub selection: Option<Span>,
     /// Find matches in view and the focused one (TERM-10). Filled in by the session.
@@ -235,6 +242,9 @@ pub fn frame<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Frame {
         .filter(|&row| row < rows)
         .map(|row| Row(row, row_runs(term, Line(row as i32 - offset as i32))))
         .collect();
+    let above =
+        (offset < term.grid().history_size()).then(|| row_runs(term, Line(-(offset as i32) - 1)));
+    let below = (offset > 0).then(|| row_runs(term, Line(rows as i32 - offset as i32)));
 
     let blink = term.cursor_style().blinking;
     let content = term.renderable_content();
@@ -264,6 +274,9 @@ pub fn frame<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Frame {
         cursor,
         mode,
         offset,
+        above,
+        below,
+        scroll_seq: 0,
         selection,
         matches: Vec::new(),
         focused: None,
@@ -857,6 +870,39 @@ pub mod test {
             h.feed(format!("{n}\r\n").as_bytes());
         }
         assert_eq!(h.term.grid().history_size(), 3);
+    }
+
+    #[test]
+    fn frames_carry_the_lines_just_outside_the_view() {
+        let runs_text = |runs: &Option<Vec<Run>>| {
+            runs.as_ref()
+                .map(|runs| runs.iter().map(|run| run.1.as_str()).collect::<String>())
+        };
+        let mut h = Harness::new(10, 3);
+        h.feed(b"0\r\n1");
+        let frame = h.frame();
+        assert_eq!((frame.above, frame.below), (None, None), "no history yet");
+
+        // Lines 0 to 9 and an empty last line: the screen shows 8, 9 and the empty line.
+        h.feed(b"\r\n");
+        for n in 2..10 {
+            h.feed(format!("{n}\r\n").as_bytes());
+        }
+        let frame = h.frame();
+        assert_eq!(runs_text(&frame.above).as_deref(), Some("7"));
+        assert_eq!(frame.below, None, "nothing below the bottom");
+
+        h.term.scroll_display(Scroll::Delta(2));
+        let frame = h.frame();
+        assert_eq!(text(&frame, 0), "6");
+        assert_eq!(runs_text(&frame.above).as_deref(), Some("5"));
+        assert_eq!(runs_text(&frame.below).as_deref(), Some("9"));
+
+        h.term.scroll_display(Scroll::Top);
+        let frame = h.frame();
+        assert_eq!(text(&frame, 0), "0");
+        assert_eq!(frame.above, None, "nothing above the oldest line");
+        assert_eq!(runs_text(&frame.below).as_deref(), Some("3"));
     }
 
     #[test]
