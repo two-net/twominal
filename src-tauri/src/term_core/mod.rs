@@ -843,6 +843,17 @@ pub mod test {
     }
 
     #[test]
+    fn ligatures_can_form_only_within_one_style() {
+        // Each run is drawn on its own, so a font can join characters only inside a run (FNT-07).
+        let frame = Harness::new(20, 1).feed(b"!= [31m![32m=[0m").frame();
+        let runs: Vec<(usize, &str)> = row(&frame, 0)
+            .iter()
+            .map(|run| (run.0, run.1.as_str()))
+            .collect();
+        assert_eq!(runs, [(0, "!= "), (3, "!"), (4, "=")]);
+    }
+
+    #[test]
     fn resizing_reflows_wrapped_lines() {
         let mut h = Harness::new(10, 4);
         h.feed(b"abcdefghijkl\r\nnext");

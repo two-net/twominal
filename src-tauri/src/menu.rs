@@ -164,6 +164,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .item(&item("zoom-in")?)
         .item(&item("zoom-out")?)
         .item(&item("zoom-reset")?)
+        .item(&item("font-settings")?)
         .separator()
         .item(&theme.build()?)
         .item(&motion)

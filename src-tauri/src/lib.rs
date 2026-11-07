@@ -106,6 +106,7 @@ pub fn run() {
             session::session_busy_program,
             session::session_close,
             settings::settings_set_shell,
+            settings::settings_set_font,
             state::tour_mark_seen,
             windows::window_init,
             windows::window_open,

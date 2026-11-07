@@ -7,8 +7,26 @@
 
 import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
-import { chooseShellDialog, confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
+import {
+  chooseShellDialog,
+  confirmDialog,
+  fontDialog,
+  openDialog,
+  openShortcutsSheet,
+  runningMessage,
+} from "./dialogs.js";
 import { FindBar } from "./find-bar.js";
+import {
+  BUNDLED_FONT,
+  clampFontSize,
+  featureSettings,
+  fontChanged,
+  fontStack,
+  ligaturesKeepGrid,
+  loadFont,
+  needsSyntheticBold,
+  zoomedFontSize,
+} from "./fonts.js";
 import { Indicators } from "./indicators.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
 import { encodeKey, holdInput, optionIsMeta } from "./keys.js";
@@ -18,16 +36,7 @@ import { OverlayHost } from "./overlays.js";
 import { ScrollTracker } from "./scroll.js";
 import { Splash, splashKey } from "./splash.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
-import {
-  FONT_SIZE,
-  MODE,
-  TerminalView,
-  exitMessage,
-  failureReason,
-  fitGrid,
-  measureCell,
-  zoomedFontSize,
-} from "./terminal-view.js";
+import { MODE, TerminalView, exitMessage, failureReason, fitGrid, measureCell } from "./terminal-view.js";
 
 const appWindow = currentWindow();
 const init = await invoke("window_init");
@@ -80,9 +89,16 @@ const shortcutsDialog = document.getElementById("shortcuts");
 const tourDialog = document.getElementById("tour");
 const confirmElement = document.getElementById("confirm");
 const chooseShellElement = document.getElementById("choose-shell");
+const fontElement = document.getElementById("font-settings");
 
-// Per window (TERM-15).
-let fontSize = FONT_SIZE.DEFAULT;
+// The font (FNT-01): the Font setting, with this window's zoom on top (TERM-15). Cells are
+// measured in the font itself, once it has loaded.
+let zoomOffset = 0;
+/** Whether the font's ligatures keep the grid (FNT-06); they are turned off where they don't. */
+let ligaturesSafe = true;
+setFontStyles();
+await loadFont(document.fonts, fontStack(settings.font.family), fontSize());
+checkLigatures();
 let cell = measureCell(views);
 let grid = fitGrid(views, cell);
 let windowFocused = document.hasFocus();
@@ -131,7 +147,11 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
     title: "Twominal",
     windowTitle: "Twominal",
     session: null,
-    view: new TerminalView(views, { smoothCursor: () => settings.smoothCursor }),
+    view: new TerminalView(views, {
+      smoothCursor: () => settings.smoothCursor,
+      splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
+      cell: () => cell,
+    }),
     // Reported by Vim mode, private mode and the smart command line once they exist (UI-05).
     indicators: { vimMode: null, private: false, scl: null },
     // Where the shell starts, kept for Retry.
@@ -444,16 +464,99 @@ new ResizeObserver(() => {
   });
 }).observe(views);
 
-/** Zooms this window's text (TERM-15). */
+/** Zooms this window's text (TERM-15), from the Font setting's size. */
 function zoom(action) {
-  const size = zoomedFontSize(fontSize, action);
-  if (size === fontSize) return;
-  fontSize = size;
-  document.documentElement.style.setProperty("--term-font-size", `${size}px`);
+  const size = zoomedFontSize(fontSize(), action, settings.font.size);
+  if (size === fontSize()) return;
+  zoomOffset = size - settings.font.size;
+  applyFont();
+}
+
+/** This window's font size: the Font setting's, zoomed. */
+function fontSize() {
+  return clampFontSize(settings.font.size + zoomOffset);
+}
+
+/** Whether ligatures are drawn: the setting is on and the font keeps them on the grid. */
+function ligaturesOn() {
+  return settings.font.ligatures && ligaturesSafe;
+}
+
+/** Sets the font's custom properties and attributes, which the terminal's styles follow. */
+function setFontStyles() {
+  const root = document.documentElement;
+  const { family, lineHeight, features } = settings.font;
+  root.style.setProperty("--term-font", fontStack(family));
+  root.style.setProperty("--term-font-size", `${fontSize()}px`);
+  root.style.setProperty("--term-line-height", String(lineHeight));
+  root.style.setProperty("--term-font-features", featureSettings(features));
+  root.dataset.ligatures = settings.font.ligatures ? "on" : "off";
+}
+
+/** Turns ligatures off for a font whose ligatures would move the grid (FNT-06). */
+function checkLigatures() {
+  ligaturesSafe = !settings.font.ligatures || ligaturesKeepGrid(views);
+  document.documentElement.dataset.ligatures = ligaturesOn() ? "on" : "off";
+}
+
+let fontSequence = 0;
+/** The installed monospaced families, fetched once and again whenever the Font dialog opens. */
+let installedFonts = null;
+
+function fetchInstalledFonts() {
+  installedFonts = invoke("fonts_monospaced").catch(() => []);
+  return installedFonts;
+}
+
+/**
+ * Applies the Font setting and this window's zoom to every tab, live (FNT-12): the font loads,
+ * cells are measured in it, every session gets its new size and every view redraws.
+ */
+async function applyFont() {
+  const sequence = ++fontSequence;
+  setFontStyles();
+  await loadFont(document.fonts, fontStack(settings.font.family), fontSize());
+  if (sequence !== fontSequence) return;
+  checkLigatures();
   cell = measureCell(views);
   // The cells changed size even if their number did not.
   grid = { cols: 0, rows: 0 };
   refit();
+  for (const tab of tabs.tabs) tab.view.redraw();
+  fontPreview?.();
+  checkBoldFace(sequence);
+}
+
+/**
+ * Draws bold in a way that keeps the grid when the family has no bold face of its own (FNT-11):
+ * WebKit's synthesized bold is wider than the cell.
+ */
+async function checkBoldFace(sequence = fontSequence) {
+  const family = settings.font.family;
+  const synthetic =
+    family !== BUNDLED_FONT && needsSyntheticBold(family, await (installedFonts ?? fetchInstalledFonts()));
+  if (sequence !== fontSequence) return;
+  if (synthetic) document.documentElement.dataset.bold = "synthetic";
+  else delete document.documentElement.dataset.bold;
+}
+
+/** Redraws the open Font dialog's preview, once the font it shows has been applied. */
+let fontPreview = null;
+
+/** Opens the Font dialog (FNT-01); each change applies to every window at once. */
+async function openFontDialog() {
+  if (fontElement.open) return;
+  const families = await fetchInstalledFonts();
+  await fontDialog(fontElement, {
+    font: settings.font,
+    families,
+    apply: (font) => invoke("settings_set_font", { font }).catch((error) => console.warn(error)),
+    preview: (draw) => {
+      fontPreview = () => draw(cell);
+      fontPreview();
+    },
+  });
+  fontPreview = null;
 }
 
 // Scrollback (TERM-07): a view scrolled back stays put while output arrives, and says so.
@@ -981,7 +1084,7 @@ window.addEventListener("focus", () => setWindowFocused(true));
 window.addEventListener("blur", () => setWindowFocused(false));
 setWindowFocused(windowFocused);
 
-for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellElement]) {
+for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellElement, fontElement]) {
   dialog.addEventListener("close", () => focusTerminal());
 }
 
@@ -1005,6 +1108,7 @@ const runAction = createActionRouter({
   "zoom-in": () => zoom("zoom-in"),
   "zoom-out": () => zoom("zoom-out"),
   "zoom-reset": () => zoom("zoom-reset"),
+  "font-settings": () => openFontDialog(),
   "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, init.keymap),
   "welcome-tour": () => openDialog(tourDialog),
   "show-test-overlay": () => toggleTestOverlay(),
@@ -1017,8 +1121,10 @@ listenHere("menu-action", (event) => {
 listenAll("appearance-changed", (event) => changeAppearance(document.documentElement, event.payload, document));
 listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
 listenAll("settings-changed", (event) => {
+  const font = settings.font;
   settings = event.payload;
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
+  if (fontChanged(font, settings.font)) applyFont();
 });
 
 // A stand-in completion menu for checking overlay placement in debug builds (UI-04).
@@ -1060,6 +1166,9 @@ const first = tabs.tabs[restore.active];
 if (first) activate(first.id);
 
 if (splash) splashTab = tabs.active;
+
+// A chosen family without a bold face gets bold that keeps the grid (FNT-11).
+checkBoldFace();
 
 // Typed before this script ran: the focused input kept it.
 if (input.value) {

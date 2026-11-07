@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { createActionRouter } from "../../src/js/actions.js";
 import { runningMessage, sheetGroups, shellOptions } from "../../src/js/dialogs.js";
 import { fieldKeyAction, statusText } from "../../src/js/find-bar.js";
+import { zoomedFontSize } from "../../src/js/fonts.js";
 import { indicatorItems } from "../../src/js/indicators.js";
 import {
   cssColor,
@@ -14,7 +15,6 @@ import {
   rowText,
   runCells,
   spanRects,
-  zoomedFontSize,
 } from "../../src/js/terminal-view.js";
 
 test("indicators appear only for reported states", () => {
@@ -102,6 +102,7 @@ test("zoom steps by a point between 8 and 72", () => {
   assert.equal(zoomedFontSize(30, "zoom-reset"), 13);
   assert.equal(zoomedFontSize(72, "zoom-in"), 72);
   assert.equal(zoomedFontSize(8, "zoom-out"), 8);
+  assert.equal(zoomedFontSize(30, "zoom-reset", 16), 16, "back to the Font setting's size");
 });
 
 test("the exit banner gives the status, or says a signal ended the shell", () => {

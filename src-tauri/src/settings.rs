@@ -10,14 +10,14 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::platform::appearance::OsAppearance;
 use crate::theme::Palette;
 pub use crate::theme::{Contrast, Theme};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     /// Show the tab bar even with a single tab (UI-02).
@@ -49,6 +49,8 @@ pub struct Settings {
     pub smooth_cursor: bool,
     /// Colours that replace the theme's, by token (THM-09). Set in the settings file (#18).
     pub colors: ColorOverrides,
+    /// The terminal's font (FNT-01).
+    pub font: FontSettings,
 }
 
 impl Default for Settings {
@@ -69,6 +71,73 @@ impl Default for Settings {
             animations: AnimationSetting::System,
             smooth_cursor: false,
             colors: ColorOverrides::default(),
+            font: FontSettings::default(),
+        }
+    }
+}
+
+/// The font the terminal draws text in, and how (FNT-01, FNT-04, FNT-05, FNT-08). Every window
+/// applies a change at once (FNT-12).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FontSettings {
+    /// An installed monospaced family, or the bundled one (FNT-02).
+    pub family: String,
+    /// In points, before each window's zoom (TERM-15).
+    pub size: u8,
+    /// Each cell's height as a multiple of the font size.
+    pub line_height: f32,
+    /// Draw the font's ligatures (FNT-04).
+    pub ligatures: bool,
+    /// Draw a ligature's characters separately while the cursor is on one of them (FNT-08).
+    pub split_ligatures_at_cursor: bool,
+    /// OpenType features turned on or off by tag, e.g. `ss01` (FNT-05). Set in the dialog's
+    /// advanced field or the settings file (#18).
+    pub features: BTreeMap<String, bool>,
+}
+
+impl FontSettings {
+    /// The font bundled with the app (FNT-02), which every window can always load.
+    pub const BUNDLED: &'static str = "Cascadia Code";
+    /// Font sizes users may choose, in points (USA-06).
+    pub const SIZES: std::ops::RangeInclusive<u8> = 8..=72;
+    /// Line heights users may choose.
+    pub const LINE_HEIGHTS: std::ops::RangeInclusive<f32> = 1.0..=2.0;
+
+    /// The same settings with every value made valid: an empty family becomes the bundled one,
+    /// numbers are kept in range, and feature tags that aren't four printable ASCII characters
+    /// are dropped.
+    pub fn sanitized(mut self) -> Self {
+        let family = self.family.trim();
+        self.family = if family.is_empty() {
+            Self::BUNDLED.into()
+        } else {
+            family.into()
+        };
+        self.size = self.size.clamp(*Self::SIZES.start(), *Self::SIZES.end());
+        self.line_height = if self.line_height.is_finite() {
+            let clamped = self
+                .line_height
+                .clamp(*Self::LINE_HEIGHTS.start(), *Self::LINE_HEIGHTS.end());
+            (clamped * 20.0).round() / 20.0
+        } else {
+            Self::default().line_height
+        };
+        self.features
+            .retain(|tag, _| tag.len() == 4 && tag.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        self
+    }
+}
+
+impl Default for FontSettings {
+    fn default() -> Self {
+        Self {
+            family: Self::BUNDLED.into(),
+            size: 13,
+            line_height: 1.2,
+            ligatures: true,
+            split_ligatures_at_cursor: true,
+            features: BTreeMap::new(),
         }
     }
 }
@@ -293,6 +362,13 @@ pub fn settings_set_shell(
     Ok(())
 }
 
+/// Sets the terminal's font (FNT-01) from the Font dialog. Invalid values are corrected rather
+/// than refused, so the dialog never gets stuck; every window applies the result (FNT-12).
+#[tauri::command]
+pub fn settings_set_font(app: AppHandle, store: State<'_, SettingsStore>, font: FontSettings) {
+    store.update(&app, |settings| settings.font = font.sanitized());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +494,74 @@ mod tests {
         assert_eq!(settings["theme"], "system");
         assert_eq!(settings["animations"], "system");
         assert_eq!(settings["smoothCursor"], false);
+        let font = &settings["font"];
+        assert_eq!(font["family"], "Cascadia Code");
+        assert_eq!(font["size"], 13);
+        assert!((font["lineHeight"].as_f64().unwrap() - 1.2).abs() < 1e-6);
+        assert_eq!(font["ligatures"], true);
+        assert_eq!(font["splitLigaturesAtCursor"], true);
+        assert_eq!(font["features"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn font_settings_are_made_valid() {
+        let font = FontSettings {
+            family: "  Menlo ".into(),
+            size: 200,
+            line_height: 1.234,
+            features: BTreeMap::from([
+                ("ss01".to_string(), true),
+                ("calt".to_string(), false),
+                ("toolong".to_string(), true),
+                ("ab".to_string(), true),
+                ("é123".to_string(), true),
+            ]),
+            ..FontSettings::default()
+        }
+        .sanitized();
+        assert_eq!(font.family, "Menlo");
+        assert_eq!(font.size, 72);
+        assert!((font.line_height - 1.25).abs() < 1e-6);
+        assert_eq!(
+            font.features.keys().collect::<Vec<_>>(),
+            ["calt", "ss01"],
+            "only four-character ASCII tags"
+        );
+
+        let font = FontSettings {
+            family: " ".into(),
+            size: 0,
+            line_height: f32::NAN,
+            ..FontSettings::default()
+        }
+        .sanitized();
+        assert_eq!(font.family, FontSettings::BUNDLED);
+        assert_eq!(font.size, 8);
+        assert_eq!(font.line_height, 1.2);
+        let small = FontSettings {
+            line_height: 0.5,
+            ..FontSettings::default()
+        };
+        assert_eq!(small.sanitized().line_height, 1.0);
+    }
+
+    #[test]
+    fn font_settings_read_what_the_dialog_sends() {
+        let font: FontSettings = serde_json::from_value(serde_json::json!({
+            "family": "Menlo",
+            "size": 15,
+            "lineHeight": 1.5,
+            "ligatures": false,
+        }))
+        .unwrap();
+        assert_eq!(font.family, "Menlo");
+        assert_eq!(font.size, 15);
+        assert_eq!(font.line_height, 1.5);
+        assert!(!font.ligatures);
+        assert!(
+            font.split_ligatures_at_cursor,
+            "missing fields keep defaults"
+        );
     }
 
     #[test]

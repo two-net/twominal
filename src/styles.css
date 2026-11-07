@@ -9,15 +9,37 @@
    --syntax-*, and --ansi-0 to --ansi-15. Their values live in src-tauri/src/theme.rs, the one
    source the window, the terminal's colour answers and the user's overrides share (THM-03,
    THM-09). */
+/* The bundled font (FNT-02), Cascadia Code, shipped unmodified under the SIL Open Font License
+   (fonts/CascadiaCode-LICENSE.txt). Its weight axis gives real bold faces (FNT-11). */
+@font-face {
+  font-family: "Cascadia Code";
+  src: url("fonts/CascadiaCode.woff2") format("woff2");
+  font-weight: 200 700;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Cascadia Code";
+  src: url("fonts/CascadiaCodeItalic.woff2") format("woff2");
+  font-weight: 200 700;
+  font-style: italic;
+  font-display: block;
+}
+
 :root {
   color-scheme: dark;
 
   --ui-font: system-ui, -apple-system, sans-serif;
   /* Glyphs the font lacks (emoji, CJK, symbols, Powerline and Nerd Font icons) come from the
      system's fallback fonts (SI-06). */
-  --mono-font: ui-monospace, "SF Mono", Menlo, monospace;
+  --mono-font: "Cascadia Code", ui-monospace, "SF Mono", Menlo, monospace;
+  /* The terminal's font, from the Font setting (FNT-01), set by main.js. Box drawing, blocks and
+     Powerline separators are drawn by glyphs.js instead (FNT-10). */
+  --term-font: var(--mono-font);
   --term-font-size: 13px;
   --term-line-height: 1.2;
+  --term-font-features: normal;
   --pad-x: 10px;
   --pad-y: 6px;
   --tabbar-h: 30px;
@@ -296,13 +318,36 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   pointer-events: auto;
 }
 
+/* Terminal text, wherever it appears: the terminal, overlays that show command-line text, and
+   the Font dialog's preview. The font joins ligatures within each run (FNT-03, FNT-07) unless
+   the setting is off, or the font's ligatures would move the grid (FNT-04, FNT-06). */
+.terminal,
+.test-overlay,
+.font-preview {
+  font-family: var(--term-font);
+  font-size: var(--term-font-size);
+  line-height: var(--cell-h);
+  font-feature-settings: var(--term-font-features);
+}
+
+:root[data-ligatures="off"] :is(.terminal, .test-overlay, .font-preview) {
+  font-variant-ligatures: none;
+}
+
+/* A family with no bold face of its own (FNT-11): WebKit's synthesized bold is wider than the
+   cell, so bold is thickened with a stroke instead, which takes no room. */
+:root[data-bold="synthetic"] :is(.terminal, .font-preview) {
+  font-synthesis: style;
+}
+
+:root[data-bold="synthetic"] :is(.terminal, .font-preview) .b {
+  -webkit-text-stroke: max(0.5px, calc(var(--term-font-size) / 28)) currentColor;
+}
+
 /* Text is selected by the terminal itself (TERM-09), not by the webview. */
 .terminal {
   position: absolute;
   inset: 0;
-  font-family: var(--mono-font);
-  font-size: var(--term-font-size);
-  line-height: var(--cell-h);
   cursor: text;
 }
 
@@ -356,6 +401,14 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
 .row > .wide {
   width: calc(2 * var(--cell-w));
   text-align: center;
+}
+
+/* Box drawing, blocks and Powerline separators, drawn to the cell's edges (FNT-10). */
+.glyph > svg,
+.cursor-char > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .b {
@@ -726,9 +779,6 @@ body.window-focused .cursor.blink {
   border-radius: 6px;
   background: var(--chrome);
   box-shadow: 0 8px 24px var(--shadow);
-  font-family: var(--mono-font);
-  font-size: var(--term-font-size);
-  line-height: var(--cell-h);
   overflow: hidden;
 }
 
@@ -949,6 +999,83 @@ dialog h2 {
 .shell-note {
   color: var(--muted);
   font-size: 11px;
+}
+
+/* The Font dialog (FNT-01) */
+#font-settings {
+  width: 460px;
+}
+
+.font-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.font-form .field {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.font-form .fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.font-form :is(select, input:not([type="checkbox"])) {
+  padding: 4px 6px;
+  border: 1px solid var(--control);
+  border-radius: 5px;
+  background: var(--term-bg);
+  color: var(--term-fg);
+  font: 13px var(--ui-font);
+}
+
+.font-form .check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.font-form .check input {
+  margin: 0;
+  accent-color: var(--cursor);
+}
+
+.font-form .check:has(:disabled) {
+  color: var(--muted);
+}
+
+.font-form input[name="features"] {
+  font-family: var(--mono-font);
+}
+
+/* Drawn with the terminal's own runs, in its cells. */
+.font-preview {
+  position: relative;
+  height: calc(4 * var(--cell-h) + 16px);
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--term-bg);
+  white-space: pre;
+  overflow: hidden;
+}
+
+.font-preview .row {
+  left: 10px;
+  top: calc(8px + var(--row) * var(--cell-h));
+}
+
+.font-form .dialog-actions {
+  margin-top: 6px;
+}
+
+.font-form .dialog-actions .secondary {
+  margin-right: auto;
 }
 
 /* The splash screen (SPL). The backend shows it from the page's first frame through the root's

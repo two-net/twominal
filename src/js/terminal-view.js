@@ -1,13 +1,20 @@
 // Terminal view: draws one session's frames. Frames are plain data from the Terminal Core and
 // are only ever written with textContent and CSSOM, never parsed as HTML.
+//
+// All terminal text is drawn by `drawRun`, so ligatures (FNT-03 – FNT-08) and the characters
+// Twominal draws itself (FNT-10) look the same wherever it appears: program output, the smart
+// command line (FNT-09) and the Font dialog's preview.
 
+import { isGlyph, glyphPaths } from "./glyphs.js";
 import { FADE_IN, MOTION, motionLevel, play, whenFinished } from "./motion.js";
+
+const SVG = "http://www.w3.org/2000/svg";
 
 const FG = -1;
 const BG = -2;
 const RGB = 0x1000000;
 
-const FLAG = {
+export const FLAG = {
   BOLD: 1,
   DIM: 1 << 1,
   ITALIC: 1 << 2,
@@ -34,16 +41,6 @@ export const MODE = {
 };
 
 const CURSOR_SHAPES = ["block", "underline", "beam", "hollow"];
-
-/** Font sizes the terminal may zoom to, in points (USA-06). */
-export const FONT_SIZE = { MIN: 8, MAX: 72, DEFAULT: 13 };
-
-/** The font size after a zoom action (TERM-15): one point bigger or smaller, or the default. */
-export function zoomedFontSize(size, action) {
-  if (action === "zoom-reset") return FONT_SIZE.DEFAULT;
-  const step = action === "zoom-in" ? 1 : action === "zoom-out" ? -1 : 0;
-  return Math.max(FONT_SIZE.MIN, Math.min(FONT_SIZE.MAX, size + step));
-}
 
 /** CSS for a colour from a frame: theme variables for defaults and the 16 colours, else RGB. */
 export function cssColor(color) {
@@ -72,6 +69,45 @@ const PLAIN = /^[\x20-\x7e─-▟]*$/;
 export function runCells([, text, , , flags]) {
   if (flags & FLAG.WIDE) return 2;
   return PLAIN.test(text) ? text.length : 1;
+}
+
+/**
+ * `runs` with the run under cell `col` cut into the characters before it, the one on it and
+ * those after it, so a ligature the cursor is inside is drawn as separate characters (FNT-08).
+ * Text that forms no ligature looks the same either way. Runs of one cell are left whole.
+ */
+export function splitRunsAt(runs, col) {
+  const index = runs?.findIndex((run) => col >= run[0] && col < run[0] + runCells(run)) ?? -1;
+  if (index < 0) return runs;
+  const run = runs[index];
+  if (runCells(run) < 2 || run[4] & FLAG.WIDE) return runs;
+  const [start, text, ...style] = run;
+  const at = col - start;
+  const parts = [
+    [start, text.slice(0, at)],
+    [col, text[at]],
+    [col + 1, text.slice(at + 1)],
+  ].filter(([, part]) => part);
+  return [...runs.slice(0, index), ...parts.map(([from, part]) => [from, part, ...style]), ...runs.slice(index + 1)];
+}
+
+/**
+ * A run's text in pieces that are drawn alike: `[col, text, glyph]`, where `glyph` marks
+ * characters Twominal draws itself (FNT-10) and the rest is text for the font.
+ *
+ * @returns {[number, string, boolean][]}
+ */
+export function runPieces(run) {
+  const [col, text, , , flags] = run;
+  if (flags & FLAG.WIDE || runCells(run) !== text.length) return [[col, text, false]];
+  const pieces = [];
+  for (let i = 0; i < text.length; i++) {
+    const glyph = isGlyph(text[i]);
+    const last = pieces.at(-1);
+    if (last && last[2] === glyph) last[1] += text[i];
+    else pieces.push([col + i, text[i], glyph]);
+  }
+  return pieces;
 }
 
 /**
@@ -157,6 +193,8 @@ export function measureCell(container) {
   probe.className = "terminal";
   probe.style.visibility = "hidden";
   const sample = document.createElement("span");
+  // An inline-block is as tall as its line height; an inline span only as tall as the font.
+  sample.style.display = "inline-block";
   sample.style.lineHeight = "var(--term-line-height)";
   sample.style.whiteSpace = "pre";
   sample.textContent = "M".repeat(80);
@@ -188,11 +226,15 @@ export function fitGrid(container, cell) {
 export class TerminalView {
   /**
    * @param {HTMLElement} parent
-   * @param {{ smoothCursor?: () => boolean }} options `smoothCursor`: whether the Smooth Cursor
-   *   Motion setting is on (ANI-07).
+   * @param {{ smoothCursor?: () => boolean, splitLigatures?: () => boolean, cell?: () => {width: number, height: number} }} options
+   *   `smoothCursor`: whether the Smooth Cursor Motion setting is on (ANI-07).
+   *   `splitLigatures`: whether a ligature under the cursor is drawn as separate characters
+   *   (FNT-08). `cell`: the size of a cell, for the characters Twominal draws itself (FNT-10).
    */
-  constructor(parent, { smoothCursor = () => false } = {}) {
+  constructor(parent, { smoothCursor = () => false, splitLigatures = () => false, cell = () => DEFAULT_CELL } = {}) {
     this.smoothCursor = smoothCursor;
+    this.splitLigatures = splitLigatures;
+    this.cell = cell;
     this.element = document.createElement("div");
     this.element.className = "terminal";
     this.grid = document.createElement("div");
@@ -218,6 +260,9 @@ export class TerminalView {
 
     this.rowElements = [];
     this.rowRuns = [];
+    this.edgeRuns = { above: null, below: null };
+    /** The cell `[row, col]` whose run is drawn split, under the cursor (FNT-08). */
+    this.split = null;
     this.cols = 0;
     this.mode = 0;
     this.offset = 0;
@@ -293,6 +338,8 @@ export class TerminalView {
     if (frame.cols !== this.cols || frame.rows !== this.rowElements.length) this.still = true;
     this.cols = frame.cols;
     this.setRowCount(frame.rows);
+    const previousSplit = this.split;
+    this.split = this.splitCell(frame.cursor);
     const drawn = new Set();
     for (const [row, runs] of frame.lines) {
       if (row >= frame.rows) continue;
@@ -308,8 +355,14 @@ export class TerminalView {
         this.drawRow(row);
       }
     }
-    this.edges.above.replaceChildren(...(frame.above ?? []).map(drawRun));
-    this.edges.below.replaceChildren(...(frame.below ?? []).map(drawRun));
+    // The cursor moved: the row it left joins up again, and the row it is on splits.
+    if (previousSplit?.[0] !== this.split?.[0] || previousSplit?.[1] !== this.split?.[1]) {
+      for (const row of new Set([previousSplit?.[0], this.split?.[0]])) {
+        if (row !== undefined && row < frame.rows && !drawn.has(row)) this.drawRow(row);
+      }
+    }
+    this.edgeRuns = { above: frame.above ?? null, below: frame.below ?? null };
+    this.drawEdges();
     this.canUp = Boolean(frame.above);
     this.canDown = Boolean(frame.below);
     this.mode = frame.mode;
@@ -363,7 +416,30 @@ export class TerminalView {
   }
 
   drawRow(row) {
-    this.rowElements[row].replaceChildren(...(this.rowRuns[row] ?? []).map(drawRun));
+    let runs = this.rowRuns[row] ?? [];
+    if (this.split?.[0] === row) runs = splitRunsAt(runs, this.split[1]);
+    const cell = this.cell();
+    this.rowElements[row].replaceChildren(...runs.flatMap((run) => drawRun(run, cell)));
+  }
+
+  drawEdges() {
+    const cell = this.cell();
+    for (const edge of ["above", "below"]) {
+      this.edges[edge].replaceChildren(...(this.edgeRuns[edge] ?? []).flatMap((run) => drawRun(run, cell)));
+    }
+  }
+
+  /** The cell whose run is drawn split for `cursor`, or null (FNT-08). */
+  splitCell(cursor) {
+    return cursor && this.splitLigatures() ? [cursor[0], cursor[1]] : null;
+  }
+
+  /** Draws everything again, after the font or a font setting changed (FNT-12). */
+  redraw() {
+    this.split = this.splitCell(this.cursor);
+    for (let row = 0; row < this.rowElements.length; row++) this.drawRow(row);
+    this.drawEdges();
+    if (this.cursor) fillCell(this.cursorChar, this.cellAt(this.cursor[0], this.cursor[1]).text, this.cell());
   }
 
   placeCursor(cursor) {
@@ -387,7 +463,7 @@ export class TerminalView {
     element.style.top = `calc(${row} * var(--cell-h))`;
     // A block cursor redraws the character it covers in the cursor's text colour; other shapes
     // fade it out as they shrink.
-    this.cursorChar.textContent = text;
+    fillCell(this.cursorChar, text, this.cell());
     // A new shape scales into place by its transition; with reduced motion it fades in instead.
     // A hollow cursor, or any cursor in a window in the background, shows only its outline.
     if (previous && previous[2] !== shape && shape !== 3 && document.body.classList.contains("window-focused")) {
@@ -560,35 +636,85 @@ function edgeRow(row) {
   return element;
 }
 
-function drawRun(run) {
-  const [col, text, fg, bg, flags, underlineColor] = run;
-  const span = document.createElement("span");
-  span.textContent = text;
-  span.style.left = `calc(${col} * var(--cell-w))`;
+/** The cell size to draw with before the view has measured one. */
+const DEFAULT_CELL = { width: 8, height: 16 };
 
-  const [fore, back] = flags & FLAG.INVERSE ? [bg, fg] : [fg, bg];
-  if (fore !== FG) span.style.color = cssColor(fore);
-  if (back !== BG) {
-    span.style.backgroundColor = cssColor(back);
-    span.style.width = `calc(${runCells(run)} * var(--cell-w))`;
+/**
+ * The elements that draw one run, each placed on its cell: the font's text, and the characters
+ * Twominal draws itself as SVG (FNT-10). Each run is drawn on its own, so a ligature can form
+ * only between identically styled characters (FNT-07).
+ *
+ * @param {[number, string, number, number, number, number]} run
+ * @param {{width: number, height: number}} cell
+ * @returns {HTMLElement[]}
+ */
+export function drawRun(run, cell) {
+  const [, , fg, bg, flags, underlineColor] = run;
+  const pieces = runPieces(run);
+  return pieces.map(([col, text, glyph]) => {
+    const span = document.createElement("span");
+    span.style.left = `calc(${col} * var(--cell-w))`;
+    const cells = pieces.length === 1 ? runCells(run) : text.length;
+    if (glyph) {
+      span.className = "glyph";
+      span.style.width = `calc(${cells} * var(--cell-w))`;
+      span.append(glyphSvg(text, cell));
+    } else {
+      span.textContent = text;
+    }
+
+    const [fore, back] = flags & FLAG.INVERSE ? [bg, fg] : [fg, bg];
+    if (fore !== FG) span.style.color = cssColor(fore);
+    if (back !== BG) {
+      span.style.backgroundColor = cssColor(back);
+      span.style.width = `calc(${cells} * var(--cell-w))`;
+    }
+    if (flags & FLAG.HIDDEN) span.style.color = "transparent";
+
+    if (flags & FLAG.BOLD) span.classList.add("b");
+    if (flags & FLAG.ITALIC) span.classList.add("i");
+    if (flags & FLAG.DIM) span.classList.add("d");
+    if (flags & FLAG.WIDE) span.classList.add("wide");
+
+    const lines = [];
+    if (flags & ANY_UNDERLINE) lines.push("underline");
+    if (flags & FLAG.STRIKEOUT) lines.push("line-through");
+    if (lines.length) {
+      span.style.textDecorationLine = lines.join(" ");
+      if (flags & FLAG.DOUBLE_UNDERLINE) span.style.textDecorationStyle = "double";
+      else if (flags & FLAG.CURLY_UNDERLINE) span.style.textDecorationStyle = "wavy";
+      else if (flags & FLAG.DOTTED_UNDERLINE) span.style.textDecorationStyle = "dotted";
+      else if (flags & FLAG.DASHED_UNDERLINE) span.style.textDecorationStyle = "dashed";
+      if (underlineColor !== FG) span.style.textDecorationColor = cssColor(underlineColor);
+    }
+    return span;
+  });
+}
+
+/** An SVG that draws `text`, characters Twominal draws itself, in the current text colour. */
+function glyphSvg(text, cell) {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("viewBox", `0 0 ${text.length * cell.width} ${cell.height}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  for (const { d, opacity, stroke } of glyphPaths(text, cell)) {
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", d);
+    if (stroke) {
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", "currentColor");
+      path.setAttribute("stroke-width", String(stroke));
+    } else {
+      path.setAttribute("fill", "currentColor");
+      if (opacity) path.setAttribute("fill-opacity", String(opacity));
+    }
+    svg.append(path);
   }
-  if (flags & FLAG.HIDDEN) span.style.color = "transparent";
+  return svg;
+}
 
-  if (flags & FLAG.BOLD) span.classList.add("b");
-  if (flags & FLAG.ITALIC) span.classList.add("i");
-  if (flags & FLAG.DIM) span.classList.add("d");
-  if (flags & FLAG.WIDE) span.classList.add("wide");
-
-  const lines = [];
-  if (flags & ANY_UNDERLINE) lines.push("underline");
-  if (flags & FLAG.STRIKEOUT) lines.push("line-through");
-  if (lines.length) {
-    span.style.textDecorationLine = lines.join(" ");
-    if (flags & FLAG.DOUBLE_UNDERLINE) span.style.textDecorationStyle = "double";
-    else if (flags & FLAG.CURLY_UNDERLINE) span.style.textDecorationStyle = "wavy";
-    else if (flags & FLAG.DOTTED_UNDERLINE) span.style.textDecorationStyle = "dotted";
-    else if (flags & FLAG.DASHED_UNDERLINE) span.style.textDecorationStyle = "dashed";
-    if (underlineColor !== FG) span.style.textDecorationColor = cssColor(underlineColor);
-  }
-  return span;
+/** Puts one cell's character in `element`, drawing it if Twominal draws it itself. */
+function fillCell(element, text, cell) {
+  if (isGlyph(text)) element.replaceChildren(glyphSvg(text, cell));
+  else element.textContent = text;
 }

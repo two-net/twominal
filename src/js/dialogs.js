@@ -1,7 +1,10 @@
 // Dialogs: the Keyboard Shortcuts sheet (UI-06), the welcome tour (UI-07), confirmations
-// before ending running programs (TERM-13) and choosing another shell when the shell won't start
-// (SPL-09), whose content is in index.html. The sheet lists the
+// before ending running programs (TERM-13), choosing another shell when the shell won't start
+// (SPL-09) and the Font dialog (FNT-01), whose content is in index.html. The sheet lists the
 // effective bindings, the same ones the menu uses, so the user's changes appear there too.
+
+import { FONT_DEFAULTS, familyOptions, fontFromFields, formatFeatures } from "./fonts.js";
+import { FLAG, drawRun } from "./terminal-view.js";
 
 /**
  * Groups the bound shortcuts for display. Go to Tab 1–9 collapses into one row while all nine
@@ -158,5 +161,113 @@ export function chooseShellDialog(dialog, choices) {
     const picked = dialog.querySelector('input[name="shell"]:checked');
     if (dialog.returnValue !== "choose" || !picked) return undefined;
     return options[Number(picked.value)].value;
+  });
+}
+
+const FG = -1;
+const BG = -2;
+const BLUE = 4;
+
+// What the Font dialog's preview shows, as terminal runs: ligatures, the characters Twominal
+// draws itself joining across rows, bold and italic, and a Powerline prompt segment.
+const FONT_PREVIEW = [
+  [[0, "x != y  a => b  === <= >= && :: ->", FG, BG, 0, FG]],
+  [[0, "╭──┬──╮ ╔══╗ ┏━┓ ▁▂▃▄▅▆▇█ ░▒▓", FG, BG, 0, FG]],
+  [[0, "╰──┴──╯ ╚══╝ ┗━┛ █▇▆▅▄▃▂▁ ▓▒░", FG, BG, 0, FG]],
+  [
+    [0, "Bold", FG, BG, FLAG.BOLD, FG],
+    [5, "Italic", FG, BG, FLAG.ITALIC, FG],
+    [12, "Bold Italic", FG, BG, FLAG.BOLD | FLAG.ITALIC, FG],
+    [24, " main ", BG, BLUE, 0, FG],
+    [30, "\ue0b0", BLUE, BG, 0, FG],
+  ],
+];
+
+/** Draws the Font dialog's preview with the terminal's own drawing, in cells of `cell`. */
+function drawFontPreview(container, cell) {
+  const rows = FONT_PREVIEW.map((runs, row) => {
+    const element = document.createElement("div");
+    element.className = "row";
+    element.style.setProperty("--row", String(row));
+    element.append(...runs.flatMap((run) => drawRun(run, cell)));
+    return element;
+  });
+  container.replaceChildren(...rows);
+}
+
+/**
+ * The Font dialog (FNT-01): family, size, line height, ligatures (FNT-04, FNT-08) and font
+ * features (FNT-05). Each change goes to `apply` as it is made, so every window follows while the
+ * dialog is open (FNT-12). `preview` is given a function that draws the preview for a cell size;
+ * the caller calls it whenever the font has been applied. Resolves when the dialog closes.
+ *
+ * @param {HTMLDialogElement} dialog
+ * @param {{font: typeof FONT_DEFAULTS, families: {name: string}[], apply: (font: typeof FONT_DEFAULTS) => void, preview: (draw: (cell: {width: number, height: number}) => void) => void}} options
+ */
+export function fontDialog(dialog, { font, families, apply, preview }) {
+  if (dialog.open) return Promise.resolve();
+  const form = dialog.querySelector("form");
+  const field = (name) => form.elements.namedItem(name);
+  const options = familyOptions(families, font.family).map(({ value, label }) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    return option;
+  });
+  field("family").replaceChildren(...options);
+
+  let current = { ...font };
+  const fill = (values) => {
+    field("family").value = values.family;
+    field("size").value = String(values.size);
+    field("lineHeight").value = String(values.lineHeight);
+    field("ligatures").checked = values.ligatures;
+    field("splitLigaturesAtCursor").checked = values.splitLigaturesAtCursor;
+    field("splitLigaturesAtCursor").disabled = !values.ligatures;
+    field("features").value = formatFeatures(values.features);
+  };
+  fill(current);
+
+  // Typing a size or a feature applies once it pauses, so each keystroke doesn't refit.
+  let timer = 0;
+  const changed = () => {
+    current = fontFromFields(
+      {
+        family: field("family").value,
+        size: field("size").value,
+        lineHeight: field("lineHeight").value,
+        ligatures: field("ligatures").checked,
+        splitLigaturesAtCursor: field("splitLigaturesAtCursor").checked,
+        features: field("features").value,
+      },
+      current,
+    );
+    field("splitLigaturesAtCursor").disabled = !current.ligatures;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = 0;
+      apply(current);
+    }, 150);
+  };
+  const done = new AbortController();
+  form.addEventListener("input", changed, { signal: done.signal });
+  form.addEventListener("change", changed, { signal: done.signal });
+  dialog.querySelector('button[value="defaults"]').addEventListener(
+    "click",
+    () => {
+      fill(FONT_DEFAULTS);
+      changed();
+    },
+    { signal: done.signal },
+  );
+
+  preview((cell) => drawFontPreview(dialog.querySelector(".font-preview"), cell));
+  const closed = openDialog(dialog);
+  field("family").focus();
+  return closed.then(() => {
+    done.abort();
+    if (!timer) return;
+    clearTimeout(timer);
+    apply(current);
   });
 }

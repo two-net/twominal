@@ -88,6 +88,47 @@
       </form>
     </dialog>
 
+    <dialog id="font-settings" aria-labelledby="font-settings-title">
+      <h2 id="font-settings-title">Font</h2>
+      <form method="dialog" class="font-form">
+        <label class="field">
+          Family
+          <select name="family"></select>
+        </label>
+        <div class="fields">
+          <label class="field">
+            Size
+            <input name="size" type="number" min="8" max="72" step="1" required />
+          </label>
+          <label class="field">
+            Line height
+            <input name="lineHeight" type="number" min="1" max="2" step="0.05" required />
+          </label>
+        </div>
+        <label class="check"><input name="ligatures" type="checkbox" /> Font ligatures</label>
+        <label class="check">
+          <input name="splitLigaturesAtCursor" type="checkbox" /> Separate ligature characters under the cursor
+        </label>
+        <label class="field">
+          Font features
+          <input
+            name="features"
+            type="text"
+            placeholder="ss01 zero -calt"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+          />
+        </label>
+        <div class="font-preview" aria-hidden="true"></div>
+        <div class="dialog-actions">
+          <button type="button" value="defaults" class="secondary">Restore Defaults</button>
+          <button value="done">Done</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- The splash screen (SPL), shown only when the root has data-splash (splash.js). -->
     <div id="splash" aria-hidden="true">
       <div class="splash-content">

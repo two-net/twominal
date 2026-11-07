@@ -100,6 +100,7 @@ const ACTIONS: &[Action] = &[
     custom("zoom-in", "Bigger", TERMINAL, Some("CmdOrCtrl+Equal")),
     custom("zoom-out", "Smaller", TERMINAL, Some("CmdOrCtrl+Minus")),
     custom("zoom-reset", "Actual Size", TERMINAL, Some("CmdOrCtrl+0")),
+    custom("font-settings", "Font…", TERMINAL, None),
     predefined("minimize", "Minimize", APP, "CmdOrCtrl+M"),
     predefined("fullscreen", "Enter Full Screen", APP, "Ctrl+CmdOrCtrl+F"),
     predefined("hide", "Hide Twominal", APP, "CmdOrCtrl+H"),

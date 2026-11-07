@@ -3,10 +3,25 @@
 //! Glyphs the chosen font lacks (emoji, CJK, symbols, Powerline and Nerd Font icons) are drawn
 //! by the webview, which falls back through the system's font cascade on its own.
 
-/// The families of all installed monospaced fonts, sorted and without duplicates. Hidden system
-/// families (names starting with `.`) are left out.
+use serde::Serialize;
+
+/// An installed monospaced family and the real faces it has, so the renderer knows when bold
+/// must be synthesized (FNT-11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Family {
+    pub name: String,
+    /// Some face of the family is bold.
+    pub bold: bool,
+    /// Some face of the family is italic.
+    pub italic: bool,
+}
+
+/// The families of all installed monospaced fonts, sorted by name. Hidden system families (names
+/// starting with `.`) are left out.
 #[cfg(target_os = "macos")]
-pub fn monospaced_families() -> Vec<String> {
+pub fn monospaced_families() -> Vec<Family> {
+    use std::collections::BTreeMap;
+
     use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString};
     use objc2_core_text::{
         kCTFontFamilyNameAttribute, kCTFontSymbolicTrait, kCTFontTraitsAttribute, CTFontCollection,
@@ -23,34 +38,48 @@ pub fn monospaced_families() -> Vec<String> {
     let descriptors =
         unsafe { CFRetained::cast_unchecked::<CFArray<CTFontDescriptor>>(descriptors) };
 
-    let mut families: Vec<String> = descriptors
-        .iter()
-        .filter(|descriptor| {
-            let traits = unsafe { descriptor.attribute(kCTFontTraitsAttribute) }
-                .and_then(|traits| traits.downcast::<CFDictionary>().ok());
-            let symbolic = traits.and_then(|traits| {
+    // Each face's family and traits, gathered per family: (monospaced, bold, italic).
+    let mut families: BTreeMap<(String, String), (bool, bool, bool)> = BTreeMap::new();
+    for descriptor in descriptors.iter() {
+        let traits = unsafe { descriptor.attribute(kCTFontTraitsAttribute) }
+            .and_then(|traits| traits.downcast::<CFDictionary>().ok());
+        let symbolic = traits
+            .and_then(|traits| {
                 let traits = unsafe {
                     CFRetained::cast_unchecked::<CFDictionary<CFString, CFNumber>>(traits)
                 };
                 traits.get(unsafe { kCTFontSymbolicTrait })?.as_i64()
-            });
-            symbolic.is_some_and(|bits| bits as u32 & CTFontSymbolicTraits::MonoSpaceTrait.0 != 0)
-        })
-        .filter_map(|descriptor| {
-            unsafe { descriptor.attribute(kCTFontFamilyNameAttribute) }?
-                .downcast::<CFString>()
-                .ok()
-                .map(|name| name.to_string())
-        })
-        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+            })
+            .map_or(0, |bits| bits as u32);
+        let Some(name) = unsafe { descriptor.attribute(kCTFontFamilyNameAttribute) }
+            .and_then(|name| name.downcast::<CFString>().ok())
+            .map(|name| name.to_string())
+        else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let has = |trait_: CTFontSymbolicTraits| symbolic & trait_.0 != 0;
+        let entry = families
+            .entry((name.to_lowercase(), name))
+            .or_insert((false, false, false));
+        entry.0 |= has(CTFontSymbolicTraits::MonoSpaceTrait);
+        entry.1 |= has(CTFontSymbolicTraits::BoldTrait);
+        entry.2 |= has(CTFontSymbolicTraits::ItalicTrait);
+    }
+
+    let mut list: Vec<Family> = families
+        .into_iter()
+        .filter(|(_, (mono, _, _))| *mono)
+        .map(|((_, name), (_, bold, italic))| Family { name, bold, italic })
         .collect();
-    families.sort_by_cached_key(|name| name.to_lowercase());
-    families.dedup();
-    families
+    list.dedup_by(|a, b| a.name == b.name);
+    list
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn monospaced_families() -> Vec<String> {
+pub fn monospaced_families() -> Vec<Family> {
     Vec::new()
 }
 
@@ -61,16 +90,29 @@ mod tests {
     #[test]
     fn lists_monospaced_families_only() {
         let families = monospaced_families();
-        assert!(families.iter().any(|name| name == "Menlo"), "{families:?}");
-        assert!(
-            !families.iter().any(|name| name == "Helvetica"),
-            "{families:?}"
-        );
-        assert!(!families.iter().any(|name| name.starts_with('.')));
+        let names: Vec<&str> = families.iter().map(|family| family.name.as_str()).collect();
+        assert!(names.contains(&"Menlo"), "{names:?}");
+        assert!(!names.contains(&"Helvetica"), "{names:?}");
+        assert!(!names.iter().any(|name| name.starts_with('.')));
 
-        let mut sorted = families.clone();
+        let mut sorted = names.clone();
         sorted.sort_by_key(|name| name.to_lowercase());
         sorted.dedup();
-        assert_eq!(families, sorted);
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn tells_which_real_faces_a_family_has() {
+        let families = monospaced_families();
+        let menlo = families.iter().find(|family| family.name == "Menlo");
+        assert_eq!(
+            menlo.map(|family| (family.bold, family.italic)),
+            Some((true, true)),
+            "Menlo has Bold and Italic faces"
+        );
+        // Andale Mono, shipped with macOS, has a regular face only.
+        if let Some(andale) = families.iter().find(|family| family.name == "Andale Mono") {
+            assert!(!andale.bold, "{andale:?}");
+        }
     }
 }

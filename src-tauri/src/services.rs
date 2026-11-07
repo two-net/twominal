@@ -19,9 +19,10 @@ pub fn clipboard_write_text(text: String) -> Result<(), String> {
     }
 }
 
-/// The installed monospaced font families, for the font setting (FNT-01).
+/// The installed monospaced font families and their real faces, for the Font dialog (FNT-01)
+/// and for synthesizing bold only where a family has none (FNT-11).
 #[tauri::command]
-pub async fn fonts_monospaced() -> Vec<String> {
+pub async fn fonts_monospaced() -> Vec<platform::fonts::Family> {
     platform::fonts::monospaced_families()
 }
 

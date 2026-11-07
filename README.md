@@ -35,10 +35,14 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `polling` | Names the poller in the pseudo-terminal traits, so the colour-scheme filter (THM-07) can sit between the pseudo-terminal and the parser. Already a dependency of `alacritty_terminal`. |
 | `libc` | macOS process queries for window titles (foreground process, its name and directory), and the account's login shell. Already a dependency of Tauri. |
 | `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, each window's title bar in a chosen theme, the clipboard, the user's locale, opening links and files, the alert sound, and asking before quitting while programs run. Already dependencies of Tauri. |
-| `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts. Already dependencies of Tauri. |
+| `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts and which real bold and italic faces each has. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
 
 Gzipped manual pages are read with the system's `gzip` rather than a decompression crate. The keyboard layout, which Option-as-Meta needs, is read from the Carbon framework directly rather than through a crate.
+
+## Bundled font
+
+The default terminal font is [Cascadia Code](https://github.com/microsoft/cascadia-code) v2407.24 (FNT-02), in `src/fonts/`: the variable upright and italic faces from the release's `woff2/` folder, about 380 KB together. It is licensed under the SIL Open Font License 1.1 with the Reserved Font Name "Cascadia Code" (`src/fonts/CascadiaCode-LICENSE.txt`), so the files must ship exactly as released: subsetting or otherwise changing them would mean renaming the font.
 
 ## Files
 
