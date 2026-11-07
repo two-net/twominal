@@ -61,12 +61,7 @@ pub fn run() {
             menu::install(app.handle())?;
             // Reopen the windows of the last quit (TERM-18), or one new window (TERM-01).
             let saved = app.state::<StateStore>().saved_windows();
-            if saved.is_empty() {
-                windows::open(app.handle(), None)?;
-            }
-            for window in saved {
-                windows::reopen(app.handle(), window)?;
-            }
+            windows::open_at_launch(app.handle(), saved)?;
             Ok(())
         })
         .on_menu_event(menu::handle)
@@ -89,6 +84,7 @@ pub fn run() {
             services::clipboard_write_text,
             services::fonts_monospaced,
             services::open_external,
+            services::shells_list,
             session::session_spawn,
             session::session_input,
             session::session_report,
@@ -108,6 +104,7 @@ pub fn run() {
             session::session_link_at,
             session::session_busy_program,
             session::session_close,
+            settings::settings_set_shell,
             state::tour_mark_seen,
             windows::window_init,
             windows::window_open,

@@ -1,26 +1,71 @@
 // App and UI for one window: tabs, input routing, titles, overlays and dialogs.
 //
 // Every input event has one destination, decided here (SRS §6). Keys go to an open dialog or the
-// find bar when it has focus, else to the active tab's program. The mouse opens links with ⌘,
-// goes to a program that tracks the mouse, or selects text.
+// find bar when it has focus, else to the active tab's program, held until its shell is ready.
+// Over the splash screen, a key or click first closes it. The mouse opens links with ⌘, goes to
+// a program that tracks the mouse, or selects text.
 
 import { createActionRouter } from "./actions.js";
 import { applyAppearance } from "./appearance.js";
-import { confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
+import { chooseShellDialog, confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
 import { FindBar } from "./find-bar.js";
 import { Indicators } from "./indicators.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
-import { encodeKey, optionIsMeta } from "./keys.js";
+import { encodeKey, holdInput, optionIsMeta } from "./keys.js";
 import { BUTTON, MOUSE, cellAt, encodeMouse, selectionKind, tracksMouse, wantsReport } from "./mouse.js";
 import { OverlayHost } from "./overlays.js";
+import { Splash, splashKey } from "./splash.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
-import { FONT_SIZE, MODE, TerminalView, exitMessage, fitGrid, measureCell, zoomedFontSize } from "./terminal-view.js";
+import {
+  FONT_SIZE,
+  MODE,
+  TerminalView,
+  exitMessage,
+  failureReason,
+  fitGrid,
+  measureCell,
+  zoomedFontSize,
+} from "./terminal-view.js";
 
 const appWindow = currentWindow();
 const init = await invoke("window_init");
 let settings = init.settings;
 let keyboardLayout = init.keyboardLayout;
 applyAppearance(document.documentElement, init.appearance);
+
+// The splash screen (SPL), in the window in front at a cold start only (SPL-08). A reloaded
+// page still has the layer from the init script, so it goes at once.
+const splashElement = document.getElementById("splash");
+let splash = null;
+/** The tab whose shell the splash waits for (SPL-03): the active one at the start. */
+let splashTab = null;
+if (init.splash) {
+  splashElement.querySelector(".splash-version").textContent = `Version ${init.version}`;
+  splash = new Splash(splashElement, { motion: init.appearance.motion });
+} else {
+  splashElement.remove();
+  delete document.documentElement.dataset.splash;
+}
+
+// A key or click over the splash closes it; Esc does nothing else, other keys go on to the shell
+// (SPL-04). Registered first, on the window, so it runs before every other key listener.
+window.addEventListener(
+  "keydown",
+  (event) => {
+    if (!splash?.isOpen) return;
+    splash.dismiss();
+    if (splashKey(event) === "swallow") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  },
+  { capture: true },
+);
+splashElement.addEventListener("mousedown", (event) => {
+  // The input keeps focus, so typing goes on to the shell.
+  event.preventDefault();
+  splash?.dismiss();
+});
 
 const area = document.getElementById("terminal-area");
 const views = document.getElementById("views");
@@ -30,6 +75,7 @@ const linkTarget = document.getElementById("link-target");
 const shortcutsDialog = document.getElementById("shortcuts");
 const tourDialog = document.getElementById("tour");
 const confirmElement = document.getElementById("confirm");
+const chooseShellElement = document.getElementById("choose-shell");
 
 // Per window (TERM-15).
 let fontSize = FONT_SIZE.DEFAULT;
@@ -75,7 +121,7 @@ function withSession(call) {
 
 // Tabs and sessions
 
-async function openTab({ cwd = null, cwdFrom = null } = {}) {
+function openTab({ cwd = null, cwdFrom = null } = {}) {
   const previous = tabs.active;
   const tab = tabs.add({
     title: "Twominal",
@@ -84,34 +130,117 @@ async function openTab({ cwd = null, cwdFrom = null } = {}) {
     view: new TerminalView(views),
     // Reported by Vim mode, private mode and the smart command line once they exist (UI-05).
     indicators: { vimMode: null, private: false, scl: null },
+    // Where the shell starts, kept for Retry.
+    where: { cwd, cwdFrom },
+    // The shell waits for input; until then, typing is held in `pending` (SPL-04).
+    ready: false,
+    pending: [],
+    // The shell didn't start, and the error view shows (SPL-09).
+    failed: false,
+    // Counts starts, so events from an abandoned start are ignored.
+    attempt: 0,
   });
   showActive(previous);
+  startSession(tab);
+  return tab;
+}
+
+/** Starts a shell for `tab`. Its events count only while this is the tab's latest start. */
+async function startSession(tab) {
+  const attempt = ++tab.attempt;
+  const current = () => tabs.get(tab.id) === tab && tab.attempt === attempt;
+  tab.ready = false;
+  tab.failed = false;
+  tab.view.showStarting();
 
   const channel = new Channel();
-  channel.onmessage = (event) => onSessionEvent(tab, event);
+  channel.onmessage = (event) => {
+    if (current() && !tab.failed) onSessionEvent(tab, event);
+  };
   const asked = grid;
+  let id;
   try {
-    tab.session = await invoke("session_spawn", {
+    id = await invoke("session_spawn", {
       onEvent: channel,
       cols: grid.cols,
       rows: grid.rows,
       cellWidth: cell.width,
       cellHeight: cell.height,
-      cwd,
-      cwdFrom,
+      cwd: tab.where.cwd,
+      cwdFrom: tab.where.cwdFrom,
     });
   } catch (error) {
-    tab.view.showFailure(String(error));
+    if (current()) fail(tab, { error });
     return;
   }
-  if (!tabs.get(tab.id)) {
-    invoke("session_close", { id: tab.session });
+  // Closed meanwhile, or its shell already ended (`exited` can come before this reply).
+  if (!current() || tab.failed) {
+    invoke("session_close", { id });
     return;
   }
-  if (tabs.activeId !== tab.id) invoke("session_set_visible", { id: tab.session, visible: false });
+  tab.session = id;
+  if (tabs.activeId !== tab.id) invoke("session_set_visible", { id, visible: false });
   else reportFocus(tab, windowFocused);
   if (grid !== asked) resizeSession(tab);
+  sendPending(tab);
   reportTabs();
+}
+
+/** Sends what was typed or pasted while the shell started, once it waits for input (SPL-04). */
+function sendPending(tab) {
+  if (!tab.ready || !tab.session) return;
+  for (const item of tab.pending.splice(0)) {
+    if ("paste" in item) invoke("session_paste", { id: tab.session, text: item.paste });
+    else invoke("session_input", { id: tab.session, data: item.text });
+  }
+}
+
+/**
+ * Shows why the shell didn't start, with Retry and Choose Another Shell (SPL-09). `cause` is
+ * the error from starting it, or the status it exited with before it was ready. What the user
+ * typed meanwhile is kept for the next start; what they type at the error view is not.
+ */
+function fail(tab, cause) {
+  const detail = "code" in cause ? tab.view.lastLines(5).join("\n") : "";
+  if (tab.session) invoke("session_close", { id: tab.session });
+  tab.session = null;
+  tab.failed = true;
+  tab.view.showFailure({
+    reason: failureReason(cause),
+    detail,
+    actions: [
+      { label: "Retry", run: () => retry(tab) },
+      { label: "Choose Another Shell…", run: () => chooseShell(tab) },
+    ],
+  });
+  if (tab === splashTab) splash.ready();
+  reportTabs();
+  // Focused once the splash is gone, so keys typed over it don't press Retry.
+  Promise.resolve(splash?.closed).then(() => {
+    if (tab === tabs.active && tab.failed && !document.querySelector("dialog[open]")) focusTerminal();
+  });
+}
+
+function retry(tab) {
+  if (!tabs.get(tab.id) || !tab.failed) return;
+  tab.view.clearFailure();
+  startSession(tab);
+  if (tab === tabs.active) focusTerminal();
+}
+
+/** Lets the user pick a shell from those installed, then starts it (SPL-09). */
+async function chooseShell(tab) {
+  const choices = await invoke("shells_list").catch(() => null);
+  if (!choices) return;
+  const shell = await chooseShellDialog(chooseShellElement, choices);
+  if (shell === undefined) return;
+  try {
+    await invoke("settings_set_shell", { shell });
+  } catch (error) {
+    console.warn(error);
+    return;
+  }
+  retry(tab);
 }
 
 function onSessionEvent(tab, event) {
@@ -135,8 +264,16 @@ function onSessionEvent(tab, event) {
     case "bell":
       ring(tab);
       break;
+    case "ready":
+      tab.ready = true;
+      tab.view.hideStarting();
+      sendPending(tab);
+      if (tab === splashTab) splash.ready();
+      break;
     case "exited":
-      if (settings.whenShellExits === "keep") {
+      if (!tab.ready) {
+        fail(tab, { code: event.code });
+      } else if (settings.whenShellExits === "keep") {
         tab.exited = true;
         tab.view.showExit(exitMessage(event.code));
         tabBar.render();
@@ -177,7 +314,14 @@ function showActive(previous = null) {
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
   tabBar.render();
   reportTabs();
-  if (!findBar.hasFocus()) input.focus();
+  focusTerminal();
+}
+
+/** Gives the keyboard to the active tab: its error view, else the terminal input. */
+function focusTerminal() {
+  if (findBar.hasFocus()) return;
+  if (tabs.active?.failed && tabs.active.view.focusFailure()) return;
+  input.focus();
 }
 
 function activate(id) {
@@ -353,9 +497,12 @@ function placeInput() {
   input.style.top = `calc(var(--pad-y) + ${row} * var(--cell-h))`;
 }
 
+/** Sends typing to the active tab's shell, or holds it until the shell is ready (SPL-04). */
 function send(data) {
   const tab = tabs.active;
-  if (tab?.session && !tab.exited && data) invoke("session_input", { id: tab.session, data });
+  if (!tab || tab.exited || tab.failed || !data) return;
+  if (tab.ready && tab.session) invoke("session_input", { id: tab.session, data });
+  else holdInput(tab.pending, { text: data });
 }
 
 // Which Option keys are down; each is Meta or Character by its setting (TERM-12).
@@ -425,9 +572,12 @@ function flushInput() {
 
 input.addEventListener("paste", (event) => {
   event.preventDefault();
+  splash?.dismiss();
   const text = event.clipboardData?.getData("text/plain");
   const tab = tabs.active;
-  if (text && tab?.session && !tab.exited) invoke("session_paste", { id: tab.session, text });
+  if (!text || !tab || tab.exited || tab.failed) return;
+  if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
+  else holdInput(tab.pending, { paste: text });
 });
 
 // Keys typed while focus is elsewhere in the window still reach the shell, and so does ⌘V.
@@ -448,6 +598,8 @@ document.addEventListener(
     }
     if (event.metaKey && event.key.toLowerCase() !== "v") return;
     if (document.activeElement === input || findBar.hasFocus() || document.querySelector("dialog[open]")) return;
+    // The error view's buttons take keys of their own (SPL-09).
+    if (document.activeElement?.closest(".failure")) return;
     input.focus();
     // This event was already aimed elsewhere, so the input's own handler won't see it. Text still
     // lands in the input, now focused; special keys such as ⌃U or ↩ are sent from here.
@@ -511,7 +663,7 @@ function report(action, button, at, event) {
 }
 
 area.addEventListener("mousedown", (event) => {
-  if (event.target.closest("#overlay-layer > *, .new-output")) return;
+  if (event.target.closest("#overlay-layer > *, .new-output, .failure")) return;
   const tab = tabs.active;
   if (!tab?.session) return;
   event.preventDefault();
@@ -729,10 +881,8 @@ window.addEventListener("focus", () => setWindowFocused(true));
 window.addEventListener("blur", () => setWindowFocused(false));
 setWindowFocused(windowFocused);
 
-for (const dialog of [shortcutsDialog, tourDialog, confirmElement]) {
-  dialog.addEventListener("close", () => {
-    if (!findBar.hasFocus()) input.focus();
-  });
+for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellElement]) {
+  dialog.addEventListener("close", () => focusTerminal());
 }
 
 // Actions
@@ -760,7 +910,10 @@ const runAction = createActionRouter({
   "show-test-overlay": () => toggleTestOverlay(),
 });
 
-listenHere("menu-action", (event) => runAction(event.payload));
+listenHere("menu-action", (event) => {
+  splash?.dismiss();
+  runAction(event.payload);
+});
 listenAll("appearance-changed", (event) => applyAppearance(document.documentElement, event.payload));
 listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
 listenAll("settings-changed", (event) => {
@@ -806,7 +959,17 @@ for (const cwd of restore.tabs) openTab({ cwd });
 const first = tabs.tabs[restore.active];
 if (first) activate(first.id);
 
-// Shown after the splash screen once it exists (SPL); until then, after the first frame.
+if (splash) splashTab = tabs.active;
+
+// Typed before this script ran: the focused input kept it.
+if (input.value) {
+  splash?.dismiss();
+  flushInput();
+}
+
+// The tour comes after the splash screen (UI-07).
 if (init.tourPending) {
-  firstFrame.then(() => openDialog(tourDialog)).then(() => invoke("tour_mark_seen"));
+  Promise.all([firstFrame, splash?.closed])
+    .then(() => openDialog(tourDialog))
+    .then(() => invoke("tour_mark_seen"));
 }

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::platform::appearance::OsAppearance;
 
@@ -36,6 +36,8 @@ pub struct Settings {
     pub visual_bell: bool,
     /// Play the system alert sound on a bell (TERM-16).
     pub bell_sound: bool,
+    /// Show the splash screen when the app starts (SPL-07). Chosen in the settings file (#18).
+    pub show_splash: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +53,7 @@ impl Default for Settings {
             when_shell_exits: ShellExit::Close,
             visual_bell: true,
             bell_sound: false,
+            show_splash: true,
         }
     }
 }
@@ -191,6 +194,24 @@ impl SettingsStore {
     }
 }
 
+/// Sets the shell new tabs run, or `None` for the account's login shell (SI-01). Chosen when the
+/// shell won't start (SPL-09); kept for this run until the settings file arrives (#18). Whether
+/// the shell runs is checked when a session starts, which reports why it can't.
+#[tauri::command]
+pub fn settings_set_shell(
+    app: AppHandle,
+    store: State<'_, SettingsStore>,
+    shell: Option<String>,
+) -> Result<(), String> {
+    if let Some(shell) = &shell {
+        if !std::path::Path::new(shell).is_absolute() {
+            return Err(format!("The shell {shell} isn’t an absolute path."));
+        }
+    }
+    store.update(&app, |settings| settings.shell = shell);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_defaults_follow_appendix_c() {
+    fn defaults_follow_appendix_c() {
         let settings = serde_json::to_value(Settings::default()).unwrap();
         assert_eq!(settings["scrollbackLines"], 10_000);
         assert_eq!(settings["leftOptionKey"], "meta");
@@ -229,6 +250,7 @@ mod tests {
         assert_eq!(settings["whenShellExits"], "close");
         assert_eq!(settings["visualBell"], true);
         assert_eq!(settings["bellSound"], false);
+        assert_eq!(settings["showSplash"], true);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -48,6 +48,13 @@ const IDLE_POLL: Duration = Duration::from_secs(1);
 const RECOUNT_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a command waits for the worker to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a starting session checks whether its shell waits at the prompt.
+const READY_POLL: Duration = Duration::from_millis(25);
+/// A shell without a line editor counts as ready once it holds the terminal and has printed
+/// nothing for this long.
+const READY_QUIET: Duration = Duration::from_secs(1);
+/// Any session counts as ready this long after it started, so typed keys are never held for long.
+const READY_AT_LATEST: Duration = Duration::from_secs(5);
 
 /// Messages from a session to its tab.
 #[derive(Clone, Debug, Serialize)]
@@ -56,7 +63,13 @@ pub enum SessionEvent {
     Frame(Frame),
     Title(Titles),
     Bell,
-    Exited { code: Option<i32> },
+    /// The shell waits for input, once per session and never after `Exited` (SPL-03). Keys typed
+    /// before this are held by the tab, so they reach the prompt instead of being echoed ahead of
+    /// it (SPL-04).
+    Ready,
+    Exited {
+        code: Option<i32>,
+    },
 }
 
 type Sink = Box<dyn Fn(SessionEvent) + Send>;
@@ -237,6 +250,8 @@ impl Sessions {
             home: platform::home_dir(),
             app_name: options.app_name,
             cwd: cwd.clone(),
+            child,
+            startup: Some(Startup::new(Instant::now())),
             running: true,
         };
         std::thread::Builder::new()
@@ -409,7 +424,56 @@ struct Worker {
     home: PathBuf,
     app_name: String,
     cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// The first process on the terminal: `login`, or the program itself.
+    child: i32,
+    /// Until the shell waits for input; `None` once the tab was told, or the shell exited.
+    startup: Option<Startup>,
     running: bool,
+}
+
+/// A session's start, until its shell waits for input (SPL-03).
+struct Startup {
+    began: Instant,
+    last_output: Option<Instant>,
+    next_check: Instant,
+}
+
+impl Startup {
+    fn new(now: Instant) -> Self {
+        Self {
+            began: now,
+            last_output: None,
+            next_check: now + READY_POLL,
+        }
+    }
+
+    /// Whether the shell counts as ready: its line editor is reading; or, for a shell without
+    /// one, it holds the terminal and has been quiet for a while, rather than `login` or a program
+    /// its startup files run; or it has been starting for too long.
+    fn is_ready(
+        &self,
+        now: Instant,
+        line_editing: bool,
+        shell_holds_terminal: impl FnOnce() -> bool,
+    ) -> bool {
+        line_editing
+            || now >= self.began + READY_AT_LATEST
+            || now >= self.last_output.unwrap_or(self.began) + READY_QUIET && shell_holds_terminal()
+    }
+}
+
+/// Whether the shell itself is in the foreground of the terminal whose master side is `fd`.
+/// `child` is the first process on the terminal: `login`, or the shell or program itself.
+fn shell_holds_terminal(fd: RawFd, child: i32) -> bool {
+    let Some(foreground) = platform::foreground_pgid(fd) else {
+        return false;
+    };
+    let shell = platform::shell_pid(child);
+    if shell == child && platform::process_name(child).as_deref() == Some("login") {
+        // `login` hasn't started the shell yet.
+        return false;
+    }
+    platform::process_group(shell) == Some(foreground)
 }
 
 impl Worker {
@@ -433,6 +497,7 @@ impl Worker {
             if self.running {
                 self.recount_if_due();
                 self.render_if_due();
+                self.ready_if_due();
                 self.poll_if_due();
             }
         }
@@ -449,6 +514,9 @@ impl Worker {
         }
         if let Some(find) = self.find.as_ref().filter(|find| find.stale) {
             deadline = deadline.min(find.counted + RECOUNT_INTERVAL);
+        }
+        if let Some(startup) = &self.startup {
+            deadline = deadline.min(startup.next_check);
         }
         deadline
     }
@@ -545,6 +613,12 @@ impl Worker {
             Event::Wakeup => {
                 self.dirty = true;
                 self.next_poll = self.next_poll.min(Instant::now() + ACTIVE_POLL);
+                if let Some(startup) = &mut self.startup {
+                    // Output often comes with the prompt: look again right after drawing it.
+                    let now = Instant::now();
+                    startup.last_output = Some(now);
+                    startup.next_check = now;
+                }
                 if self.offset > 0 {
                     self.new_output = true;
                 }
@@ -583,6 +657,7 @@ impl Worker {
                     self.render();
                 }
                 self.exited.store(true, Ordering::Relaxed);
+                self.startup = None;
                 (self.sink)(SessionEvent::Exited {
                     code: self.exit_code,
                 });
@@ -694,6 +769,31 @@ impl Worker {
             span: Span::in_view(&term, found.start, found.end, false),
             text: found.text,
         })
+    }
+
+    /// Tells the tab once the shell waits for input, after the frame that shows its prompt.
+    fn ready_if_due(&mut self) {
+        let Some(startup) = &mut self.startup else {
+            return;
+        };
+        let now = Instant::now();
+        if now < startup.next_check {
+            return;
+        }
+        if self.dirty && self.visible {
+            // A frame is due first; check again once it is drawn.
+            startup.next_check = self.last_frame + FRAME_INTERVAL;
+            return;
+        }
+        startup.next_check = now + READY_POLL;
+        let fd = self.master.as_raw_fd();
+        let child = self.child;
+        if startup.is_ready(now, platform::line_editing(fd), || {
+            shell_holds_terminal(fd, child)
+        }) {
+            self.startup = None;
+            (self.sink)(SessionEvent::Ready);
+        }
     }
 
     fn render_if_due(&mut self) {
@@ -1083,7 +1183,7 @@ mod tests {
                     }
                 }
                 SessionEvent::Exited { code } => return (text, code),
-                SessionEvent::Title(_) | SessionEvent::Bell => {}
+                SessionEvent::Title(_) | SessionEvent::Bell | SessionEvent::Ready => {}
             }
         }
     }
@@ -1115,6 +1215,117 @@ mod tests {
         let (text, code) = collect_until_exit(&rx);
         assert!(text.contains("got:ping"), "frames were: {text:?}");
         assert_eq!(code, Some(0));
+    }
+
+    /// Waits for `Ready` or `Exited`; returns whether it was `Ready`, how long it took, and the
+    /// text drawn before it.
+    fn wait_ready(rx: &Receiver<SessionEvent>) -> (bool, Duration, String) {
+        let start = Instant::now();
+        let mut text = String::new();
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("session should get ready or exit")
+            {
+                SessionEvent::Ready => return (true, start.elapsed(), text),
+                SessionEvent::Exited { .. } => return (false, start.elapsed(), text),
+                SessionEvent::Frame(frame) => {
+                    for row in frame.lines {
+                        text.extend(row.1.into_iter().map(|run| run.1));
+                    }
+                }
+                SessionEvent::Title(_) | SessionEvent::Bell => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_is_ready_once_its_line_editor_reads() {
+        let sessions = Sessions::default();
+        let rx = spawn(&sessions, "/bin/zsh", &["-f", "-i"]);
+        let (ready, took, text) = wait_ready(&rx);
+        assert!(ready);
+        assert!(
+            took < READY_QUIET,
+            "the line editor was seen, not the fallback: {took:?}"
+        );
+        assert!(!text.trim().is_empty(), "the prompt is drawn first");
+    }
+
+    #[test]
+    fn a_program_leaving_canonical_mode_is_ready() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", "stty -icanon -echo; printf ok; sleep 3"],
+        );
+        let (ready, took, text) = wait_ready(&rx);
+        assert!(ready);
+        assert!(took < READY_QUIET, "{took:?}");
+        assert!(text.contains("ok"), "{text:?}");
+    }
+
+    #[test]
+    fn a_shell_without_a_line_editor_is_ready_once_it_waits_quietly() {
+        let sessions = Sessions::default();
+        let rx = spawn(&sessions, "/bin/sh", &["-c", "printf '$ '; read line"]);
+        let (ready, took, _) = wait_ready(&rx);
+        assert!(ready);
+        assert!(took >= READY_QUIET, "{took:?}");
+        assert!(took < READY_AT_LATEST, "{took:?}");
+    }
+
+    #[test]
+    fn a_program_run_while_starting_keeps_the_shell_starting() {
+        // Like a slow command in .zshrc: an interactive shell hands it the terminal, and it holds
+        // it quietly until it ends.
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/zsh",
+            &[
+                "-f",
+                "-i",
+                "-c",
+                "printf 'Last login'; /bin/sleep 2.5; exit 0",
+            ],
+        );
+        let (ready, took, _) = wait_ready(&rx);
+        assert!(!ready, "Exited came first, after {took:?}");
+    }
+
+    #[test]
+    fn a_shell_that_exits_at_once_is_never_ready() {
+        let sessions = Sessions::default();
+        let rx = spawn(&sessions, "/bin/sh", &["-c", "echo broken; exit 1"]);
+        let (ready, _, _) = wait_ready(&rx);
+        assert!(!ready, "Exited came first");
+        while let Ok(event) = rx.recv_timeout(Duration::from_millis(300)) {
+            assert!(
+                !matches!(event, SessionEvent::Ready),
+                "never Ready after Exited"
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_falls_back_on_a_quiet_shell_then_on_time() {
+        let now = Instant::now();
+        let holds = || true;
+        let busy = || false;
+        let mut startup = Startup::new(now);
+        assert!(!startup.is_ready(now, false, holds));
+        assert!(startup.is_ready(now, true, busy), "a line editor is enough");
+        let later = now + Duration::from_millis(300);
+        startup.last_output = Some(later);
+        assert!(!startup.is_ready(later + READY_QUIET / 2, false, holds));
+        assert!(startup.is_ready(later + READY_QUIET, false, holds));
+        assert!(
+            !startup.is_ready(later + READY_QUIET, false, busy),
+            "a program run by the startup files holds the terminal"
+        );
+        assert!(startup.is_ready(now + READY_AT_LATEST, false, busy));
     }
 
     #[test]

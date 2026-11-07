@@ -119,3 +119,16 @@ function usChar(code, shift) {
   const pair = US_KEYS[code];
   return pair ? pair[shift ? 1 : 0] : null;
 }
+
+/**
+ * Holds typing or a paste for a shell that isn't ready yet, to send once it is (SPL-04). Typed
+ * text joins the text before it; a paste stays separate, because it is sent as a paste.
+ *
+ * @param {({text: string} | {paste: string})[]} pending
+ * @param {{text: string} | {paste: string}} item
+ */
+export function holdInput(pending, item) {
+  const last = pending.at(-1);
+  if ("text" in item && last && "text" in last) last.text += item.text;
+  else pending.push({ ...item });
+}

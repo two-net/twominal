@@ -2,10 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createActionRouter } from "../../src/js/actions.js";
-import { runningMessage, sheetGroups } from "../../src/js/dialogs.js";
+import { runningMessage, sheetGroups, shellOptions } from "../../src/js/dialogs.js";
 import { fieldKeyAction, statusText } from "../../src/js/find-bar.js";
 import { indicatorItems } from "../../src/js/indicators.js";
-import { cssColor, exitMessage, runCells, spanRects, zoomedFontSize } from "../../src/js/terminal-view.js";
+import {
+  cssColor,
+  exitMessage,
+  failureReason,
+  rowText,
+  runCells,
+  spanRects,
+  zoomedFontSize,
+} from "../../src/js/terminal-view.js";
 
 test("indicators appear only for reported states", () => {
   assert.deepEqual(indicatorItems({ vimMode: null, private: false, scl: null }), []);
@@ -125,5 +133,39 @@ test("confirmations name the running programs", () => {
   assert.equal(
     runningMessage(["a", "b", "c", "d", "e"], "quit"),
     "“a”, “b” and 3 more programs are still running. Quitting Twominal will end them.",
+  );
+});
+
+test("the error view says why the shell didn't start", () => {
+  const error = "The shell /opt/fish set in Settings isn’t an executable file.";
+  assert.equal(failureReason({ error }), error);
+  assert.equal(failureReason({ code: 1 }), "The shell exited with status 1 while starting.");
+  assert.equal(failureReason({ code: 0 }), "The shell exited while starting.");
+  assert.equal(failureReason({ code: null }), "The shell was terminated while starting.");
+});
+
+test("a row's text keeps its gaps and wide characters, without trailing blanks", () => {
+  assert.equal(rowText(null), "");
+  assert.equal(rowText([[0, "zsh:", -1, -2, 0, -1], [5, "not found ", -1, -2, 0, -1]]), "zsh: not found");
+  assert.equal(rowText([[0, "中", -1, -2, 1 << 11, -1], [2, "x", -1, -2, 0, -1]]), "中x");
+  assert.equal(rowText([[3, "x", -1, -2, 0, -1]]), "   x");
+});
+
+test("the shell list marks the login shell and selects the shell in use", () => {
+  const choices = { shells: ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"], account: "/bin/zsh" };
+  const options = shellOptions({ ...choices, current: null });
+  assert.deepEqual(
+    options.map(({ value, login, checked }) => ({ value, login, checked })),
+    [
+      { value: null, login: true, checked: true },
+      { value: "/bin/bash", login: false, checked: false },
+      { value: "/opt/homebrew/bin/fish", login: false, checked: false },
+    ],
+  );
+  assert.equal(shellOptions({ ...choices, current: "/bin/bash" })[1].checked, true);
+  assert.equal(
+    shellOptions({ ...choices, current: "/gone" })[0].checked,
+    true,
+    "a shell that can't run isn't listed; the login shell is offered instead",
   );
 });

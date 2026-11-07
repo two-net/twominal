@@ -97,6 +97,30 @@ export function exitMessage(code) {
   return code === 0 ? "The shell exited." : `The shell exited with status ${code}.`;
 }
 
+/**
+ * Why the shell didn't start (SPL-09): the error from starting it, or how it ended before it
+ * was ready.
+ *
+ * @param {{error: string} | {code: number|null}} cause
+ */
+export function failureReason(cause) {
+  if ("error" in cause) return String(cause.error);
+  if (cause.code === null || cause.code === undefined) return "The shell was terminated while starting.";
+  if (cause.code === 0) return "The shell exited while starting.";
+  return `The shell exited with status ${cause.code} while starting.`;
+}
+
+/** The text of a row of runs, with blank cells as spaces and trailing blanks trimmed. */
+export function rowText(runs) {
+  let text = "";
+  let end = 0;
+  for (const run of runs ?? []) {
+    text += " ".repeat(Math.max(0, run[0] - end)) + run[1];
+    end = run[0] + runCells(run);
+  }
+  return text.trimEnd();
+}
+
 /** Measures one terminal cell in the current font, rounded to device pixels vertically. */
 export function measureCell(container) {
   const probe = document.createElement("div");
@@ -153,6 +177,9 @@ export class TerminalView {
     this.newOutput = false;
     this.find = null;
     this.layers = { selection: "null", matches: "[]", focused: "null", link: "null" };
+    /** The "Starting shell…" indicator and the error view, while they show. */
+    this.starting = null;
+    this.failure = null;
   }
 
   show() {
@@ -285,15 +312,87 @@ export class TerminalView {
     return { text: " ", wide: false };
   }
 
-  showFailure(message) {
+  /** Says the shell is still starting (SPL-03). Styles keep it out of sight for quick starts. */
+  showStarting() {
+    if (this.starting) return;
+    this.starting = document.createElement("div");
+    this.starting.className = "starting";
+    this.starting.setAttribute("role", "status");
+    this.starting.textContent = "Starting shell…";
+    this.element.append(this.starting);
+  }
+
+  hideStarting() {
+    this.starting?.remove();
+    this.starting = null;
+  }
+
+  /** The last `count` non-blank lines on screen. */
+  lastLines(count) {
+    return this.rowRuns
+      .map(rowText)
+      .filter((line) => line.trim())
+      .slice(-count);
+  }
+
+  /**
+   * Replaces the terminal with an error view that gives the reason and offers `actions`
+   * (SPL-09). Its first action is the default.
+   *
+   * @param {{reason: string, detail?: string, actions: {label: string, run: () => void}[]}} failure
+   */
+  showFailure({ reason, detail = "", actions }) {
+    this.hideStarting();
+    this.clearFailure();
     const failure = document.createElement("div");
     failure.className = "failure";
+    failure.setAttribute("role", "alert");
     const title = document.createElement("strong");
     title.textContent = "The shell didn’t start";
-    const detail = document.createElement("span");
-    detail.textContent = message;
-    failure.append(title, detail);
-    this.grid.replaceChildren(failure);
+    const message = document.createElement("span");
+    message.textContent = reason;
+    failure.append(title, message);
+    if (detail) {
+      const output = document.createElement("pre");
+      output.className = "failure-detail";
+      output.textContent = detail;
+      failure.append(output);
+    }
+    const buttons = document.createElement("div");
+    buttons.className = "dialog-actions";
+    actions.forEach(({ label, run }, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      if (index > 0) button.className = "secondary";
+      button.addEventListener("click", run);
+      buttons.append(button);
+    });
+    failure.append(buttons);
+    this.grid.hidden = true;
+    this.element.append(failure);
+    this.failure = failure;
+  }
+
+  /** Gives the keyboard to the error view's default action, if it shows. */
+  focusFailure() {
+    const button = this.failure?.querySelector("button");
+    button?.focus();
+    return Boolean(button);
+  }
+
+  /** Removes the error view and the failed shell's screen, for a new start. */
+  clearFailure() {
+    if (!this.failure) return;
+    this.failure.remove();
+    this.failure = null;
+    this.setRowCount(0);
+    this.placeCursor(null);
+    for (const kind of Object.keys(this.layers)) this.setLayer(kind, null);
+    this.mode = 0;
+    this.offset = 0;
+    this.newOutput = false;
+    this.grid.hidden = false;
   }
 
   /** Keeps the last screen and says that the shell has exited (TERM-14). */

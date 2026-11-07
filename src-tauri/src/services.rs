@@ -1,11 +1,13 @@
 //! Commands that give the frontend the platform services it uses directly: the clipboard
-//! (SI-05), installed fonts (SI-06), the default handler for links and files (SI-09) and the
-//! alert sound (TERM-16).
+//! (SI-05), installed fonts (SI-06), the default handler for links and files (SI-09), the
+//! alert sound (TERM-16) and the shells to choose from (SPL-09).
 
+use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::platform;
 use crate::session::Sessions;
+use crate::settings::SettingsStore;
 
 /// Copies the user's selection as plain text.
 #[tauri::command]
@@ -43,4 +45,26 @@ pub async fn open_external(
 #[tauri::command]
 pub fn bell_sound(app: AppHandle) {
     let _ = app.run_on_main_thread(platform::beep);
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellChoices {
+    /// The account's shell first, then those listed in `/etc/shells`, all runnable.
+    shells: Vec<String>,
+    /// The account's own shell, which choosing clears the setting for.
+    account: Option<String>,
+    /// The shell set in Settings, or `None` for the account's.
+    current: Option<String>,
+}
+
+/// The shells to offer when the shell won't start (SPL-09).
+#[tauri::command]
+pub async fn shells_list(settings: State<'_, SettingsStore>) -> Result<ShellChoices, String> {
+    let text = |shell: std::path::PathBuf| shell.to_string_lossy().into_owned();
+    Ok(ShellChoices {
+        shells: platform::available_shells().into_iter().map(text).collect(),
+        account: platform::account_shell().map(text),
+        current: settings.get().shell,
+    })
 }

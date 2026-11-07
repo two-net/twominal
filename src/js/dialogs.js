@@ -1,5 +1,6 @@
-// Dialogs: the Keyboard Shortcuts sheet (UI-06), the welcome tour (UI-07) and confirmations
-// before ending running programs (TERM-13), whose content is in index.html. The sheet lists the
+// Dialogs: the Keyboard Shortcuts sheet (UI-06), the welcome tour (UI-07), confirmations
+// before ending running programs (TERM-13) and choosing another shell when the shell won't start
+// (SPL-09), whose content is in index.html. The sheet lists the
 // effective bindings, the same ones the menu uses, so the user's changes appear there too.
 
 /**
@@ -88,4 +89,74 @@ export function confirmDialog(dialog, { title, message, confirm }) {
   dialog.querySelector('button[value="confirm"]').textContent = confirm;
   dialog.returnValue = "";
   return openDialog(dialog).then(() => dialog.returnValue === "confirm");
+}
+
+/**
+ * The shells to offer, each with whether it is selected: the one set in Settings, else the
+ * account's. Choosing the account's shell clears the setting, so `value` is null for it.
+ *
+ * @param {{shells: string[], account: string|null, current: string|null}} choices
+ * @returns {{path: string, value: string|null, login: boolean, checked: boolean}[]}
+ */
+export function shellOptions({ shells, account, current }) {
+  const selected = current && shells.includes(current) ? current : account;
+  return shells.map((path) => ({
+    path,
+    value: path === account ? null : path,
+    login: path === account,
+    checked: path === selected,
+  }));
+}
+
+/**
+ * Asks which shell to run. Resolves the chosen value (a path, or null for the account's shell),
+ * or undefined when cancelled.
+ *
+ * @param {HTMLDialogElement} dialog
+ * @param {{shells: string[], account: string|null, current: string|null}} choices
+ */
+export function chooseShellDialog(dialog, choices) {
+  if (dialog.open) return Promise.resolve(undefined);
+  const options = shellOptions(choices);
+  const items = options.map((option, index) => {
+    const label = document.createElement("label");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "shell";
+    radio.value = String(index);
+    radio.checked = option.checked;
+    const path = document.createElement("span");
+    path.className = "shell-path";
+    path.textContent = option.path;
+    label.append(radio, path);
+    if (option.login) {
+      const note = document.createElement("span");
+      note.className = "shell-note";
+      note.textContent = "Login shell";
+      label.append(note);
+    }
+    return label;
+  });
+  dialog.querySelector(".shell-list").replaceChildren(...items);
+  dialog.querySelector('button[value="choose"]').disabled = options.length === 0;
+  dialog.returnValue = "";
+  // ↩ on a shell chooses it, rather than pressing the form's first button, Cancel.
+  const done = new AbortController();
+  dialog.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Enter" || event.target.name !== "shell" || event.isComposing) return;
+      event.preventDefault();
+      dialog.close("choose");
+    },
+    { signal: done.signal },
+  );
+  const closed = openDialog(dialog);
+  dialog.querySelector('input[name="shell"]:checked')?.focus();
+  return closed.then(() => {
+    done.abort();
+    const picked = dialog.querySelector('input[name="shell"]:checked');
+    if (dialog.returnValue !== "choose" || !picked) return undefined;
+    return options[Number(picked.value)].value;
+  });
 }

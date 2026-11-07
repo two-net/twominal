@@ -22,6 +22,7 @@
       <textarea
         id="input"
         aria-label="Terminal input"
+        autofocus
         autocapitalize="off"
         autocomplete="off"
         autocorrect="off"
@@ -74,5 +75,32 @@
         <button value="done" autofocus>Start typing</button>
       </form>
     </dialog>
+
+    <dialog id="choose-shell" aria-labelledby="choose-shell-title">
+      <h2 id="choose-shell-title">Choose Another Shell</h2>
+      <p class="confirm-message">Twominal runs this shell in new tabs and windows.</p>
+      <form method="dialog">
+        <fieldset class="shell-list" aria-labelledby="choose-shell-title"></fieldset>
+        <div class="dialog-actions">
+          <button value="cancel" class="secondary">Cancel</button>
+          <button value="choose">Use Shell</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- The splash screen (SPL), shown only when the root has data-splash (splash.js). -->
+    <div id="splash" aria-hidden="true">
+      <div class="splash-content">
+        <svg class="splash-logo" viewBox="0 0 64 64" width="72" height="72">
+          <rect class="logo-tile" x="2" y="2" width="60" height="60" rx="15" />
+          <path class="logo-prompt" d="M18 21 L29 32 L18 43" />
+          <rect class="logo-cursor" x="34" y="19" width="12" height="26" rx="1.5" />
+        </svg>
+        <p class="wordmark splash-wordmark">
+          <span class="splash-name">twominal</span><span class="wordmark-cursor"></span>
+        </p>
+      </div>
+      <p class="splash-version"></p>
+    </div>
   </body>
 </html>

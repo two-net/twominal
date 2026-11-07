@@ -13,14 +13,14 @@ pub mod open;
 pub mod paths;
 mod shell;
 
-pub use shell::{home_dir, spawn_pty, Launch, PtySpec};
+pub use shell::{account_shell, available_shells, home_dir, spawn_pty, Launch, PtySpec};
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    beep, foreground_pgid, install_quit_guard, locale_identifier, process_cwd, process_group,
-    process_name, shell_pid,
+    beep, foreground_pgid, install_quit_guard, line_editing, locale_identifier, process_cwd,
+    process_group, process_name, shell_pid,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -30,6 +30,10 @@ mod fallback {
 
     pub fn foreground_pgid(_fd: RawFd) -> Option<i32> {
         None
+    }
+
+    pub fn line_editing(_fd: RawFd) -> bool {
+        false
     }
 
     pub fn process_name(_pid: i32) -> Option<String> {
@@ -60,6 +64,6 @@ mod fallback {
 }
 #[cfg(not(target_os = "macos"))]
 pub use fallback::{
-    beep, foreground_pgid, install_quit_guard, locale_identifier, process_cwd, process_group,
-    process_name, shell_pid,
+    beep, foreground_pgid, install_quit_guard, line_editing, locale_identifier, process_cwd,
+    process_group, process_name, shell_pid,
 };

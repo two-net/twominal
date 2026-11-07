@@ -183,6 +183,39 @@ fn resolve_shell(
         .map_or_else(|| PathBuf::from(FALLBACK_SHELL), Path::to_owned))
 }
 
+/// The shells the user can choose from when theirs won't start (SPL-09): the account's shell,
+/// then the ones listed in `/etc/shells` that can run.
+pub fn available_shells() -> Vec<PathBuf> {
+    let listed = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let mut shells: Vec<PathBuf> = account_shell().into_iter().collect();
+    for shell in parse_shells(&listed, is_executable) {
+        if !shells.contains(&shell) {
+            shells.push(shell);
+        }
+    }
+    shells
+}
+
+/// The shell set for the user's account, if it can run.
+pub fn account_shell() -> Option<PathBuf> {
+    account()
+        .map(|account| account.shell)
+        .filter(|shell| shell.is_absolute() && is_executable(shell))
+}
+
+/// The runnable absolute paths in an `/etc/shells` file, in order. `#` starts a comment.
+fn parse_shells(text: &str, is_executable: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut shells = Vec::new();
+    for line in text.lines() {
+        let entry = line.split('#').next().unwrap_or_default().trim();
+        let path = PathBuf::from(entry);
+        if path.is_absolute() && is_executable(&path) && !shells.contains(&path) {
+            shells.push(path);
+        }
+    }
+    shells
+}
+
 fn is_executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -307,6 +340,25 @@ mod tests {
             resolve(Some("fish"), None).is_err(),
             "relative paths are not searched"
         );
+    }
+
+    #[test]
+    fn shells_list_skips_comments_relative_paths_and_what_cannot_run() {
+        let text = "# List of acceptable shells\n\n/bin/bash\n  /bin/zsh  # default\nfish\n\
+                    /gone\n/bin/bash\n";
+        let runs = |path: &Path| path != Path::new("/gone");
+        assert_eq!(
+            parse_shells(text, runs),
+            [PathBuf::from("/bin/bash"), PathBuf::from("/bin/zsh")]
+        );
+    }
+
+    #[test]
+    fn available_shells_start_with_the_accounts() {
+        let shells = available_shells();
+        let account = account_shell().expect("the account's shell runs");
+        assert_eq!(shells.first(), Some(&account));
+        assert!(shells.contains(&PathBuf::from("/bin/zsh")), "{shells:?}");
     }
 
     #[test]

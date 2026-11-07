@@ -457,22 +457,57 @@ body.window-focused .cursor.blink {
   }
 }
 
+/* The shell is starting (SPL-03). Faded in late, so a quick start never shows it. */
+.terminal .starting {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  color: var(--muted);
+  font-family: var(--ui-font);
+  pointer-events: none;
+  animation: fade-in 200ms var(--ease-out) 400ms both;
+}
+
+/* The shell didn't start (SPL-09): why, its last output, and what to do. */
 .terminal .failure {
   position: absolute;
   inset: 0;
   display: grid;
   place-content: center;
-  gap: 4px;
+  justify-items: center;
+  gap: 6px;
+  padding: 16px;
   font-family: var(--ui-font);
   text-align: center;
   color: var(--muted);
+  cursor: default;
   -webkit-user-select: text;
   user-select: text;
+  animation: fade-in 160ms var(--ease-out);
 }
 
 .terminal .failure strong {
   color: var(--term-fg);
   font-size: 14px;
+}
+
+.failure-detail {
+  max-width: min(640px, 100%);
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--chrome);
+  font: 12px / 1.4 var(--mono-font);
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.terminal .failure .dialog-actions {
+  justify-content: center;
+  gap: 10px;
 }
 
 /* The shell exited and the tab stays open (TERM-14). */
@@ -835,7 +870,146 @@ dialog h2 {
   line-height: 1.5;
 }
 
-/* Reduced motion keeps short fades but drops movement. */
+/* Choosing another shell (SPL-09) */
+#choose-shell {
+  width: 420px;
+}
+
+.shell-list {
+  display: grid;
+  gap: 2px;
+  max-height: 240px;
+  margin: 14px 0 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: auto;
+}
+
+.shell-list label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+.shell-list label:has(:checked) {
+  background: var(--selection);
+}
+
+.shell-list input {
+  margin: 0;
+  accent-color: var(--cursor);
+}
+
+.shell-path {
+  flex: 1;
+  font-family: var(--mono-font);
+  font-size: 12px;
+}
+
+.shell-note {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* The splash screen (SPL). The backend shows it from the page's first frame through the root's
+   data-splash; it uses the theme's own colours, so it is never brighter than the terminal under
+   it (SPL-02). The entrance ends within 800 ms (SPL-01): the logo settles, the cursor types the
+   name, the version appears. splash.js fades it out. */
+#splash {
+  display: none;
+}
+
+:root[data-splash] #splash {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  background: var(--term-bg);
+  color: var(--term-fg);
+}
+
+.splash-content {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+}
+
+.splash-logo {
+  display: block;
+  animation: splash-logo-in 300ms var(--ease-out) both;
+}
+
+.logo-tile {
+  fill: var(--chrome);
+  stroke: var(--line);
+  stroke-width: 1.5;
+}
+
+.logo-prompt {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.logo-cursor {
+  fill: var(--cursor);
+}
+
+.splash-wordmark {
+  display: flex;
+  align-items: center;
+  /* The whole name and the cursor, so typing grows from a fixed left edge. */
+  width: calc(8ch + 0.63em);
+  margin: 0;
+  font-size: 32px;
+  /* Whole cells, so the typing reveals one letter at a time. */
+  letter-spacing: 0;
+}
+
+.splash-name {
+  width: 8ch;
+  overflow: hidden;
+  white-space: nowrap;
+  animation: splash-type 480ms steps(8, end) 160ms both;
+}
+
+#splash .wordmark-cursor {
+  animation-delay: 800ms;
+}
+
+.splash-version {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 20px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+  animation: fade-in 300ms var(--ease-out) 400ms both;
+}
+
+@keyframes splash-logo-in {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+}
+
+@keyframes splash-type {
+  from {
+    width: 0;
+  }
+}
+
+/* Reduced motion keeps short fades but drops movement. The splash is static and only fades in
+   (SPL-06). */
 :root[data-motion="reduced"] *,
 :root[data-motion="reduced"] *::before,
 :root[data-motion="reduced"] *::after {
@@ -853,6 +1027,19 @@ dialog h2 {
 
 :root[data-motion="reduced"] .wordmark-cursor {
   animation: none;
+}
+
+:root[data-motion="reduced"] .splash-name {
+  animation: none;
+}
+
+:root[data-motion="reduced"] .splash-logo {
+  animation-name: none;
+}
+
+:root[data-motion="reduced"] .splash-content,
+:root[data-motion="reduced"] .splash-version {
+  animation: fade-in 150ms var(--ease-out) both;
 }
 
 @keyframes fade-in {

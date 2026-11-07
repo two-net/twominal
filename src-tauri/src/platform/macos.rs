@@ -1,5 +1,6 @@
-//! macOS process queries for window titles (UI-03) and close confirmations (TERM-13), the
-//! user's locale (SI-02), the system beep (TERM-16) and the quit guard (TERM-13).
+//! macOS process queries for window titles (UI-03) and close confirmations (TERM-13), whether
+//! the shell waits at its prompt (SPL-03), the user's locale (SI-02), the system beep (TERM-16)
+//! and the quit guard (TERM-13).
 
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr};
@@ -21,6 +22,14 @@ pub fn locale_identifier() -> String {
 pub fn foreground_pgid(fd: RawFd) -> Option<i32> {
     let pgid = unsafe { libc::tcgetpgrp(fd) };
     (pgid > 0).then_some(pgid)
+}
+
+/// Whether a line editor is reading the terminal whose master side is `fd`: canonical mode is
+/// off, as zsh's ZLE, readline and fish leave it while they wait at a prompt. The master side
+/// reports the terminal's own settings.
+pub fn line_editing(fd: RawFd) -> bool {
+    let mut termios: libc::termios = unsafe { mem::zeroed() };
+    unsafe { libc::tcgetattr(fd, &mut termios) == 0 && termios.c_lflag & libc::ICANON == 0 }
 }
 
 /// The executable name of `pid`, or of another member of its process group when the group
@@ -198,6 +207,34 @@ mod tests {
     fn processes_of_other_users_have_names() {
         // launchd runs as root, like `login` above every shell.
         assert_eq!(process_name(1).as_deref(), Some("launchd"));
+    }
+
+    #[test]
+    fn line_editing_follows_canonical_mode() {
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        assert!(!line_editing(master), "a new terminal is canonical");
+        let mut termios: libc::termios = unsafe { mem::zeroed() };
+        unsafe {
+            assert_eq!(libc::tcgetattr(slave, &mut termios), 0);
+            termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+            assert_eq!(libc::tcsetattr(slave, libc::TCSANOW, &termios), 0);
+        }
+        assert!(line_editing(master));
+        unsafe {
+            libc::close(slave);
+            libc::close(master);
+        }
+        assert!(!line_editing(-1), "a closed descriptor reads nothing");
     }
 
     #[test]

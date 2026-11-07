@@ -1,5 +1,6 @@
 //! Windows: creation, focus tracking, per-window bootstrap data, and saving and restoring them
-//! across launches (TERM-18). Quitting asks first while programs run (TERM-13).
+//! across launches (TERM-18). Quitting asks first while programs run (TERM-13). The window in
+//! front at launch shows the splash screen; no later window does (SPL-01, SPL-08).
 //!
 //! Each window is one webview with its own tab bar; native window tabbing stays off. Tabs are
 //! owned by the window's frontend, sessions by `Sessions`.
@@ -42,6 +43,8 @@ pub struct Windows {
     tabs: Mutex<HashMap<String, (Vec<u64>, usize)>>,
     /// The current keyboard layout, for Option-as-Meta (TERM-12).
     keyboard: Mutex<LayoutMap>,
+    /// The window showing the splash screen, until its page asks (SPL-01).
+    splash: Mutex<Option<String>>,
     /// The user confirmed quitting with programs running.
     quit_confirmed: AtomicBool,
     /// The windows were saved for this quit.
@@ -69,31 +72,63 @@ impl Windows {
     pub fn set_keyboard_layout(&self, layout: LayoutMap) {
         *self.keyboard.lock().unwrap() = layout;
     }
+
+    /// Whether `label` shows the splash screen. Answers yes once, so a reloaded page doesn't
+    /// show it again.
+    fn take_splash(&self, label: &str) -> bool {
+        let mut splash = self.splash.lock().unwrap();
+        if splash.as_deref() != Some(label) {
+            return false;
+        }
+        *splash = None;
+        true
+    }
 }
 
-/// Opens a window whose first tab starts in `cwd`, or in the home directory.
+/// Opens the windows of a cold start: those saved at the last quit (TERM-18), or one new window
+/// (TERM-01). The last one opened ends up in front and shows the splash screen, unless the user
+/// turned it off (SPL-01, SPL-07).
+pub fn open_at_launch(app: &AppHandle, saved: Vec<SavedWindow>) -> tauri::Result<()> {
+    let splash = app.state::<SettingsStore>().get().show_splash;
+    if saved.is_empty() {
+        open_with(app, None, None, splash)?;
+        return Ok(());
+    }
+    let last = saved.len() - 1;
+    for (index, window) in saved.into_iter().enumerate() {
+        reopen(app, window, splash && index == last)?;
+    }
+    Ok(())
+}
+
+/// Shows the splash layer from the page's first frame, before any of its scripts run.
+const SPLASH_SCRIPT: &str = "document.documentElement.dataset.splash = \"\";";
+
+/// Opens a window whose first tab starts in `cwd`, or in the home directory. Never with the
+/// splash screen (SPL-08).
 pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindow> {
     let restore = cwd.map(|cwd| Restore {
         tabs: vec![cwd],
         active: 0,
     });
-    open_with(app, restore, None)
+    open_with(app, restore, None, false)
 }
 
 /// Reopens a window saved at the last quit.
-pub fn reopen(app: &AppHandle, saved: SavedWindow) -> tauri::Result<WebviewWindow> {
+fn reopen(app: &AppHandle, saved: SavedWindow, splash: bool) -> tauri::Result<WebviewWindow> {
     let frame = saved.frame.filter(|frame| on_screen(app, frame));
     let restore = (!saved.tabs.is_empty()).then(|| Restore {
         active: saved.active.min(saved.tabs.len() - 1),
         tabs: saved.tabs,
     });
-    open_with(app, restore, frame)
+    open_with(app, restore, frame, splash)
 }
 
 fn open_with(
     app: &AppHandle,
     restore: Option<Restore>,
     frame: Option<WindowFrame>,
+    splash: bool,
 ) -> tauri::Result<WebviewWindow> {
     let windows = app.state::<Windows>();
     let label = format!("win-{}", windows.next.fetch_add(1, Ordering::Relaxed) + 1);
@@ -116,6 +151,11 @@ fn open_with(
         builder = builder
             .position(frame.x, frame.y)
             .inner_size(frame.width.max(360.0), frame.height.max(200.0));
+    }
+    if splash {
+        // In the page's first frame, already in the effective theme (SPL-02).
+        builder = builder.initialization_script(SPLASH_SCRIPT);
+        *windows.splash.lock().unwrap() = Some(label.clone());
     }
     let window = builder.build()?;
     // A new window becomes key; its focus event can arrive before it is registered.
@@ -258,12 +298,17 @@ pub struct WindowInit {
     keymap: Vec<Binding>,
     keyboard_layout: LayoutMap,
     tour_pending: bool,
+    /// This window shows the splash screen (SPL-01).
+    splash: bool,
+    /// The app version, for the splash screen (SPL-10).
+    version: String,
     debug: bool,
 }
 
 /// Everything a window's frontend needs to start.
 #[tauri::command]
 pub fn window_init(
+    app: AppHandle,
     window: WebviewWindow,
     windows: State<'_, Windows>,
     store: State<'_, SettingsStore>,
@@ -277,6 +322,8 @@ pub fn window_init(
         settings,
         appearance: store.appearance(),
         tour_pending: state.take_tour_pending(),
+        splash: windows.take_splash(window.label()),
+        version: app.package_info().version.to_string(),
         debug: cfg!(debug_assertions),
     }
 }
@@ -313,4 +360,25 @@ pub fn app_quit(app: AppHandle, windows: State<'_, Windows>) {
     windows.quit_confirmed.store(true, Ordering::SeqCst);
     save_for_relaunch(&app);
     app.exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_splash_shows_once_and_only_in_its_window() {
+        let windows = Windows::default();
+        assert!(
+            !windows.take_splash("win-1"),
+            "no splash until a launch window asks"
+        );
+        *windows.splash.lock().unwrap() = Some("win-2".into());
+        assert!(!windows.take_splash("win-1"));
+        assert!(windows.take_splash("win-2"));
+        assert!(
+            !windows.take_splash("win-2"),
+            "a reload doesn't show it again"
+        );
+    }
 }
