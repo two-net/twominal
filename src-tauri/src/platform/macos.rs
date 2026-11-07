@@ -1,9 +1,16 @@
-//! macOS process queries for window titles (UI-03).
+//! macOS process queries for window titles (UI-03), and the user's locale (SI-02).
 
 use std::ffi::{c_void, CStr};
 use std::mem;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
+
+use objc2_foundation::NSLocale;
+
+/// The user's language and region as a locale identifier, e.g. `en_GB` or `zh-Hans_CN`.
+pub fn locale_identifier() -> String {
+    NSLocale::currentLocale().localeIdentifier().to_string()
+}
 
 /// The foreground process group of the terminal whose master side is `fd`.
 pub fn foreground_pgid(fd: RawFd) -> Option<i32> {

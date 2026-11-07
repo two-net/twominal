@@ -181,6 +181,26 @@ export class TerminalView {
     element.classList.add("blink");
   }
 
+  /**
+   * The text of `range` within this view, one line per row, or null if the range lies outside
+   * it. Rows are positioned boxes, so the browser's own text of a selection runs them together.
+   */
+  selectedText(range) {
+    if (!range.intersectsNode(this.grid)) return null;
+    const lines = [];
+    for (const row of this.rowElements) {
+      if (!range.intersectsNode(row)) continue;
+      const part = document.createRange();
+      part.selectNodeContents(row);
+      if (row.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
+      if (row.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
+      lines.push(part.toString());
+    }
+    // Dragging past the last line selects the empty rows below it; leave them out.
+    while (lines.length > 1 && lines.at(-1) === "") lines.pop();
+    return lines.join("\n");
+  }
+
   cellAt(row, col) {
     for (const [start, text, , , flags] of this.rowRuns[row] ?? []) {
       if (flags & FLAG.WIDE) {

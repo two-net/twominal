@@ -1,14 +1,15 @@
 //! App state that is not a setting, such as whether the welcome tour was shown (UI-07).
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
+
+use crate::platform::fs::write_private_atomic;
 
 /// Bump when the tour's content changes enough to show it again.
 pub const TOUR_VERSION: u32 = 1;
@@ -55,19 +56,7 @@ impl StateStore {
 
     /// Writes atomically, readable by the owner only (SEC-02).
     fn save(&self, state: &AppState) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(state)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &self.path)
+        write_private_atomic(&self.path, &serde_json::to_vec_pretty(state)?)
     }
 }
 

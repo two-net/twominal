@@ -1,6 +1,7 @@
 // App and UI for one window: tabs, input routing, titles, overlays and dialogs.
 
 import { createActionRouter } from "./actions.js";
+import { applyAppearance } from "./appearance.js";
 import { openDialog, openShortcutsSheet } from "./dialogs.js";
 import { Indicators } from "./indicators.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
@@ -12,6 +13,7 @@ import { MODE, TerminalView, fitGrid, measureCell } from "./terminal-view.js";
 const appWindow = currentWindow();
 const init = await invoke("window_init");
 let settings = init.settings;
+applyAppearance(document.documentElement, init.appearance);
 
 const area = document.getElementById("terminal-area");
 const views = document.getElementById("views");
@@ -188,7 +190,10 @@ function send(data) {
 // Left Option is Meta and right Option types characters, the TERM-12 default.
 const optionDown = { AltLeft: false, AltRight: false };
 
-input.addEventListener("keydown", (event) => {
+input.addEventListener("keydown", onKeydown);
+
+/** Sends special keys to the session. Text arrives through the input element instead. */
+function onKeydown(event) {
   if (event.code in optionDown) optionDown[event.code] = true;
   if (event.isComposing || event.keyCode === 229) return;
   const view = tabs.active?.view;
@@ -199,7 +204,7 @@ input.addEventListener("keydown", (event) => {
   if (bytes === null) return;
   event.preventDefault();
   send(bytes);
-});
+}
 
 input.addEventListener("keyup", (event) => {
   if (event.code in optionDown) optionDown[event.code] = false;
@@ -221,6 +226,17 @@ function flushInput() {
   send(text);
 }
 
+// Copying puts plain text on the clipboard, without the terminal's colours and fonts (SI-05).
+document.addEventListener("copy", (event) => {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
+  const range = selection.getRangeAt(0);
+  const text = tabs.active?.view.selectedText(range) ?? selection.toString();
+  if (!text) return;
+  event.preventDefault();
+  invoke("clipboard_write_text", { text });
+});
+
 input.addEventListener("paste", (event) => {
   event.preventDefault();
   const text = event.clipboardData?.getData("text/plain");
@@ -228,11 +244,17 @@ input.addEventListener("paste", (event) => {
   if (text && session) invoke("session_paste", { id: session, text });
 });
 
-// Keys typed while the terminal text is selected still reach the shell.
+// Keys typed while the terminal text is selected still reach the shell, and so does ⌘V. Other ⌘
+// shortcuts leave focus alone: moving it would drop the selection before Copy sees it.
 document.addEventListener(
   "keydown",
-  () => {
-    if (document.activeElement !== input && !document.querySelector("dialog[open]")) input.focus();
+  (event) => {
+    if (event.metaKey && event.key.toLowerCase() !== "v") return;
+    if (document.activeElement === input || document.querySelector("dialog[open]")) return;
+    input.focus();
+    // This event was already aimed elsewhere, so the input's own handler won't see it. Text still
+    // lands in the input, now focused; special keys such as ⌃U or ↩ are sent from here.
+    onKeydown(event);
   },
   { capture: true },
 );
@@ -291,6 +313,7 @@ const runAction = createActionRouter({
 });
 
 listenHere("menu-action", (event) => runAction(event.payload));
+listenAll("appearance-changed", (event) => applyAppearance(document.documentElement, event.payload));
 listenAll("settings-changed", (event) => {
   settings = event.payload;
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));

@@ -1,6 +1,9 @@
+mod editor;
 mod keymap;
+mod manpage;
 mod menu;
 mod platform;
+mod services;
 mod session;
 mod settings;
 mod state;
@@ -25,6 +28,20 @@ pub fn run() {
         .setup(|app| {
             let state_path = app.path().app_data_dir()?.join("state.json");
             app.manage(StateStore::load(state_path));
+
+            // Setup runs on the main thread, where the OS appearance can be read and watched.
+            let handle = app.handle().clone();
+            let os = platform::appearance::watch(move |os| {
+                if handle
+                    .state::<SettingsStore>()
+                    .set_os_appearance(&handle, os)
+                {
+                    windows::apply_appearance(&handle);
+                }
+            });
+            app.state::<SettingsStore>()
+                .set_os_appearance(app.handle(), os);
+
             menu::install(app.handle())?;
             windows::open(app.handle(), None)?;
             Ok(())
@@ -45,6 +62,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            services::clipboard_write_text,
+            services::fonts_monospaced,
+            services::open_external,
             session::session_spawn,
             session::session_input,
             session::session_paste,

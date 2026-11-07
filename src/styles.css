@@ -1,7 +1,7 @@
-/* Design tokens. Light and dark follow the OS (the System theme); Dark/Light settings arrive
-   with the themes work, which swaps these values rather than the rules below. */
+/* Design tokens. The root's data-theme, data-motion and data-contrast attributes carry the
+   effective appearance (appearance.js); rules follow them rather than OS media queries. */
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
 
   --term-bg: #16181d;
   --term-fg: #d9dce3;
@@ -33,6 +33,8 @@
   --ansi-15: #f2f4f8;
 
   --ui-font: system-ui, -apple-system, sans-serif;
+  /* Glyphs the font lacks (emoji, CJK, symbols, Powerline and Nerd Font icons) come from the
+     system's fallback fonts (SI-06). */
   --mono-font: ui-monospace, "SF Mono", Menlo, monospace;
   --term-font-size: 13px;
   --term-line-height: 1.2;
@@ -48,37 +50,36 @@
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    --term-bg: #f6f7f9;
-    --term-fg: #23262e;
-    --chrome: #e9ebef;
-    --chrome-hover: #dfe2e8;
-    --line: #d3d7de;
-    --muted: #5e6472;
-    --cursor: #9a6a00;
-    --cursor-text: #f6f7f9;
-    --selection: rgb(154 106 0 / 0.2);
-    --dialog-bg: #f6f7f9;
-    --shadow: rgb(20 24 32 / 0.2);
+:root[data-theme="light"] {
+  color-scheme: light;
+  --term-bg: #f6f7f9;
+  --term-fg: #23262e;
+  --chrome: #e9ebef;
+  --chrome-hover: #dfe2e8;
+  --line: #d3d7de;
+  --muted: #5e6472;
+  --cursor: #9a6a00;
+  --cursor-text: #f6f7f9;
+  --selection: rgb(154 106 0 / 0.2);
+  --dialog-bg: #f6f7f9;
+  --shadow: rgb(20 24 32 / 0.2);
 
-    --ansi-0: #23262e;
-    --ansi-1: #c4323f;
-    --ansi-2: #2f7d3d;
-    --ansi-3: #8a6200;
-    --ansi-4: #2f5fc4;
-    --ansi-5: #8e44b8;
-    --ansi-6: #137c87;
-    --ansi-7: #6b7180;
-    --ansi-8: #8a90a0;
-    --ansi-9: #d9434f;
-    --ansi-10: #3a8f4a;
-    --ansi-11: #a07400;
-    --ansi-12: #3f70d8;
-    --ansi-13: #a055cc;
-    --ansi-14: #1a8f9b;
-    --ansi-15: #3a3f4b;
-  }
+  --ansi-0: #23262e;
+  --ansi-1: #c4323f;
+  --ansi-2: #2f7d3d;
+  --ansi-3: #8a6200;
+  --ansi-4: #2f5fc4;
+  --ansi-5: #8e44b8;
+  --ansi-6: #137c87;
+  --ansi-7: #6b7180;
+  --ansi-8: #8a90a0;
+  --ansi-9: #d9434f;
+  --ansi-10: #3a8f4a;
+  --ansi-11: #a07400;
+  --ansi-12: #3f70d8;
+  --ansi-13: #a055cc;
+  --ansi-14: #1a8f9b;
+  --ansi-15: #3a3f4b;
 }
 
 * {
@@ -344,6 +345,9 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   height: var(--cell-h);
   pointer-events: none;
   white-space: pre;
+  /* A block cursor redraws the character under it; keep that copy out of selections. */
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .cursor[hidden] {
@@ -610,23 +614,21 @@ dialog h2 {
   line-height: 1.5;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0ms !important;
-  }
+/* Reduced motion keeps short fades but drops movement. */
+:root[data-motion="reduced"] *,
+:root[data-motion="reduced"] *::before,
+:root[data-motion="reduced"] *::after {
+  transition-duration: 0ms !important;
+}
 
-  /* Reduced motion keeps short fades but drops movement. */
-  .tab.entering,
-  .test-overlay,
-  dialog[open] {
-    animation-name: fade-in;
-  }
+:root[data-motion="reduced"] .tab.entering,
+:root[data-motion="reduced"] .test-overlay,
+:root[data-motion="reduced"] dialog[open] {
+  animation-name: fade-in;
+}
 
-  .wordmark-cursor {
-    animation: none;
-  }
+:root[data-motion="reduced"] .wordmark-cursor {
+  animation: none;
 }
 
 @keyframes fade-in {

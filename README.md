@@ -32,8 +32,21 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `tauri`, `tauri-build` | Windows, menus, webview and IPC. |
 | `serde`, `serde_json` | Data sent to the frontend and the app state file. |
 | `alacritty_terminal` | Terminal Core: escape-sequence parser, grid, scrollback, reflow and damage tracking, plus the pseudo-terminal and its I/O loop. |
-| `libc` | macOS process queries for window titles (foreground process, its name and directory). Already a dependency of Tauri. |
+| `libc` | macOS process queries for window titles (foreground process, its name and directory), and the account's login shell. Already a dependency of Tauri. |
+| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, the clipboard, the user's locale, and opening links and files. Already dependencies of Tauri. |
+| `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
+
+Gzipped manual pages are read with the system's `gzip` rather than a decompression crate.
+
+## Files
+
+| What | Where |
+|---|---|
+| Settings file | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/` |
+| History and app state | `~/Library/Application Support/com.two.twominal/` |
+
+Both are readable by their owner only.
 
 ## Recommended IDE Setup
 

@@ -77,7 +77,8 @@ export function tabBarVisible(count, alwaysShow) {
   return Boolean(alwaysShow) || count > 1;
 }
 
-const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+// Follows the effective appearance (appearance.js), not the OS directly.
+const reducedMotion = () => document.documentElement.dataset.motion === "reduced";
 
 export class TabBar {
   /**

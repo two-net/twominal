@@ -301,7 +301,11 @@ pub mod test {
 
     impl<T: EventListener> Harness<T> {
         pub fn with_listener(cols: usize, rows: usize, listener: T) -> Self {
-            let term = Term::new(Config::default(), &Size { cols, rows }, listener);
+            Self::with_config(cols, rows, Config::default(), listener)
+        }
+
+        pub fn with_config(cols: usize, rows: usize, config: Config, listener: T) -> Self {
+            let term = Term::new(config, &Size { cols, rows }, listener);
             Self {
                 term,
                 parser: Processor::new(),

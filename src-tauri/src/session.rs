@@ -19,13 +19,13 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, TermMode};
 use alacritty_terminal::Term;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State, WebviewWindow};
 
-use crate::platform::{self, PtySpec};
+use crate::platform::{self, Launch, PtySpec};
 use crate::settings::SettingsStore;
 use crate::term_core::{self, Frame, Size};
 use crate::title::{TitleState, Titles};
@@ -47,6 +47,8 @@ pub enum SessionEvent {
 }
 
 type Sink = Box<dyn Fn(SessionEvent) + Send>;
+/// Receives text that a program put on the clipboard (OSC 52).
+type ClipboardSink = Box<dyn Fn(String) + Send>;
 
 enum WorkerMsg {
     Term(Event),
@@ -80,11 +82,29 @@ struct Session {
 pub struct SpawnOptions {
     pub size: WindowSize,
     pub cwd: PathBuf,
-    /// Program and arguments to run instead of the login shell.
-    pub shell: Option<(String, Vec<String>)>,
+    pub launch: Launch,
     pub scrollback: usize,
+    /// Whether programs may write the clipboard (SEC-05).
+    pub allow_clipboard_writes: bool,
+    pub clipboard: ClipboardSink,
     pub app_name: String,
     pub app_version: String,
+}
+
+/// The terminal's configuration. Programs may at most write the clipboard, never read it
+/// (SEC-05).
+fn term_config(scrollback: usize, allow_clipboard_writes: bool) -> Config {
+    Config {
+        scrolling_history: scrollback,
+        // kitty_keyboard stays off: 0.26 can panic when its keyboard mode stack overflows.
+        kitty_keyboard: false,
+        osc52: if allow_clipboard_writes {
+            Osc52::OnlyCopy
+        } else {
+            Osc52::Disabled
+        },
+        ..Config::default()
+    }
 }
 
 /// All sessions of the app, keyed by an id that is never reused.
@@ -101,7 +121,7 @@ impl Sessions {
 
         let pty = platform::spawn_pty(
             PtySpec {
-                shell: options.shell,
+                launch: options.launch,
                 cwd: options.cwd.clone(),
                 size,
                 app_version: options.app_version,
@@ -113,12 +133,7 @@ impl Sessions {
 
         let (tx, rx) = mpsc::channel();
         let listener = Listener(tx.clone());
-        // kitty_keyboard stays off: 0.26 can panic when its keyboard mode stack overflows.
-        let config = Config {
-            scrolling_history: options.scrollback,
-            kitty_keyboard: false,
-            ..Config::default()
-        };
+        let config = term_config(options.scrollback, options.allow_clipboard_writes);
         let grid = Size {
             cols: usize::from(size.num_cols),
             rows: usize::from(size.num_lines),
@@ -136,6 +151,7 @@ impl Sessions {
             pty: pty_tx,
             master: master.clone(),
             sink,
+            clipboard: options.clipboard,
             size,
             visible: true,
             dirty: false,
@@ -209,6 +225,7 @@ struct Worker {
     pty: EventLoopSender,
     master: Arc<File>,
     sink: Sink,
+    clipboard: ClipboardSink,
     size: WindowSize,
     /// Hidden tabs get no frames; they get a full one when shown again.
     visible: bool,
@@ -321,6 +338,11 @@ impl Worker {
                     .pty
                     .send(Msg::Input(format(self.size).into_bytes().into()));
             }
+            // macOS has no primary selection, so only the clipboard proper is written.
+            Event::ClipboardStore(ClipboardType::Clipboard, text) => (self.clipboard)(text),
+            // Programs never read the clipboard (SEC-05). The terminal is configured not to ask,
+            // and a request that got through anyway is dropped unanswered.
+            Event::ClipboardLoad(..) => {}
             Event::ChildExit(status) => self.exit_code = status.code(),
             Event::Exit => {
                 if self.dirty && self.visible {
@@ -331,7 +353,7 @@ impl Worker {
                 });
                 self.running = false;
             }
-            // Colour queries (THM-06), clipboard (VIM-23), bell (TERM-16) and the rest come later.
+            // Colour queries (THM-06), bell (TERM-16) and the rest come later.
             _ => {}
         }
     }
@@ -441,8 +463,12 @@ pub async fn session_spawn(
     let options = SpawnOptions {
         size: window_size(cols, rows, cell_width, cell_height),
         cwd,
-        shell: settings.shell.map(|shell| (shell, vec!["-l".to_owned()])),
+        launch: Launch::LoginShell(settings.shell.map(PathBuf::from)),
         scrollback: settings.scrollback_lines,
+        allow_clipboard_writes: settings.allow_clipboard_writes,
+        clipboard: Box::new(|text| {
+            platform::clipboard::write_text(&text);
+        }),
         app_name: info.name.clone(),
         app_version: info.version.to_string(),
     };
@@ -502,24 +528,37 @@ pub fn session_close(sessions: State<'_, Sessions>, id: u64) {
 mod tests {
     use super::*;
 
-    fn spawn(sessions: &Sessions, program: &str, args: &[&str]) -> Receiver<SessionEvent> {
-        let (tx, rx) = mpsc::channel();
-        let options = SpawnOptions {
+    fn options(launch: Launch) -> SpawnOptions {
+        SpawnOptions {
             size: window_size(40, 5, 8.0, 16.0),
             cwd: std::env::temp_dir(),
-            shell: Some((
-                program.into(),
-                args.iter().map(|arg| arg.to_string()).collect(),
-            )),
+            launch,
             scrollback: 100,
+            allow_clipboard_writes: true,
+            clipboard: Box::new(|_| panic!("unexpected clipboard write")),
             app_name: "Twominal".into(),
             app_version: "0.0.0".into(),
-        };
+        }
+    }
+
+    fn program(program: &str, args: &[&str]) -> Launch {
+        Launch::Program(
+            program.into(),
+            args.iter().map(|arg| arg.to_string()).collect(),
+        )
+    }
+
+    fn spawn_with(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
+        let (tx, rx) = mpsc::channel();
         let sink: Sink = Box::new(move |event| {
             let _ = tx.send(event);
         });
         sessions.spawn("win-test", options, sink).unwrap();
         rx
+    }
+
+    fn spawn(sessions: &Sessions, program_name: &str, args: &[&str]) -> Receiver<SessionEvent> {
+        spawn_with(sessions, options(program(program_name, args)))
     }
 
     fn collect_until_exit(rx: &Receiver<SessionEvent>) -> (String, Option<i32>) {
@@ -576,6 +615,98 @@ mod tests {
         let _rx = spawn(&sessions, "/bin/sleep", &["30"]);
         sessions.close_window("win-test");
         assert!(sessions.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn login_shell_runs_as_a_login_shell_with_the_si_02_environment() {
+        let sessions = Sessions::default();
+        let rx = spawn_with(
+            &sessions,
+            options(Launch::LoginShell(Some(PathBuf::from("/bin/sh")))),
+        );
+        sessions
+            .send(
+                1,
+                WorkerMsg::Input(b"echo \"<$0 $SHELL $TERM $TERM_PROGRAM>\"; exit 0\r".to_vec()),
+            )
+            .unwrap();
+        let (text, code) = collect_until_exit(&rx);
+        assert!(
+            text.contains("<-sh /bin/sh xterm-256color Twominal>"),
+            "frames were: {text:?}"
+        );
+        assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn a_shell_set_in_settings_must_exist() {
+        let sessions = Sessions::default();
+        let (tx, _rx) = mpsc::channel();
+        let sink: Sink = Box::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let launch = Launch::LoginShell(Some(PathBuf::from("/no/such/shell")));
+        let err = sessions
+            .spawn("win-test", options(launch), sink)
+            .map(drop)
+            .unwrap_err();
+        assert!(err.to_string().contains("/no/such/shell"), "{err}");
+    }
+
+    #[test]
+    fn programs_can_write_the_clipboard() {
+        let sessions = Sessions::default();
+        let (clip_tx, clip_rx) = mpsc::channel();
+        let mut options = options(program(
+            "/bin/sh",
+            &["-c", r"printf '\033]52;c;aGVsbG8=\007'"],
+        ));
+        options.clipboard = Box::new(move |text| {
+            let _ = clip_tx.send(text);
+        });
+        let rx = spawn_with(&sessions, options);
+        collect_until_exit(&rx);
+        assert_eq!(clip_rx.try_recv().as_deref(), Ok("hello"));
+    }
+
+    #[test]
+    fn clipboard_writes_can_be_turned_off() {
+        let sessions = Sessions::default();
+        let mut options = options(program(
+            "/bin/sh",
+            &["-c", r"printf '\033]52;c;aGVsbG8=\007'"],
+        ));
+        options.allow_clipboard_writes = false;
+        let rx = spawn_with(&sessions, options);
+        collect_until_exit(&rx);
+    }
+
+    #[test]
+    fn programs_cannot_read_the_clipboard() {
+        use crate::term_core::test::{Events, Harness};
+
+        for allow_writes in [true, false] {
+            let events = Events::default();
+            let mut harness =
+                Harness::with_config(10, 2, term_config(100, allow_writes), events.clone());
+            harness.feed(b"\x1b]52;c;?\x07\x1b]52;p;?\x07\x1b]52;c;aGk=\x07");
+            let events = events.0.lock().unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::ClipboardLoad(..))),
+                "{events:?}"
+            );
+            let stored: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ClipboardStore(ClipboardType::Clipboard, text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = if allow_writes { &["hi"] } else { &[] };
+            assert_eq!(stored, expected);
+        }
     }
 
     #[test]

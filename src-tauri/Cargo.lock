@@ -3724,8 +3724,14 @@ name = "twominal"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "block2",
  "libc",
  "muda",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-text",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",

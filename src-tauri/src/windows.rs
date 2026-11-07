@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
+use tauri::window::Color;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::keymap::{self, Binding};
 use crate::session::Sessions;
-use crate::settings::{Settings, SettingsStore};
+use crate::settings::{Appearance, Settings, SettingsStore};
 use crate::state::StateStore;
 
 #[derive(Default)]
@@ -54,7 +55,11 @@ pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindo
             .unwrap()
             .insert(label.clone(), cwd);
     }
+    // The page starts in the current appearance; `appearance-changed` keeps it there.
+    let appearance = app.state::<SettingsStore>().appearance();
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .initialization_script(appearance.init_script())
+        .background_color(background(appearance))
         .title(&app.package_info().name)
         .inner_size(800.0, 600.0)
         .min_inner_size(360.0, 200.0)
@@ -62,6 +67,21 @@ pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindo
     // A new window becomes key; its focus event can arrive before it is registered.
     windows.set_focused(&label);
     Ok(window)
+}
+
+/// Repaints every window's background in the effective theme. macOS draws the title bar in the
+/// window's background colour, so this keeps the window chrome in step with the page (THM-03).
+pub fn apply_appearance(app: &AppHandle) {
+    let color = background(app.state::<SettingsStore>().appearance());
+    for window in app.webview_windows().values() {
+        let _ = window.set_background_color(Some(color));
+    }
+}
+
+/// The colour a window shows before its page draws, and behind its title bar.
+fn background(appearance: Appearance) -> Color {
+    let (r, g, b) = appearance.background();
+    Color(r, g, b, 255)
 }
 
 /// The window that menu actions go to: the focused one, or the one focused last while
@@ -83,6 +103,7 @@ pub fn menu_target(app: &AppHandle) -> Option<String> {
 pub struct WindowInit {
     initial_cwd: Option<PathBuf>,
     settings: Settings,
+    appearance: Appearance,
     keymap: Vec<Binding>,
     tour_pending: bool,
     debug: bool,
@@ -93,14 +114,15 @@ pub struct WindowInit {
 pub fn window_init(
     window: WebviewWindow,
     windows: State<'_, Windows>,
-    settings: State<'_, SettingsStore>,
+    store: State<'_, SettingsStore>,
     state: State<'_, StateStore>,
 ) -> WindowInit {
-    let settings = settings.get();
+    let settings = store.get();
     WindowInit {
         initial_cwd: windows.initial_cwd.lock().unwrap().remove(window.label()),
         keymap: keymap::bindings(&settings.keymap),
         settings,
+        appearance: store.appearance(),
         tour_pending: state.take_tour_pending(),
         debug: cfg!(debug_assertions),
     }

@@ -1,0 +1,64 @@
+//! Per-user locations (SI-10).
+//!
+//! The settings file lives in the XDG configuration directory, where terminal users look for a
+//! file to edit by hand. History and app state are data, kept in the app's data directory
+//! (`~/Library/Application Support/<identifier>`, from Tauri's path resolver).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// Where the settings file lives: `$XDG_CONFIG_HOME/twominal`, else `~/.config/twominal`.
+#[cfg_attr(not(test), allow(dead_code))] // Used by the settings file (#18).
+pub fn config_dir() -> PathBuf {
+    config_dir_from(std::env::var_os("XDG_CONFIG_HOME"), &super::home_dir())
+}
+
+fn config_dir_from(xdg_config_home: Option<OsString>, home: &Path) -> PathBuf {
+    // The XDG spec says to ignore relative values.
+    xdg_config_home
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("twominal")
+}
+
+/// Expands a leading `~` to `home`. `~user` is left alone.
+pub fn expand_tilde(path: &str, home: &Path) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some("") => home.to_owned(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_dir_honours_absolute_xdg_config_home() {
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            config_dir_from(Some("/cfg".into()), home),
+            Path::new("/cfg/twominal")
+        );
+        assert_eq!(
+            config_dir_from(Some("relative".into()), home),
+            Path::new("/Users/me/.config/twominal")
+        );
+        assert_eq!(
+            config_dir_from(None, home),
+            Path::new("/Users/me/.config/twominal")
+        );
+        assert!(config_dir().ends_with("twominal"));
+    }
+
+    #[test]
+    fn tilde_expands_to_home_only() {
+        let home = Path::new("/Users/me");
+        assert_eq!(expand_tilde("~", home), Path::new("/Users/me"));
+        assert_eq!(expand_tilde("~/src", home), Path::new("/Users/me/src"));
+        assert_eq!(expand_tilde("~other/src", home), Path::new("~other/src"));
+        assert_eq!(expand_tilde("src/~", home), Path::new("src/~"));
+    }
+}
