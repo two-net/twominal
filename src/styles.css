@@ -388,6 +388,14 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   height: var(--cell-h);
 }
 
+/* The smart command line covers the cells it writes over, such as a right prompt it reached. */
+.command-line-cover {
+  position: absolute;
+  top: 0;
+  height: var(--cell-h);
+  background: var(--term-bg);
+}
+
 /* The lines just beyond the view, shown only while it is scrolled by part of a line. */
 .row.edge {
   visibility: hidden;

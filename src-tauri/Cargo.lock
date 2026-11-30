@@ -3737,6 +3737,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "unicode-width",
 ]
 
 [[package]]

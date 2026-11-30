@@ -5,7 +5,8 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -34,20 +35,73 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Runs `work` on its own thread and gives up waiting after `timeout`. A thread stuck on a slow
-/// file system is left to finish on its own.
+/// file system is left to finish on its own; while too many are stuck, lookups fail at once
+/// rather than start more (SCL-09).
 #[cfg_attr(not(test), allow(dead_code))] // Used by completion and highlighting (#10, #11).
 pub fn with_deadline<T: Send + 'static>(
     timeout: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("fs-deadline".into())
-        .spawn(move || {
-            let _ = tx.send(work());
-        })
-        .ok()?;
-    rx.recv_timeout(timeout).ok()
+    static LOOKUPS: Deadlines = Deadlines::new(8);
+    LOOKUPS.run(timeout, work)
+}
+
+/// Runs work with time limits, keeping count of the threads still stuck past theirs.
+struct Deadlines {
+    stuck: AtomicUsize,
+    max_stuck: usize,
+}
+
+const RUNNING: u8 = 0;
+const DONE: u8 = 1;
+const ABANDONED: u8 = 2;
+
+impl Deadlines {
+    const fn new(max_stuck: usize) -> Self {
+        Self {
+            stuck: AtomicUsize::new(0),
+            max_stuck,
+        }
+    }
+
+    fn run<T: Send + 'static>(
+        &'static self,
+        timeout: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.stuck.load(Ordering::SeqCst) >= self.max_stuck {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let state = Arc::new(AtomicU8::new(RUNNING));
+        let worker_state = state.clone();
+        std::thread::Builder::new()
+            .name("fs-deadline".into())
+            .spawn(move || {
+                let _ = tx.send(work());
+                if worker_state.swap(DONE, Ordering::SeqCst) == ABANDONED {
+                    self.stuck.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .ok()?;
+        match rx.recv_timeout(timeout) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                // Counted first, so the thread finishing meanwhile never takes away more than
+                // was added.
+                self.stuck.fetch_add(1, Ordering::SeqCst);
+                if state
+                    .compare_exchange(RUNNING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    // It finished just now after all.
+                    self.stuck.fetch_sub(1, Ordering::SeqCst);
+                    return rx.try_recv().ok();
+                }
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -227,6 +281,36 @@ mod tests {
         assert_eq!(path_kind(dir.clone(), timeout), Some(Kind::Dir));
         assert_eq!(path_kind(dir.join("file"), timeout), Some(Kind::File));
         assert_eq!(path_kind(dir.join("nope"), timeout), None);
+    }
+
+    #[test]
+    fn stuck_lookups_stop_new_ones_until_they_finish() {
+        static LIMITED: Deadlines = Deadlines::new(2);
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let stuck = || {
+            let wait = wait.clone();
+            move || {
+                let _ = wait.lock().unwrap().recv();
+            }
+        };
+        let short = Duration::from_millis(20);
+        assert_eq!(LIMITED.run(short, stuck()), None);
+        assert_eq!(LIMITED.run(short, stuck()), None);
+        assert_eq!(
+            LIMITED.run(Duration::from_secs(5), || 1),
+            None,
+            "too many are stuck: it fails at once"
+        );
+        // The stuck ones finish; lookups run again.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while LIMITED.stuck.load(Ordering::SeqCst) > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(LIMITED.run(Duration::from_secs(5), || 2), Some(2));
     }
 
     #[test]

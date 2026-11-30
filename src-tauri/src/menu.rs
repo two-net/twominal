@@ -3,10 +3,12 @@
 //! Menu actions go to the window the user last focused, whose frontend decides what they mean.
 //! Only actions that need no window are handled here.
 
+use std::sync::Mutex;
 use tauri::menu::{
     AboutMetadata, CheckMenuItem, CheckMenuItemBuilder, Menu, MenuBuilder, MenuEvent, MenuItem,
     MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
 };
+
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Wry};
 
 use crate::keymap;
@@ -28,12 +30,25 @@ const ANIMATIONS: [(&str, AnimationSetting); 4] = [
     ("animations-off", AnimationSetting::Off),
 ];
 
-/// Menu items whose state follows settings.
+/// Menu items whose state follows settings, or the active tab.
 pub struct MenuHandles {
     always_show_tab_bar: CheckMenuItem<Wry>,
     themes: Vec<CheckMenuItem<Wry>>,
     animations: Vec<CheckMenuItem<Wry>>,
     smooth_cursor: CheckMenuItem<Wry>,
+    smart_command_line: CheckMenuItem<Wry>,
+    smart_command_line_tab: CheckMenuItem<Wry>,
+    /// The active tab's smart command line, as its window last said.
+    tab: Mutex<TabLine>,
+}
+
+/// Where the active tab's smart command line stands (SCL-06).
+#[derive(Clone, Copy, Debug)]
+struct TabLine {
+    /// Its shell can have one: it runs with integration.
+    available: bool,
+    /// The tab has it on.
+    on: bool,
 }
 
 impl MenuHandles {
@@ -50,6 +65,19 @@ impl MenuHandles {
             let _ = item.set_checked(settings.animations == animations);
         }
         let _ = self.smooth_cursor.set_checked(settings.smooth_cursor);
+        let _ = self
+            .smart_command_line
+            .set_checked(settings.smart_command_line);
+        self.sync_tab(settings);
+    }
+
+    /// The tab's item is checked while the tab has the smart command line, and can be chosen
+    /// only while the setting is on and the tab's shell can have it.
+    fn sync_tab(&self, settings: &Settings) {
+        let tab = *self.tab.lock().unwrap();
+        let enabled = settings.smart_command_line && tab.available;
+        let _ = self.smart_command_line_tab.set_enabled(enabled);
+        let _ = self.smart_command_line_tab.set_checked(enabled && tab.on);
     }
 }
 
@@ -106,10 +134,24 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         )?)
         .build()?;
 
+    let smart_command_line = check(
+        "smart-command-line",
+        keymap::find(&bindings, "smart-command-line").label,
+        settings.smart_command_line,
+    )?;
+    let smart_command_line_tab = check(
+        "smart-command-line-tab",
+        keymap::find(&bindings, "smart-command-line-tab").label,
+        false,
+    )?;
+    smart_command_line_tab.set_enabled(false)?;
     // Custom close items: the predefined Close Window would take ⌘W from Close Tab.
     let shell = SubmenuBuilder::new(app, "Shell")
         .item(&item("new-window")?)
         .item(&item("new-tab")?)
+        .separator()
+        .item(&smart_command_line)
+        .item(&smart_command_line_tab)
         .separator()
         .item(&item("close-tab")?)
         .item(&item("close-window")?)
@@ -210,8 +252,24 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         themes,
         animations,
         smooth_cursor,
+        smart_command_line,
+        smart_command_line_tab,
+        tab: Mutex::new(TabLine {
+            available: false,
+            on: true,
+        }),
     });
     Ok(())
+}
+
+/// The focused window's active tab: whether its shell can have the smart command line, and
+/// whether the tab has it on. Sent when either changes, the tab changes, or the window gains
+/// focus, so the Shell menu shows the tab the menu acts on.
+#[tauri::command]
+pub fn menu_sync_tab(app: AppHandle, available: bool, on: bool) {
+    let handles = app.state::<MenuHandles>();
+    *handles.tab.lock().unwrap() = TabLine { available, on };
+    handles.sync_tab(&app.state::<SettingsStore>().get());
 }
 
 /// Changes a setting from the menu and brings the menu's check items in line. Every window
@@ -245,6 +303,18 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
             settings.smooth_cursor = !settings.smooth_cursor
         });
         return;
+    }
+    if id == "smart-command-line" {
+        // Sessions started from now on run with integration or without (SCL-06).
+        change(app, |settings| {
+            settings.smart_command_line = !settings.smart_command_line
+        });
+        return;
+    }
+    if id == "smart-command-line-tab" {
+        // The item toggled itself; the tab decides, and its window says so in `menu_sync_tab`.
+        app.state::<MenuHandles>()
+            .sync_tab(&app.state::<SettingsStore>().get());
     }
 
     match windows::menu_target(app) {

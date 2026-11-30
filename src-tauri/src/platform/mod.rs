@@ -13,7 +13,10 @@ pub mod open;
 pub mod paths;
 mod shell;
 
-pub use shell::{account_shell, available_shells, home_dir, spawn_pty, Launch, PtySpec};
+pub use shell::{
+    account_shell, available_shells, home_dir, login_shell, random_token, spawn_pty, Command,
+    PtySpec, ShellCommand,
+};
 
 #[cfg(target_os = "macos")]
 mod macos;

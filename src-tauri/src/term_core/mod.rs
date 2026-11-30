@@ -5,6 +5,8 @@
 //! (selection, find, links), so it knows nothing about the UI, themes or sessions (ARC-02) and is
 //! deterministic for a given byte stream (ARC-03).
 
+#[cfg(test)]
+mod cell_widths;
 pub mod color_scheme;
 pub mod find;
 pub mod links;

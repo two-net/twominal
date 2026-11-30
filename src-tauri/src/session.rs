@@ -7,8 +7,10 @@
 //! the terminal lock and keep their order; the few that need an answer wait for the worker's
 //! reply.
 //!
-//! Between the pseudo-terminal and the parser sits the colour-scheme filter (THM-07), whose
-//! requests reach the worker ahead of anything the parser makes of the same output.
+//! Between the pseudo-terminal and the parser sit the colour-scheme filter (THM-07) and the
+//! prompt-marker filter (A-02), whose findings reach the worker ahead of anything the parser
+//! makes of the same output. The worker follows the shell from prompt to prompt, and hands it
+//! what the smart command line finished (§4.6).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -31,12 +33,15 @@ use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use alacritty_terminal::Term;
 use polling::{Event as PollEvent, PollMode, Poller};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State, WebviewWindow};
 
-use crate::platform::{self, Launch, PtySpec};
+use crate::platform::{self, Command, PtySpec};
 use crate::settings::SettingsStore;
+use crate::shell::markers::{Marker, MarkerFilter};
+use crate::shell::prompt::{PromptTracker, State as LineState};
+use crate::shell::{self, Adapter, Scripts};
 use crate::term_core::color_scheme::{self, SchemeFilter, SchemeRequest};
 use crate::term_core::find::{self, FindStatus};
 use crate::term_core::links::{self, Target};
@@ -61,6 +66,25 @@ const READY_POLL: Duration = Duration::from_millis(25);
 const READY_QUIET: Duration = Duration::from_secs(1);
 /// Any session counts as ready this long after it started, so typed keys are never held for long.
 const READY_AT_LATEST: Duration = Duration::from_secs(5);
+/// A shell started with integration that waits this long at its first prompt without a marker
+/// runs without it: a startup file must have undone it (SCL-03).
+const CONFIRM_GRACE: Duration = Duration::from_secs(1);
+
+/// What a new session runs.
+pub enum Launch {
+    /// The user's login shell, or this shell instead when Settings override it (SI-01).
+    LoginShell(Option<PathBuf>),
+    /// A program and its arguments, run as they are.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Program(String, Vec<String>),
+    /// A shell set up like the login shell, but run directly with variables of its own, such as
+    /// a home of its own.
+    #[cfg(test)]
+    Direct {
+        shell: PathBuf,
+        env: Vec<(String, String)>,
+    },
+}
 
 /// Messages from a session to its tab.
 #[derive(Clone, Debug, Serialize)]
@@ -77,6 +101,29 @@ pub enum SessionEvent {
     Exited {
         code: Option<i32>,
     },
+    /// Where the shell stands for the smart command line, sent after the frame that shows it
+    /// whenever it changes. `seq` numbers the prompts the smart command line edits.
+    CommandLine {
+        state: LineState,
+        seq: u32,
+    },
+}
+
+/// What the smart command line asks of the shell waiting at its prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum LineAction {
+    /// Run this command (SCL-04).
+    Run { text: String },
+    /// Put this line on the shell's own line editor, the cursor between `before` and `after`,
+    /// then send `key`: the shell edits the rest of this line (REL-04).
+    HandOff {
+        before: String,
+        after: String,
+        key: String,
+    },
+    /// Send a key that leaves the line alone, such as ⌃L.
+    Key { key: String },
 }
 
 type Sink = Box<dyn Fn(SessionEvent) + Send>;
@@ -130,6 +177,13 @@ enum WorkerMsg {
     },
     /// A program used the colour-scheme protocol (THM-07).
     ColorScheme(SchemeRequest),
+    /// The shell marked a prompt or command (A-02).
+    Marker(Marker),
+    /// The smart command line finished with its line. Only tests wait for the answer.
+    CommandLine {
+        action: LineAction,
+        reply: Option<Sender<Result<(), String>>>,
+    },
     Close,
 }
 
@@ -145,37 +199,52 @@ impl EventListener for Listener {
 }
 
 /// The pseudo-terminal as alacritty's event loop sees it: the same, except that its output
-/// passes the colour-scheme filter on the way to the parser.
+/// passes the colour-scheme and prompt-marker filters on the way to the parser.
 struct FilteredPty {
     pty: Pty,
     reader: FilteredReader,
 }
 
-/// Reads the pseudo-terminal's output through the colour-scheme filter, and sends what the
-/// filter finds to the worker before handing the output on, so its replies keep their order with
-/// those to queries later in the output.
+/// Reads the pseudo-terminal's output through the filters, and sends what they find to the
+/// worker before handing the output on. Replies keep their order with those to queries later in
+/// the output, and the worker draws a marker with the output before it, since parsing holds the
+/// terminal until the output read is parsed.
 struct FilteredReader {
     /// The master side, shared with the pseudo-terminal.
     file: File,
     filter: SchemeFilter,
+    /// Only with shell integration.
+    markers: Option<MarkerFilter>,
     /// Filtered output not yet handed on, from `pos`.
     out: Vec<u8>,
     pos: usize,
+    /// Output between the two filters.
+    between: Vec<u8>,
     requests: Vec<SchemeRequest>,
+    found: Vec<Marker>,
     worker: Sender<WorkerMsg>,
 }
 
 impl FilteredPty {
-    fn new(pty: Pty, worker: Sender<WorkerMsg>) -> io::Result<Self> {
+    fn new(pty: Pty, worker: Sender<WorkerMsg>, token: Option<&str>) -> io::Result<Self> {
         let reader = FilteredReader {
             file: pty.file().try_clone()?,
             filter: SchemeFilter::default(),
+            markers: token.map(MarkerFilter::new),
             out: Vec::new(),
             pos: 0,
+            between: Vec::new(),
             requests: Vec::new(),
+            found: Vec::new(),
             worker,
         };
         Ok(Self { pty, reader })
+    }
+}
+
+impl FilteredReader {
+    fn holding(&self) -> bool {
+        self.filter.holding() || self.markers.as_ref().is_some_and(MarkerFilter::holding)
     }
 }
 
@@ -193,15 +262,27 @@ impl Read for FilteredReader {
                 return Ok(0);
             }
             // Most output has no escape at all and goes on as it is.
-            if !self.filter.holding() && !buf[..got].contains(&0x1b) {
+            if !self.holding() && !buf[..got].contains(&0x1b) {
                 return Ok(got);
             }
             self.out.clear();
             self.pos = 0;
-            self.filter
-                .filter(&buf[..got], &mut self.out, &mut self.requests);
+            match &mut self.markers {
+                Some(markers) => {
+                    self.between.clear();
+                    self.filter
+                        .filter(&buf[..got], &mut self.between, &mut self.requests);
+                    markers.filter(&self.between, &mut self.out, &mut self.found);
+                }
+                None => self
+                    .filter
+                    .filter(&buf[..got], &mut self.out, &mut self.requests),
+            }
             for request in self.requests.drain(..) {
                 let _ = self.worker.send(WorkerMsg::ColorScheme(request));
+            }
+            for marker in self.found.drain(..) {
+                let _ = self.worker.send(WorkerMsg::Marker(marker));
             }
             // Output that was all requests leaves nothing to hand on: read again.
         }
@@ -280,6 +361,8 @@ pub struct SpawnOptions {
     /// The colours programs see when they ask (THM-06), and whether the theme is dark (THM-07).
     pub palette: Palette,
     pub dark: bool,
+    /// The shell integration scripts, when the smart command line is on (SCL-06).
+    pub integration: Option<Arc<Scripts>>,
 }
 
 /// The terminal's configuration. Programs may at most write the clipboard, never read it
@@ -329,9 +412,23 @@ impl Sessions {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let size = options.size;
 
+        let (command, integration, off) = match options.launch {
+            Launch::Program(program, args) => (Command::Program(program, args), None, false),
+            Launch::LoginShell(custom) => {
+                let shell = platform::login_shell(custom.as_deref())?;
+                let setup = shell::setup(shell, options.integration.as_deref());
+                (Command::Shell(setup.command), setup.integration, setup.off)
+            }
+            #[cfg(test)]
+            Launch::Direct { shell, env } => {
+                let mut setup = shell::setup(shell, options.integration.as_deref());
+                setup.command.env.extend(env);
+                (Command::Direct(setup.command), setup.integration, setup.off)
+            }
+        };
         let pty = platform::spawn_pty(
             PtySpec {
-                launch: options.launch,
+                command,
                 cwd: options.cwd.clone(),
                 size,
                 app_version: options.app_version,
@@ -351,7 +448,10 @@ impl Sessions {
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &grid, listener.clone())));
 
-        let pty = FilteredPty::new(pty, tx.clone())?;
+        let token = integration
+            .as_ref()
+            .map(|integration| integration.token.clone());
+        let pty = FilteredPty::new(pty, tx.clone(), token.as_deref())?;
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let pty_tx = event_loop.channel();
         event_loop.spawn();
@@ -387,6 +487,11 @@ impl Sessions {
             palette: options.palette,
             dark: options.dark,
             scheme_subscribed: false,
+            adapter: integration.map(|integration| integration.adapter),
+            tracker: PromptTracker::new(token.is_some(), off),
+            published_line: None,
+            confirm_by: None,
+            shell_group: None,
             running: true,
         };
         std::thread::Builder::new()
@@ -578,6 +683,16 @@ struct Worker {
     dark: bool,
     /// A program asked to hear when the colour scheme changes (mode 2031).
     scheme_subscribed: bool,
+    /// How to hand the shell a command, when it runs with integration.
+    adapter: Option<Adapter>,
+    /// Whether the shell waits at its prompt for the smart command line (SCL-02).
+    tracker: PromptTracker,
+    /// What the tab was last told of the tracker.
+    published_line: Option<(LineState, u32)>,
+    /// When to stop waiting for a marker from a shell started with integration.
+    confirm_by: Option<Instant>,
+    /// The shell's process group, once the shell runs.
+    shell_group: Option<i32>,
     running: bool,
 }
 
@@ -646,6 +761,7 @@ impl Worker {
             }
             if self.running {
                 self.recount_if_due();
+                self.confirm_if_due();
                 self.render_if_due();
                 self.ready_if_due();
                 self.poll_if_due();
@@ -668,19 +784,27 @@ impl Worker {
         if let Some(startup) = &self.startup {
             deadline = deadline.min(startup.next_check);
         }
+        if let Some(confirm_by) = self.confirm_by {
+            deadline = deadline.min(confirm_by);
+        }
         deadline
     }
 
     fn handle(&mut self, msg: WorkerMsg) {
         match msg {
             WorkerMsg::Term(event) => self.handle_term_event(event),
-            WorkerMsg::Input(bytes) => self.write(bytes),
+            WorkerMsg::Input(bytes) => {
+                self.typed(&bytes);
+                self.write(bytes);
+            }
             WorkerMsg::Report(bytes) => {
                 let _ = self.pty.send(Msg::Input(bytes.into()));
             }
             WorkerMsg::Paste(text) => {
                 let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-                self.write(paste_bytes(&text, bracketed));
+                let bytes = paste_bytes(&text, bracketed);
+                self.typed(&bytes);
+                self.write(bytes);
             }
             WorkerMsg::Resize(size) => {
                 self.size = size;
@@ -774,6 +898,26 @@ impl Worker {
                 SchemeRequest::Subscribe(on) => self.scheme_subscribed = on,
                 SchemeRequest::Reset => self.scheme_subscribed = false,
             },
+            WorkerMsg::Marker(marker) => {
+                let mut tracker = self.tracker;
+                tracker.marker(marker, || self.shell_in_front());
+                self.tracker = tracker;
+                self.dirty = true;
+            }
+            WorkerMsg::CommandLine { action, reply } => {
+                let result = self.command_line(action);
+                match reply {
+                    Some(reply) => {
+                        let _ = reply.send(result);
+                    }
+                    // The tab learns where the shell stands from the next `CommandLine` event.
+                    None => {
+                        if let Err(err) = result {
+                            eprintln!("The smart command line's line was not sent: {err}");
+                        }
+                    }
+                }
+            }
             WorkerMsg::Close => {
                 let _ = self.pty.send(Msg::Shutdown);
                 self.running = false;
@@ -838,6 +982,7 @@ impl Worker {
                 }
                 self.exited.store(true, Ordering::Relaxed);
                 self.startup = None;
+                self.tracker.exited();
                 (self.sink)(SessionEvent::Exited {
                     code: self.exit_code,
                 });
@@ -849,6 +994,71 @@ impl Worker {
     /// Answers a program without moving the view, like alacritty's own replies.
     fn reply(&self, bytes: &'static [u8]) {
         let _ = self.pty.send(Msg::Input(bytes.into()));
+    }
+
+    /// The user typed or pasted `bytes` straight to the terminal: whatever the smart command
+    /// line had, the shell's own line editor now has the line (SCL-06).
+    fn typed(&mut self, bytes: &[u8]) {
+        let before = self.tracker.state();
+        let mut tracker = self.tracker;
+        tracker.input(bytes, || {
+            !platform::line_editing(self.master.as_raw_fd()) || self.shell_in_front()
+        });
+        self.tracker = tracker;
+        self.dirty |= self.tracker.state() != before;
+    }
+
+    /// The shell's process group, looked up once the shell runs rather than `login`.
+    fn shell_group(&mut self) -> Option<i32> {
+        if self.shell_group.is_none() {
+            let shell = platform::shell_pid(self.child);
+            let login =
+                shell == self.child && platform::process_name(shell).as_deref() == Some("login");
+            if !login {
+                self.shell_group = platform::process_group(shell);
+            }
+        }
+        self.shell_group
+    }
+
+    /// Whether the shell itself holds the terminal, rather than a program.
+    fn shell_in_front(&mut self) -> bool {
+        let front = platform::foreground_pgid(self.master.as_raw_fd());
+        front.is_some() && front == self.shell_group()
+    }
+
+    /// Hands the shell what the smart command line finished, while it waits at its prompt.
+    fn command_line(&mut self, action: LineAction) -> Result<(), String> {
+        let Some(adapter) = self.adapter else {
+            return Err("The shell runs without integration.".into());
+        };
+        if self.tracker.state() != LineState::Prompt {
+            return Err("The shell isn’t waiting at its prompt.".into());
+        }
+        match action {
+            LineAction::Run { text } => {
+                self.write(adapter.run(&text));
+                self.tracker.submitted();
+            }
+            LineAction::HandOff { before, after, key } => {
+                let mut bytes = adapter.hand_off(&before, &after);
+                bytes.extend_from_slice(key.as_bytes());
+                self.write(bytes);
+                self.tracker.handed_off();
+            }
+            LineAction::Key { key } => self.write(key.into_bytes()),
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Stops waiting for the first marker of a shell started with integration (SCL-03).
+    fn confirm_if_due(&mut self) {
+        if self.confirm_by.is_some_and(|by| Instant::now() >= by) {
+            self.confirm_by = None;
+            self.tracker.give_up();
+            self.dirty = true;
+        }
     }
 
     fn write(&mut self, bytes: Vec<u8>) {
@@ -976,6 +1186,9 @@ impl Worker {
             shell_holds_terminal(fd, child)
         }) {
             self.startup = None;
+            if self.tracker.state() == LineState::Starting {
+                self.confirm_by = Some(now + CONFIRM_GRACE);
+            }
             (self.sink)(SessionEvent::Ready);
         }
     }
@@ -1019,6 +1232,19 @@ impl Worker {
         self.force_full = false;
         self.last_frame = Instant::now();
         (self.sink)(SessionEvent::Frame(Box::new(frame)));
+        self.publish_line();
+    }
+
+    /// Tells the tab where the shell stands, after the frame that shows it.
+    fn publish_line(&mut self) {
+        let line = (self.tracker.state(), self.tracker.seq());
+        if self.published_line != Some(line) {
+            self.published_line = Some(line);
+            (self.sink)(SessionEvent::CommandLine {
+                state: line.0,
+                seq: line.1,
+            });
+        }
     }
 
     fn poll_if_due(&mut self) {
@@ -1029,6 +1255,12 @@ impl Worker {
         self.next_poll = now + IDLE_POLL;
 
         let pgid = platform::foreground_pgid(self.master.as_raw_fd());
+        // A program in front means the prompt is gone, whatever the markers said (SCL-02).
+        if matches!(self.tracker.state(), LineState::Prompt | LineState::Native) {
+            let shell = self.shell_group();
+            self.tracker.foreground(pgid.is_some() && pgid == shell);
+            self.dirty |= !matches!(self.tracker.state(), LineState::Prompt | LineState::Native);
+        }
         let program = pgid.and_then(platform::process_name);
         let cwd = pgid.and_then(platform::process_cwd);
         self.titles.update_process(pgid, program, cwd);
@@ -1106,6 +1338,7 @@ pub async fn session_spawn(
     window: WebviewWindow,
     sessions: State<'_, Sessions>,
     settings: State<'_, SettingsStore>,
+    scripts: State<'_, shell::Installed>,
     on_event: Channel<SessionEvent>,
     cols: u16,
     rows: u16,
@@ -1135,6 +1368,11 @@ pub async fn session_spawn(
         app_version: info.version.to_string(),
         palette: appearance.colors.terminal(),
         dark: appearance.dark(),
+        // Turned off, the smart command line leaves new shells as they are (SCL-06, ARC-04).
+        integration: settings
+            .smart_command_line
+            .then(|| scripts.0.clone())
+            .flatten(),
     };
     let sink: Sink = Box::new(move |event| {
         let _ = on_event.send(event);
@@ -1150,6 +1388,24 @@ pub fn session_input(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
 }
 
 /// Sends a mouse report (TERM-03), as raw bytes: legacy reports are not UTF-8.
+/// Hands the shell what the smart command line finished (SCL-04). Like typing, it is not
+/// waited for, so it stays in order with the keys typed after it. A shell no longer waiting at
+/// its prompt gets nothing.
+#[tauri::command]
+pub fn session_command_line(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    action: LineAction,
+) -> Result<(), String> {
+    sessions.send(
+        id,
+        WorkerMsg::CommandLine {
+            action,
+            reply: None,
+        },
+    )
+}
+
 #[tauri::command]
 pub fn session_report(
     sessions: State<'_, Sessions>,
@@ -1339,6 +1595,7 @@ mod tests {
             app_version: "0.0.0".into(),
             palette: test_palette(),
             dark: true,
+            integration: None,
         }
     }
 
@@ -1386,7 +1643,10 @@ mod tests {
                     }
                 }
                 SessionEvent::Exited { code } => return (text, code),
-                SessionEvent::Title(_) | SessionEvent::Bell | SessionEvent::Ready => {}
+                SessionEvent::Title(_)
+                | SessionEvent::Bell
+                | SessionEvent::Ready
+                | SessionEvent::CommandLine { .. } => {}
             }
         }
     }
@@ -1487,7 +1747,7 @@ mod tests {
                         text.extend(row.1.into_iter().map(|run| run.1));
                     }
                 }
-                SessionEvent::Title(_) | SessionEvent::Bell => {}
+                SessionEvent::Title(_) | SessionEvent::Bell | SessionEvent::CommandLine { .. } => {}
             }
         }
     }
@@ -1890,6 +2150,345 @@ mod tests {
     fn a_login_shell_at_its_prompt_is_not_busy() {
         // The shell runs under `login`, which belongs to root.
         check_busy_program(Launch::LoginShell(Some(PathBuf::from("/bin/sh"))));
+    }
+
+    /// A shell started like the login shell, in a home of its own, as the smart command line
+    /// sees it.
+    struct ShellSession {
+        sessions: Sessions,
+        rx: Receiver<SessionEvent>,
+        home: PathBuf,
+        screen: Vec<String>,
+        line: (LineState, u32),
+    }
+
+    impl ShellSession {
+        /// Starts `shell` in a new home holding `files`, with integration or without.
+        fn start(shell: &str, name: &str, files: &[(&str, &str)], integrated: bool) -> Self {
+            let base =
+                std::env::temp_dir().join(format!("twominal-scl-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let home = base.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            for (file, text) in files {
+                std::fs::write(home.join(file), text).unwrap();
+            }
+            let home_text = home.to_string_lossy().into_owned();
+            let mut env = vec![("HOME".into(), home_text.clone())];
+            // zsh reads its files from ZDOTDIR; with integration, Twominal's own comes first.
+            if shell.ends_with("zsh") {
+                let zdotdir = if integrated {
+                    "TWOMINAL_ZDOTDIR"
+                } else {
+                    "ZDOTDIR"
+                };
+                env.push((zdotdir.into(), home_text));
+            }
+            let launch = Launch::Direct {
+                shell: shell.into(),
+                env,
+            };
+            let mut options = options(launch);
+            options.size = window_size(100, 24, 8.0, 16.0);
+            options.cwd = home.clone();
+            options.integration =
+                integrated.then(|| Arc::new(Scripts::install(base.join("scripts")).unwrap()));
+            let sessions = Sessions::default();
+            let rx = spawn_with(&sessions, options);
+            Self {
+                sessions,
+                rx,
+                home,
+                screen: Vec::new(),
+                line: (LineState::Starting, 0),
+            }
+        }
+
+        /// Takes events, keeping the screen and the line, until `done`; fails after 10 s.
+        fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(self) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.rx.recv_timeout(left) {
+                    Ok(SessionEvent::Frame(frame)) => self.apply(&frame),
+                    Ok(SessionEvent::CommandLine { state, seq }) => self.line = (state, seq),
+                    Ok(SessionEvent::Exited { .. }) => {
+                        panic!("exited waiting for {what}:\n{}", self.text())
+                    }
+                    Ok(_) => {}
+                    Err(_) => panic!(
+                        "no {what}; the line is {:?}, the screen:\n{}",
+                        self.line,
+                        self.text()
+                    ),
+                }
+            }
+        }
+
+        /// Takes the events of the next `time`.
+        fn wait(&mut self, time: Duration) {
+            let until = Instant::now() + time;
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                match self.rx.recv_timeout(left) {
+                    Ok(SessionEvent::Frame(frame)) => self.apply(&frame),
+                    Ok(SessionEvent::CommandLine { state, seq }) => self.line = (state, seq),
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+
+        fn apply(&mut self, frame: &Frame) {
+            self.screen.resize(frame.rows, String::new());
+            if frame.full {
+                self.screen.iter_mut().for_each(String::clear);
+            }
+            for term_core::Row(row, runs) in &frame.lines {
+                let mut text = String::new();
+                for run in runs {
+                    while text.chars().count() < run.0 {
+                        text.push(' ');
+                    }
+                    text.push_str(&run.1);
+                }
+                self.screen[*row] = text;
+            }
+        }
+
+        fn text(&self) -> String {
+            let rows: Vec<&str> = self.screen.iter().map(|row| row.trim_end()).collect();
+            rows.join("\n").trim_end().to_owned()
+        }
+
+        /// Waits for a prompt numbered after `seq` and returns its number.
+        fn prompt_after(&mut self, seq: u32) -> u32 {
+            self.until("prompt", |s| {
+                s.line.0 == LineState::Prompt && s.line.1 > seq
+            });
+            self.line.1
+        }
+
+        fn act(&self, action: LineAction) -> Result<(), String> {
+            self.sessions
+                .request(1, |reply| WorkerMsg::CommandLine {
+                    action,
+                    reply: Some(reply),
+                })
+                .unwrap()
+        }
+
+        /// Runs `text` from the smart command line and waits for the next prompt.
+        fn run(&mut self, text: &str) {
+            let seq = self.line.1;
+            self.act(LineAction::Run { text: text.into() }).unwrap();
+            self.prompt_after(seq);
+        }
+
+        fn type_keys(&self, bytes: &[u8]) {
+            self.sessions
+                .send(1, WorkerMsg::Input(bytes.to_vec()))
+                .unwrap();
+        }
+
+        fn read(&self, file: &str) -> String {
+            std::fs::read_to_string(self.home.join(file)).unwrap_or_default()
+        }
+
+        fn exit(self) {
+            self.type_keys(b"exit\r");
+            collect_until_exit(&self.rx);
+        }
+    }
+
+    const ZSHRC: &str = r#"
+PS1=$'first line\n%# '
+RPROMPT='[right]'
+HISTFILE=$HOME/history
+HISTSIZE=100
+SAVEHIST=100
+setopt inc_append_history
+# Stands in for an autosuggestion plugin: a suggestion after any text on the line.
+__suggest() { POSTDISPLAY=${BUFFER:+ (suggestion)} }
+__unsuggest() { POSTDISPLAY= }
+autoload -Uz add-zle-hook-widget
+add-zle-hook-widget line-pre-redraw __suggest
+add-zle-hook-widget line-finish __unsuggest
+"#;
+
+    #[test]
+    fn zsh_runs_commands_from_the_smart_command_line_exactly() {
+        let mut zsh = ShellSession::start("/bin/zsh", "zsh-run", &[(".zshrc", ZSHRC)], true);
+        assert_eq!(zsh.prompt_after(0), 1);
+        let text = zsh.text();
+        assert!(
+            text.contains("first line") && text.contains("[right]"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("suggestion"),
+            "the plugin shows nothing (SCL-07): {text}"
+        );
+
+        zsh.run("print -r -- \"$((6*7)) a\tb\" \"it's\" '$HOME' > out");
+        assert_eq!(zsh.read("out"), "42 a\tb it's $HOME\n");
+        zsh.run("fc -ln -1 > previous");
+        assert_eq!(
+            zsh.read("previous"),
+            "print -r -- \"$((6*7)) a\\tb\" \"it's\" '$HOME' > out\n"
+        );
+        assert!(
+            zsh.read("history")
+                .contains("print -r -- \"$((6*7)) a\tb\""),
+            "zsh's own history has it: {:?}",
+            zsh.read("history")
+        );
+
+        zsh.run("print -r -- one > lines\nprint -r -- two >> lines");
+        assert_eq!(zsh.read("lines"), "one\ntwo\n");
+
+        // The integration hands zsh back its own settings and keeps its token from programs.
+        zsh.run(
+            "print -r -- ${ZDOTDIR-unset} ${TWOMINAL_TOKEN-unset} \
+             $(env | grep -c -e TWOMINAL -e __twominal) > env",
+        );
+        assert_eq!(zsh.read("env"), format!("{} unset 0\n", zsh.home.display()));
+        zsh.exit();
+    }
+
+    #[test]
+    fn zsh_draws_its_prompt_the_same_with_integration() {
+        let screen = |integrated| {
+            let name = format!("zsh-prompt-{integrated}");
+            let mut zsh = ShellSession::start("/bin/zsh", &name, &[(".zshrc", ZSHRC)], integrated);
+            zsh.until("the prompt", |s| s.text().contains("[right]"));
+            zsh.wait(Duration::from_millis(300));
+            let text = zsh.text();
+            zsh.exit();
+            text
+        };
+        assert_eq!(screen(true), screen(false), "SCL-05");
+    }
+
+    #[test]
+    fn zsh_steps_aside_for_programs_typing_ahead_and_its_own_editing() {
+        let mut zsh = ShellSession::start("/bin/zsh", "zsh-aside", &[(".zshrc", ZSHRC)], true);
+        let seq = zsh.prompt_after(0);
+
+        // A program reading the terminal has every key (SCL-02).
+        zsh.act(LineAction::Run {
+            text: "read -r x; print -r -- $x > got".into(),
+        })
+        .unwrap();
+        zsh.until("busy", |s| s.line.0 == LineState::Busy);
+        zsh.wait(Duration::from_millis(300));
+        assert_eq!(zsh.line.0, LineState::Busy);
+        assert!(zsh.act(LineAction::Key { key: "x".into() }).is_err());
+        zsh.type_keys(b"typed in\r");
+        let seq = zsh.prompt_after(seq);
+        assert_eq!(zsh.read("got"), "typed in\n");
+
+        // Markers without the session's token change nothing (SCL-03).
+        let started = Instant::now();
+        zsh.run(r"printf '\e]133;A\a\e]133;B\a\e]133;A;tw=x\a\e]133;B;tw=x\a'; sleep 0.5");
+        assert_eq!(zsh.line.1, seq + 1, "no prompt in between");
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        let seq = zsh.line.1;
+
+        // Typed ahead while a command runs, the next line is zsh's own.
+        zsh.act(LineAction::Run {
+            text: "sleep 0.5".into(),
+        })
+        .unwrap();
+        zsh.type_keys(b"print -r -- ahead > ahead");
+        zsh.until("zsh's own line", |s| s.line.0 == LineState::Native);
+        zsh.type_keys(b"\r");
+        let seq = zsh.prompt_after(seq);
+        assert_eq!(zsh.read("ahead"), "ahead\n");
+
+        // Handed off, the text and the cursor carry over to zsh's line (REL-04).
+        zsh.act(LineAction::HandOff {
+            before: "print -r -- ".into(),
+            after: "handed > handed".into(),
+            key: "X\r".into(),
+        })
+        .unwrap();
+        let seq = zsh.prompt_after(seq);
+        assert_eq!(zsh.read("handed"), "Xhanded\n");
+
+        // A nested shell gets no integration, so it stays a program (SCL-03).
+        zsh.act(LineAction::Run { text: "zsh".into() }).unwrap();
+        zsh.until("the nested prompt", |s| {
+            s.text().matches("first line").count() >= 6
+        });
+        zsh.wait(Duration::from_millis(300));
+        assert_eq!(zsh.line.0, LineState::Busy);
+        zsh.type_keys(b"exit\r");
+        zsh.prompt_after(seq);
+        zsh.exit();
+    }
+
+    const BASH_PROFILE: &str = r#"
+PS1='first line\n\$ '
+HISTFILE=$HOME/history
+# Ends with `;`, as many do.
+PROMPT_COMMAND='history -a;'
+"#;
+
+    #[test]
+    fn bash_runs_commands_from_the_smart_command_line_exactly() {
+        // bash 3.2's `history -a` appends only to a history file that holds something already.
+        let files = [(".bash_profile", BASH_PROFILE), ("history", "earlier\n")];
+        let mut bash = ShellSession::start("/bin/bash", "bash-run", &files, true);
+        let seq = bash.prompt_after(0);
+        assert!(bash.text().contains("first line"), "{}", bash.text());
+
+        bash.run("printf '%s|' \"$((6*7)) a\tb\" \"it's\" '$HOME' > out");
+        assert_eq!(bash.read("out"), "42 a\tb|it's|$HOME|");
+        bash.run("printf one > lines\nprintf two >> lines");
+        assert_eq!(bash.read("lines"), "onetwo");
+        bash.run("true");
+        let history = bash.read("history");
+        assert!(
+            history.contains("printf '%s|' \"$((6*7)) a\tb\""),
+            "bash's own history has it: {history:?}"
+        );
+        bash.run("printf '%s ' \"${TWOMINAL_TOKEN-unset}\" \"$(env | grep -c TWOMINAL)\" > env");
+        assert_eq!(bash.read("env"), "unset 0 ");
+
+        // Typed ahead while a command runs, the next line is bash's own.
+        let seq = bash.line.1.max(seq);
+        bash.act(LineAction::Run {
+            text: "sleep 0.5".into(),
+        })
+        .unwrap();
+        bash.type_keys(b"printf ahead > ahead");
+        bash.until("bash's own line", |s| s.line.0 == LineState::Native);
+        bash.type_keys(b"\r");
+        let seq = bash.prompt_after(seq);
+        assert_eq!(bash.read("ahead"), "ahead");
+
+        bash.act(LineAction::HandOff {
+            before: "printf ".into(),
+            after: "handed > handed".into(),
+            key: "X\r".into(),
+        })
+        .unwrap();
+        bash.prompt_after(seq);
+        assert_eq!(bash.read("handed"), "Xhanded");
+        bash.exit();
+    }
+
+    #[test]
+    fn shells_without_working_integration_stay_plain() {
+        let mut sh = ShellSession::start("/bin/sh", "sh-plain", &[], true);
+        sh.until("a state", |s| s.line.0 != LineState::Starting);
+        assert_eq!(sh.line.0, LineState::Unavailable);
+        sh.exit();
+
+        // A startup file that removes the hooks leaves a plain terminal.
+        let files = [(".zshrc", "precmd_functions=()\n")];
+        let mut zsh = ShellSession::start("/bin/zsh", "zsh-undone", &files, true);
+        zsh.until("giving up", |s| s.line.0 == LineState::Unavailable);
+        zsh.exit();
     }
 
     #[test]

@@ -37,6 +37,7 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, each window's title bar in a chosen theme, the clipboard, the user's locale, opening links and files, the alert sound, and asking before quitting while programs run. Already dependencies of Tauri. |
 | `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts and which real bold and italic faces each has. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
+| `unicode-width` (tests only) | Checks that the smart command line's cell widths (`src/js/cell-width.js`) match the Terminal Core's, for every character. Already a dependency of `alacritty_terminal`. |
 
 Gzipped manual pages are read with the system's `gzip` rather than a decompression crate. The keyboard layout, which Option-as-Meta needs, is read from the Carbon framework directly rather than through a crate.
 
@@ -50,8 +51,18 @@ The default terminal font is [Cascadia Code](https://github.com/microsoft/cascad
 |---|---|
 | Settings file | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/` |
 | History and app state | `~/Library/Application Support/com.two.twominal/` |
+| Shell integration scripts | `~/Library/Application Support/com.two.twominal/shell-integration/` |
 
-Both are readable by their owner only.
+All are readable by their owner only.
+
+## Shell integration
+
+The smart command line needs to know when zsh or bash waits at its prompt. Twominal starts them with a small integration script, written to the location above each launch, without touching the user's own startup files:
+
+- **zsh** stays a login shell. `ZDOTDIR` points at Twominal's `.zshenv`, which restores the user's `ZDOTDIR` and `.zshenv` before anything else loads.
+- **bash** runs the script as its `--init-file`, which reads `/etc/profile` and the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile` itself, since a login shell would ignore it. bash therefore reports that it is not a login shell.
+
+The scripts mark prompts and commands with OSC 133 sequences that carry a per-session token, and bind two private keys through which the smart command line hands over a command. Other shells, fish included, start unchanged, as does every shell while the smart command line is turned off.
 
 ## Recommended IDE Setup
 

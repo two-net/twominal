@@ -1,12 +1,14 @@
 // App and UI for one window: tabs, input routing, titles, overlays and dialogs.
 //
 // Every input event has one destination, decided here (SRS §6). Keys go to an open dialog or the
-// find bar when it has focus, else to the active tab's program, held until its shell is ready.
-// Over the splash screen, a key or click first closes it. The mouse opens links with ⌘, goes to
-// a program that tracks the mouse, or selects text.
+// find bar when it has focus, else to the active tab: to its smart command line while the shell
+// waits at its prompt, else to its program, held until the shell is ready. Over the splash
+// screen, a key or click first closes it. The mouse opens links with ⌘, goes to a program that
+// tracks the mouse, or selects text.
 
 import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
+import { CommandLine, keyAction } from "./command-line.js";
 import {
   chooseShellDialog,
   confirmDialog,
@@ -111,7 +113,10 @@ const tabBar = new TabBar(document.getElementById("tabbar"), tabs, {
   onMove: (id, index) => moveTab(id, index),
 });
 const overlays = new OverlayHost(document.getElementById("overlay-layer"), {
-  metrics: () => ({ rows: grid.rows, editRow: tabs.active?.view.cursorRow() ?? grid.rows - 1 }),
+  metrics: () => {
+    const [editTop, editBottom] = tabs.active?.view.editRows() ?? [grid.rows - 1, grid.rows - 1];
+    return { rows: grid.rows, editTop, editBottom };
+  },
   setShift: (rows) => tabs.active?.view.setShift(rows),
 });
 const indicators = new Indicators(overlays);
@@ -152,8 +157,13 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
       splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
       cell: () => cell,
     }),
-    // Reported by Vim mode, private mode and the smart command line once they exist (UI-05).
+    // Reported by Vim mode and private mode once they exist, and the smart command line (UI-05).
     indicators: { vimMode: null, private: false, scl: null },
+    // Where the shell stands for the smart command line, as its session last said (SCL-02).
+    line: { state: "starting", seq: 0 },
+    // The command being edited at the prompt, and whether the user turned it off here (SCL-06).
+    commandLine: new CommandLine(),
+    commandLineOff: false,
     // Where the shell starts, kept for Retry.
     where: { cwd, cwdFrom },
     // The shell waits for input; until then, typing is held in `pending` (SPL-04).
@@ -175,6 +185,9 @@ async function startSession(tab) {
   const current = () => tabs.get(tab.id) === tab && tab.attempt === attempt;
   tab.ready = false;
   tab.failed = false;
+  tab.line = { state: "starting", seq: 0 };
+  tab.commandLine.clear();
+  showCommandLine(tab);
   tab.view.showStarting();
 
   const channel = new Channel();
@@ -213,9 +226,15 @@ async function startSession(tab) {
 /** Sends what was typed or pasted while the shell started, once it waits for input (SPL-04). */
 function sendPending(tab) {
   if (!tab.ready || !tab.session) return;
-  for (const item of tab.pending.splice(0)) {
+  const items = tab.pending.splice(0);
+  for (const item of items) {
     if ("paste" in item) invoke("session_paste", { id: tab.session, text: item.paste });
     else invoke("session_input", { id: tab.session, data: item.text });
+  }
+  // The shell's own line editor has it, so it edits this line.
+  if (items.length && tab.line.state === "prompt") {
+    tab.line = { ...tab.line, state: "native" };
+    lineChanged(tab);
   }
 }
 
@@ -294,13 +313,22 @@ function onSessionEvent(tab, event) {
       tab.ready = true;
       tab.view.hideStarting();
       sendPending(tab);
+      lineChanged(tab);
       if (tab === splashTab) splash.ready();
       break;
+    case "commandLine": {
+      // A new prompt starts with an empty line.
+      if (event.state === "prompt" && event.seq !== tab.line.seq) tab.commandLine.clear();
+      tab.line = { state: event.state, seq: event.seq };
+      lineChanged(tab);
+      break;
+    }
     case "exited":
       if (!tab.ready) {
         fail(tab, { code: event.code });
       } else if (settings.whenShellExits === "keep") {
         tab.exited = true;
+        showCommandLine(tab);
         tab.view.showExit(exitMessage(event.code));
         tabBar.render();
       } else {
@@ -332,9 +360,11 @@ function showActive(previous = null) {
       if (findBar.isOpen) findBar.search();
     }
     appWindow.setTitle(tab.windowTitle);
+    tab.indicators.scl = commandLineIndicator(tab);
     indicators.render(tab.indicators);
     overlays.layout();
     placeInput();
+    syncMenu();
   }
   clearLink();
   showNewOutput();
@@ -637,12 +667,20 @@ function onKeydown(event) {
     if (!deadKeyAsMeta) return;
     cancelComposition();
   }
-  const view = tabs.active?.view;
-  const bytes = encodeKey(event, {
-    appCursor: Boolean(view && view.mode & MODE.APP_CURSOR),
+  const tab = tabs.active;
+  const mode = {
+    appCursor: Boolean(tab && tab.view.mode & MODE.APP_CURSOR),
     optionAsMeta,
     layout: keyboardLayout,
-  });
+  };
+  if (editsCommandLine(tab)) {
+    const action = keyAction(event, mode, tab.commandLine.empty);
+    if (!action) return;
+    event.preventDefault();
+    commandLineKey(tab, action);
+    return;
+  }
+  const bytes = encodeKey(event, mode);
   if (bytes === null) return;
   event.preventDefault();
   send(bytes);
@@ -681,7 +719,9 @@ function cancelComposition() {
 function flushInput() {
   const text = input.value;
   input.value = "";
-  send(text);
+  const tab = tabs.active;
+  if (text && editsCommandLine(tab)) editCommandLine(tab, (line) => line.insert(text));
+  else send(text);
 }
 
 input.addEventListener("paste", (event) => {
@@ -690,9 +730,118 @@ input.addEventListener("paste", (event) => {
   const text = event.clipboardData?.getData("text/plain");
   const tab = tabs.active;
   if (!text || !tab || tab.exited || tab.failed) return;
-  if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
+  // At the prompt, a paste lands in the command line to be looked over, never run (SEC-04).
+  if (editsCommandLine(tab)) editCommandLine(tab, (line) => line.insert(text));
+  else if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
   else holdInput(tab.pending, { paste: text });
 });
+
+// The smart command line (§4.6). While a tab's shell waits at its prompt, keys edit the command
+// here, and ↩ hands it to the shell to run as shown (SCL-04). Everywhere else, keys go to the
+// program untouched (SCL-02). Keys the command line doesn't handle yet hand the line over to the
+// shell's own line editor, as does anything going wrong (REL-04).
+
+/** Whether the smart command line is on for `tab`, by the setting and the tab (SCL-06). */
+function commandLineOn(tab) {
+  return settings.smartCommandLine && !tab.commandLineOff;
+}
+
+/** Whether keys for `tab` go to its smart command line. */
+function editsCommandLine(tab) {
+  return Boolean(
+    tab?.session && tab.ready && !tab.exited && !tab.failed && commandLineOn(tab) && tab.line.state === "prompt",
+  );
+}
+
+/** Draws the tab's command line while it edits, else takes it away. */
+function showCommandLine(tab) {
+  tab.view.setCommandLine(editsCommandLine(tab) ? tab.commandLine : null);
+  if (tab === tabs.active) {
+    overlays.layout();
+    placeInput();
+  }
+}
+
+function commandLineKey(tab, action) {
+  if (action.edit) editCommandLine(tab, (line) => line.edit(action.edit));
+  else if (action.run) runCommandLine(tab);
+  else if (action.key) sendLine(tab, { type: "key", key: action.key });
+  else if (action.pass) {
+    tab.line = { ...tab.line, state: "native" };
+    send(action.pass);
+    lineChanged(tab);
+  }
+  else if (action.handOff) handOff(tab, action.handOff);
+}
+
+function editCommandLine(tab, change) {
+  try {
+    change(tab.commandLine);
+  } catch (error) {
+    console.warn("The smart command line failed; the shell takes the line.", error);
+    handOff(tab, "");
+    return;
+  }
+  // Typing returns the view to the bottom (TERM-07).
+  if (scroll.active) resetScroll();
+  if (tab.view.offset > 0) invoke("session_scroll", { id: tab.session, delta: 0, toBottom: true });
+  showCommandLine(tab);
+}
+
+/** Hands the command to the shell to run. Keys typed from now on go to the shell. */
+function runCommandLine(tab) {
+  const text = tab.commandLine.text;
+  tab.commandLine.clear();
+  tab.line = { ...tab.line, state: "busy" };
+  sendLine(tab, { type: "run", text });
+  lineChanged(tab);
+}
+
+/** Gives the line to the shell's own line editor, then sends `key`: the shell edits from here. */
+function handOff(tab, key) {
+  const { before, after } = tab.commandLine;
+  tab.commandLine.clear();
+  tab.line = { ...tab.line, state: "native" };
+  sendLine(tab, { type: "handOff", before, after, key });
+  lineChanged(tab);
+}
+
+function sendLine(tab, action) {
+  if (scroll.active) resetScroll();
+  invoke("session_command_line", { id: tab.session, action }).catch((error) => console.warn(error));
+}
+
+/** Brings the command line, the indicators and the menu in line with the tab. */
+function lineChanged(tab) {
+  showCommandLine(tab);
+  tab.indicators.scl = commandLineIndicator(tab);
+  if (tab === tabs.active) {
+    indicators.render(tab.indicators);
+    syncMenu();
+  }
+}
+
+/** The command-line indicator for `tab` (UI-05): off, a plain terminal, or none. */
+function commandLineIndicator(tab) {
+  if (!commandLineOn(tab) || tab.line.state === "off") return "off";
+  if (tab.line.state === "unavailable") return "unavailable";
+  return null;
+}
+
+/** Turns the smart command line on or off in `tab`; what it held goes to the shell. */
+function setTabCommandLine(tab, on) {
+  if (!on && editsCommandLine(tab) && !tab.commandLine.empty) handOff(tab, "");
+  tab.commandLineOff = !on;
+  lineChanged(tab);
+}
+
+/** Shows the active tab's state in the Shell menu, which acts on the focused window. */
+function syncMenu() {
+  const tab = tabs.active;
+  if (!tab || !windowFocused) return;
+  const available = !["unavailable", "off"].includes(tab.line.state);
+  invoke("menu_sync_tab", { available, on: !tab.commandLineOff }).catch(() => {});
+}
 
 // Keys typed while focus is elsewhere in the window still reach the shell, and so does ⌘V.
 document.addEventListener(
@@ -1079,6 +1228,7 @@ function setWindowFocused(focused) {
     clearLink();
   }
   reportFocus(tabs.active, focused);
+  if (focused) syncMenu();
 }
 window.addEventListener("focus", () => setWindowFocused(true));
 window.addEventListener("blur", () => setWindowFocused(false));
@@ -1109,6 +1259,7 @@ const runAction = createActionRouter({
   "zoom-out": () => zoom("zoom-out"),
   "zoom-reset": () => zoom("zoom-reset"),
   "font-settings": () => openFontDialog(),
+  "smart-command-line-tab": () => tabs.active && setTabCommandLine(tabs.active, tabs.active.commandLineOff),
   "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, init.keymap),
   "welcome-tour": () => openDialog(tourDialog),
   "show-test-overlay": () => toggleTestOverlay(),
@@ -1122,9 +1273,14 @@ listenAll("appearance-changed", (event) => changeAppearance(document.documentEle
 listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
 listenAll("settings-changed", (event) => {
   const font = settings.font;
+  // Turned off, the smart command line hands what it held to the shells (SCL-06).
+  if (!event.payload.smartCommandLine) {
+    for (const tab of tabs.tabs) if (editsCommandLine(tab) && !tab.commandLine.empty) handOff(tab, "");
+  }
   settings = event.payload;
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
   if (fontChanged(font, settings.font)) applyFont();
+  for (const tab of tabs.tabs) lineChanged(tab);
 });
 
 // A stand-in completion menu for checking overlay placement in debug builds (UI-04).

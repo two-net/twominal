@@ -5,6 +5,7 @@
 // Twominal draws itself (FNT-10) look the same wherever it appears: program output, the smart
 // command line (FNT-09) and the Font dialog's preview.
 
+import { layoutCommandLine } from "./command-line.js";
 import { isGlyph, glyphPaths } from "./glyphs.js";
 import { FADE_IN, MOTION, motionLevel, play, whenFinished } from "./motion.js";
 
@@ -254,7 +255,10 @@ export class TerminalView {
     this.cursorChar = document.createElement("div");
     this.cursorChar.className = "cursor-char";
     this.cursorElement.append(this.cursorShape, this.cursorChar);
-    this.grid.append(this.edges.above, this.edges.below, this.marks, this.cursorElement);
+    // The smart command line, drawn over the shell's empty line (§4.6).
+    this.lineElement = document.createElement("div");
+    this.lineElement.className = "command-line";
+    this.grid.append(this.edges.above, this.edges.below, this.lineElement, this.marks, this.cursorElement);
     this.element.append(this.grid);
     parent.append(this.element);
 
@@ -266,7 +270,13 @@ export class TerminalView {
     this.cols = 0;
     this.mode = 0;
     this.offset = 0;
+    /** The cursor as drawn: the frame's, or the smart command line's while it shows. */
     this.cursor = null;
+    /** The frame's own cursor, where the shell's line begins while it waits at its prompt. */
+    this.frameCursor = null;
+    /** The smart command line's `{text, cursor}` while it shows, and how it is laid out. */
+    this.commandLine = null;
+    this.lineLayout = null;
     this.shift = 0;
     /** How far the view is drawn from its frame for smooth scrolling, in lines (positive: down). */
     this.pixelScroll = 0;
@@ -300,9 +310,78 @@ export class TerminalView {
     this.element.remove();
   }
 
-  /** The row the cursor is on, which stands in for the line being edited. */
+  /** The row the cursor is on. */
   cursorRow() {
     return this.cursor ? this.cursor[0] : Math.max(0, this.rowElements.length - 1);
+  }
+
+  /**
+   * The rows of the line being edited, `[top, bottom]`, which overlays leave in sight (UI-04):
+   * those of the smart command line while it shows, else the cursor's. `bottom` may lie past
+   * the last row of the view when a long command runs on below it.
+   */
+  editRows() {
+    const layout = this.lineLayout;
+    if (layout) return [layout.row, layout.row + layout.height - 1];
+    const row = this.cursorRow();
+    return [row, row];
+  }
+
+  /**
+   * Shows the smart command line's text and cursor over the shell's empty line, or takes it away
+   * with null. It is laid out again with every frame, from where the shell's cursor is then.
+   *
+   * @param {{text: string, cursor: number} | null} line
+   */
+  setCommandLine(line) {
+    this.commandLine = line ? { text: line.text, cursor: line.cursor } : null;
+    this.drawCommandLine();
+    this.placeCursor(this.drawnCursor());
+  }
+
+  /** The cursor to draw: the command line's, in the frame cursor's shape, or the frame's. */
+  drawnCursor() {
+    const layout = this.lineLayout;
+    if (!layout || !this.frameCursor) return this.frameCursor;
+    const [, , shape, blink] = this.frameCursor;
+    return [layout.row + layout.cursor[0], layout.cursor[1], shape, blink];
+  }
+
+  drawCommandLine() {
+    const line = this.commandLine;
+    const anchor = this.frameCursor;
+    if (!line || !anchor) {
+      this.lineLayout = null;
+      this.lineElement.replaceChildren();
+      return;
+    }
+    const [row, col] = anchor;
+    const layout = layoutCommandLine(line.text, line.cursor, col, this.cols);
+    this.lineLayout = { row, col, ...layout };
+    // Like zsh, a right prompt shows until the text reaches it.
+    const rightPrompt = firstContent(this.rowRuns[row], col);
+    const cell = this.cell();
+    const elements = [];
+    for (let i = 0; i < layout.height; i++) {
+      let runs = layout.rows[i] ?? [];
+      if (i === layout.cursor[0] && this.splitLigatures()) runs = splitRunsAt(runs, layout.cursor[1]);
+      const start = i === 0 ? col : 0;
+      const textEnd = runs.length ? runs.at(-1)[0] + runCells(runs.at(-1)) : start;
+      const end = i > 0 || textEnd >= rightPrompt - 1 ? this.cols : textEnd;
+      const element = document.createElement("div");
+      element.className = "row command-line-row";
+      element.style.setProperty("--row", String(row + i));
+      if (end > start) {
+        const cover = document.createElement("div");
+        cover.className = "command-line-cover";
+        cover.style.left = `calc(${start} * var(--cell-w))`;
+        cover.style.width = `calc(${end - start} * var(--cell-w))`;
+        element.append(cover);
+      }
+      element.append(...runs.flatMap((run) => drawRun(run, cell)));
+      elements.push(element);
+    }
+    this.lineElement.replaceChildren(...elements);
   }
 
   /** Moves the content up by `rows` to make room for an overlay. Presentation only. */
@@ -369,7 +448,9 @@ export class TerminalView {
     this.offset = frame.offset;
     this.newOutput = frame.newOutput;
     this.find = frame.find ?? null;
-    this.placeCursor(frame.cursor);
+    this.frameCursor = frame.cursor;
+    if (this.commandLine) this.drawCommandLine();
+    this.placeCursor(this.drawnCursor());
     this.setLayer("selection", frame.selection ? [frame.selection] : null);
     this.setLayer("matches", frame.matches);
     this.setLayer("focused", frame.focused ? [frame.focused] : null);
@@ -436,9 +517,10 @@ export class TerminalView {
 
   /** Draws everything again, after the font or a font setting changed (FNT-12). */
   redraw() {
-    this.split = this.splitCell(this.cursor);
+    this.split = this.splitCell(this.frameCursor);
     for (let row = 0; row < this.rowElements.length; row++) this.drawRow(row);
     this.drawEdges();
+    this.drawCommandLine();
     if (this.cursor) fillCell(this.cursorChar, this.cellAt(this.cursor[0], this.cursor[1]).text, this.cell());
   }
 
@@ -523,14 +605,12 @@ export class TerminalView {
   }
 
   cellAt(row, col) {
-    for (const run of this.rowRuns[row] ?? []) {
-      const [start, text, , , flags] = run;
-      const cells = runCells(run);
-      if (col < start || col >= start + cells) continue;
-      if (flags & FLAG.WIDE) return { text, wide: true };
-      return { text: cells === 1 ? text : text[col - start], wide: false };
+    const layout = this.lineLayout;
+    const line = layout ? row - layout.row : -1;
+    if (line >= 0 && line < layout.height && (line > 0 || col >= layout.col)) {
+      return cellIn(layout.rows[line] ?? [], col);
     }
-    return { text: " ", wide: false };
+    return cellIn(this.rowRuns[row] ?? [], col);
   }
 
   /** Says the shell is still starting (SPL-03). Styles keep it out of sight for quick starts. */
@@ -608,6 +688,9 @@ export class TerminalView {
     this.failure.remove();
     this.failure = null;
     this.setRowCount(0);
+    this.commandLine = null;
+    this.frameCursor = null;
+    this.drawCommandLine();
     this.placeCursor(null);
     for (const kind of Object.keys(this.layers)) this.setLayer(kind, null);
     this.mode = 0;
@@ -625,6 +708,34 @@ export class TerminalView {
     this.element.append(banner);
     this.cursorElement.hidden = true;
   }
+}
+
+/** The character in cell `col` of a row drawn as `runs`. */
+function cellIn(runs, col) {
+  for (const run of runs) {
+    const [start, text, , , flags] = run;
+    const cells = runCells(run);
+    if (col < start || col >= start + cells) continue;
+    if (flags & FLAG.WIDE) return { text, wide: true };
+    return { text: cells === 1 ? text : text[col - start], wide: false };
+  }
+  return { text: " ", wide: false };
+}
+
+/** The first cell from `from` on that shows anything, text or a background, or Infinity. */
+export function firstContent(runs, from) {
+  for (const run of runs ?? []) {
+    const [start, text, , bg, flags] = run;
+    const cells = runCells(run);
+    if (start + cells <= from) continue;
+    if (bg !== BG) return Math.max(start, from);
+    if (cells === text.length && !(flags & FLAG.WIDE)) {
+      for (let i = Math.max(0, from - start); i < text.length; i++) if (text[i] !== " ") return start + i;
+    } else if (text.trim()) {
+      return Math.max(start, from);
+    }
+  }
+  return Infinity;
 }
 
 /** A row for the line just beyond an edge of the view. */

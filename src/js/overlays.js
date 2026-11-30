@@ -1,6 +1,5 @@
-// Overlay placement (UI-04): overlays never hide the line being edited.
-//
-// Until the smart command line exists, the line being edited is the cursor row.
+// Overlay placement (UI-04): overlays never hide the line being edited, which is the smart
+// command line's rows while it shows (§4.6), else the cursor's row.
 
 import { FADE_IN, FADE_OUT, MOTION, play, whenFinished } from "./motion.js";
 
@@ -21,40 +20,57 @@ const OVERLAY_OUT = {
 };
 
 /**
- * Places an overlay `height` rows tall on a view `rows` rows tall.
+ * Places an overlay `height` rows tall on a view `rows` rows tall, around the line being edited,
+ * which takes rows `editTop` to `editBottom`. The line may run on below the view, when a long
+ * command wraps; the content then moves up so its last row is in sight.
  *
- * - `below`: just under the edit row. When there is not enough room, `shift` says how many rows
+ * - `below`: just under the edit rows. When there is not enough room, `shift` says how many rows
  *   to move the content up; `top` is then relative to the shifted view.
- * - `top` / `bottom`: a bar at that edge, moved to the other edge if it would cover the edit row.
- * - `corner`: a one-row badge at the bottom right, or the top right when the edit row is last.
+ * - `top` / `bottom`: a bar at that edge, moved to the other edge if it would cover the edit rows.
+ * - `corner`: a one-row badge at the bottom right, or the top right when the edit rows reach the
+ *   last row.
  *
  * Returns `{ top, height, shift, edge }`, or `{ hidden: true }` when the view is too small.
  */
-export function placeOverlay({ rows, editRow, height, anchor }) {
+export function placeOverlay({ rows, editTop, editBottom = editTop, height, anchor }) {
   if (rows < 2) return { hidden: true };
-  const row = clamp(editRow, 0, rows - 1);
   const fit = clamp(height, 1, rows - 1);
+  // Bring the last edit row into the view, then work with the rows as shown.
+  const overflow = editOverflow(rows, editBottom);
+  const bottom = clamp(editBottom - overflow, 0, rows - 1);
+  const top = clamp(editTop - overflow, 0, bottom);
 
   switch (anchor) {
     case "below": {
-      const room = rows - 1 - row;
-      const shift = Math.max(0, fit - room);
-      return { top: row - shift + 1, height: fit, shift, edge: "below" };
+      const room = rows - 1 - bottom;
+      const shift = overflow + Math.max(0, fit - room);
+      return { top: editBottom - shift + 1, height: fit, shift, edge: "below" };
     }
     case "top":
     case "bottom": {
-      const atTop = { top: 0, height: fit, shift: 0, edge: "top" };
-      const atBottom = { top: rows - fit, height: fit, shift: 0, edge: "bottom" };
+      const atTop = { top: 0, height: fit, shift: overflow, edge: "top" };
+      const atBottom = { top: rows - fit, height: fit, shift: overflow, edge: "bottom" };
       const [first, second] = anchor === "top" ? [atTop, atBottom] : [atBottom, atTop];
-      if (!covers(first, row)) return first;
-      if (!covers(second, row)) return second;
-      return placeOverlay({ rows, editRow: row, height: fit, anchor: "below" });
+      const clear = (placement) => !coversAny(placement, top, bottom);
+      if (clear(first)) return first;
+      if (clear(second)) return second;
+      return placeOverlay({ rows, editTop, editBottom, height: fit, anchor: "below" });
     }
     default: {
-      const top = row === rows - 1 ? 0 : rows - 1;
-      return { top, height: 1, shift: 0, edge: top === 0 ? "top" : "bottom" };
+      const badge = bottom === rows - 1 ? 0 : rows - 1;
+      return { top: badge, height: 1, shift: overflow, edge: badge === 0 ? "top" : "bottom" };
     }
   }
+}
+
+/** How many rows the content moves up so edit row `editBottom` shows on a view `rows` rows tall. */
+export function editOverflow(rows, editBottom) {
+  return Math.max(0, editBottom - (rows - 1));
+}
+
+/** Whether a placement covers any row from `top` to `bottom`. */
+function coversAny(placement, top, bottom) {
+  return placement.top <= bottom && placement.top + placement.height > top;
 }
 
 /** Whether a placement covers `row`. */
@@ -74,7 +90,7 @@ function clamp(value, min, max) {
 export class OverlayHost {
   /**
    * @param {HTMLElement} layer
-   * @param {{ metrics: () => {rows: number, editRow: number}, setShift: (rows: number) => void }} view
+   * @param {{ metrics: () => {rows: number, editTop: number, editBottom: number}, setShift: (rows: number) => void }} view
    */
   constructor(layer, view) {
     this.layer = layer;
@@ -140,17 +156,21 @@ export class OverlayHost {
   }
 
   layout() {
-    const { rows, editRow } = this.view.metrics();
+    const { rows, editTop, editBottom } = this.view.metrics();
     const placements = [...this.overlays.values()].map((overlay) => [
       overlay,
-      placeOverlay({ rows, editRow, height: overlay.height, anchor: overlay.anchor }),
+      placeOverlay({ rows, editTop, editBottom, height: overlay.height, anchor: overlay.anchor }),
     ]);
-    const shift = Math.max(0, ...placements.map(([, placement]) => placement.shift ?? 0));
+    // A long command shows whole even with no overlay open.
+    const shift = Math.max(
+      rows > 1 ? editOverflow(rows, editBottom) : 0,
+      ...placements.map(([, placement]) => placement.shift ?? 0),
+    );
     for (const [overlay, placement] of placements) {
       overlay.element.hidden = Boolean(placement.hidden);
       if (placement.hidden) continue;
       // Every `below` overlay shares the largest shift, so place it from that.
-      const top = placement.edge === "below" ? editRow - shift + 1 : placement.top;
+      const top = placement.edge === "below" ? editBottom - shift + 1 : placement.top;
       overlay.element.style.top = `calc(${top} * var(--cell-h))`;
       overlay.element.dataset.edge = placement.edge;
     }

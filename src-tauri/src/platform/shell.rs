@@ -18,54 +18,95 @@ const FALLBACK_SHELL: &str = "/bin/zsh";
 const FALLBACK_LOCALE: &str = "en_US.UTF-8";
 
 /// What a new pseudo-terminal runs.
-pub enum Launch {
-    /// The user's login shell, or this shell instead when Settings override it.
-    LoginShell(Option<PathBuf>),
+pub enum Command {
+    /// A shell, started through `login` as Terminal starts the login shell.
+    Shell(ShellCommand),
     /// A program and its arguments, run as they are.
     #[cfg_attr(not(test), allow(dead_code))]
     Program(String, Vec<String>),
+    /// A shell run directly rather than through `login`, so variables such as HOME stay as set.
+    #[cfg(test)]
+    Direct(ShellCommand),
+}
+
+/// A shell and how to start it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellCommand {
+    pub path: PathBuf,
+    /// argv[0] begins with `-`, which makes it a login shell.
+    pub login: bool,
+    pub args: Vec<String>,
+    /// Variables to set on top of the SI-02 environment, e.g. for shell integration.
+    pub env: Vec<(String, String)>,
 }
 
 /// What a new pseudo-terminal should run, where, and how big.
 pub struct PtySpec {
-    pub launch: Launch,
+    pub command: Command,
     pub cwd: PathBuf,
     pub size: WindowSize,
     pub app_version: String,
 }
 
-/// Starts a pseudo-terminal running `spec.launch` with the SI-02 environment.
+/// Starts a pseudo-terminal running `spec.command` with the SI-02 environment.
 ///
 /// `window_id` only feeds alacritty's `ALACRITTY_WINDOW_ID`/`WINDOWID`, which it always sets.
 pub fn spawn_pty(spec: PtySpec, window_id: u64) -> io::Result<Pty> {
-    let (program, args, shell) = match spec.launch {
-        Launch::Program(program, args) => (program, args, None),
-        Launch::LoginShell(custom) => {
-            let account = account();
-            let shell = resolve_shell(
-                custom.as_deref(),
-                account.as_ref().map(|account| account.shell.as_path()),
-                is_executable,
-            )?;
-            let user = account
+    let (program, args, shell, extra) = match spec.command {
+        Command::Program(program, args) => (program, args, None, Vec::new()),
+        Command::Shell(command) => {
+            let user = account()
                 .map(|account| account.user)
                 .or_else(|| std::env::var("USER").ok());
-            let (program, args) = login_command(user.as_deref(), &shell, hushlogin());
-            (program, args, Some(shell))
+            let (program, args) = login_command(user.as_deref(), &command, hushlogin());
+            (program, args, Some(command.path), command.env)
+        }
+        #[cfg(test)]
+        Command::Direct(command) => {
+            let (program, args) = login_command(None, &command, false);
+            (program, args, Some(command.path), command.env)
         }
     };
+    let mut env = shell_env(
+        &spec.app_version,
+        shell.as_deref(),
+        |key| std::env::var_os(key).is_some_and(|value| !value.is_empty()),
+        || utf8_locale(&super::locale_identifier(), locale_exists),
+    );
+    env.extend(extra);
     let options = Options {
         shell: Some(Shell::new(program, args)),
         working_directory: Some(spec.cwd),
         drain_on_exit: true,
-        env: shell_env(
-            &spec.app_version,
-            shell.as_deref(),
-            |key| std::env::var_os(key).is_some_and(|value| !value.is_empty()),
-            || utf8_locale(&super::locale_identifier(), locale_exists),
-        ),
+        env,
     };
     tty::new(&options, spec.size, window_id)
+}
+
+/// The shell to run: the one set in Settings (`custom`), else the account's, else zsh (SI-01).
+pub fn login_shell(custom: Option<&Path>) -> io::Result<PathBuf> {
+    let account = account();
+    resolve_shell(
+        custom,
+        account.as_ref().map(|account| account.shell.as_path()),
+        is_executable,
+    )
+}
+
+/// 128 random bits as hex, from the OS's random source.
+pub fn random_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
+    if read.is_err() {
+        // Never expected; the time and process still make a token no program can guess at once.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or_default();
+        bytes = (nanos ^ (u128::from(std::process::id()) << 64)).to_le_bytes();
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The SI-02 variables. `SHELL` names the shell actually run; a UTF-8 locale is added only when
@@ -226,38 +267,64 @@ fn hushlogin() -> bool {
     home_dir().join(".hushlogin").exists()
 }
 
-/// Runs `shell` as a login shell through `login`, as Terminal does, so the session is registered
-/// for `who` and `last` and `.hushlogin` is honoured.
+/// Runs the shell through `login`, as Terminal does, so the session is registered for `who` and
+/// `last` and `.hushlogin` is honoured. A login shell gets an argv[0] of `-<name>`.
 #[cfg(target_os = "macos")]
-fn login_command(user: Option<&str>, shell: &Path, hushlogin: bool) -> (String, Vec<String>) {
-    let shell = shell.to_string_lossy().into_owned();
+fn login_command(
+    user: Option<&str>,
+    command: &ShellCommand,
+    hushlogin: bool,
+) -> (String, Vec<String>) {
+    let shell = command.path.to_string_lossy().into_owned();
     let Some(user) = user else {
-        return (shell, vec!["-l".into()]);
+        let mut args = command.args.clone();
+        if command.login {
+            args.insert(0, "-l".into());
+        }
+        return (shell, args);
+    };
+    let name = command
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| shell.clone());
+    let argv0 = if command.login {
+        format!("-{name}")
+    } else {
+        name
     };
     // -f: no password for the user already logged in. -l: keep the working directory and
     // argv[0]. -p: keep the environment. -q: as if `.hushlogin` existed, which `login` itself only
     // looks for in the working directory.
     let flags = if hushlogin { "-qflp" } else { "-flp" };
-    // zsh's `exec -a` gives the shell an argv[0] of `-<name>`, which makes any shell a login
-    // shell. `login` resets SHELL to the account's shell, so it is set again here. The path
-    // travels as `$0`, so it is never parsed as shell code.
-    let script = r#"export SHELL="$0"; exec -a "-${0:t}" "$0""#;
-    (
-        "/usr/bin/login".into(),
-        vec![
-            flags.into(),
-            user.into(),
-            "/bin/zsh".into(),
-            "-fc".into(),
-            script.into(),
-            shell,
-        ],
-    )
+    // zsh's `exec -a` sets the shell's argv[0]. `login` resets SHELL to the account's shell, so
+    // it is set again here. The path, argv[0] and arguments travel as `$0`, `$1` and the rest,
+    // so they are never parsed as shell code.
+    let script = r#"export SHELL="$0"; exec -a "$1" "$0" "${@[2,-1]}""#;
+    let mut args = vec![
+        flags.into(),
+        user.into(),
+        "/bin/zsh".into(),
+        "-fc".into(),
+        script.into(),
+        shell,
+        argv0,
+    ];
+    args.extend(command.args.iter().cloned());
+    ("/usr/bin/login".into(), args)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn login_command(_user: Option<&str>, shell: &Path, _hushlogin: bool) -> (String, Vec<String>) {
-    (shell.to_string_lossy().into_owned(), vec!["-l".into()])
+fn login_command(
+    _user: Option<&str>,
+    command: &ShellCommand,
+    _hushlogin: bool,
+) -> (String, Vec<String>) {
+    let mut args = command.args.clone();
+    if command.login {
+        args.insert(0, "-l".into());
+    }
+    (command.path.to_string_lossy().into_owned(), args)
 }
 
 #[cfg(test)]
@@ -379,7 +446,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn login_wraps_the_shell_like_terminal_does() {
-        let (program, args) = login_command(Some("two"), Path::new("/opt/my shells/fish"), false);
+        let shell = |path: &str, login: bool, args: &[&str]| ShellCommand {
+            path: PathBuf::from(path),
+            login,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            env: Vec::new(),
+        };
+        let script = r#"export SHELL="$0"; exec -a "$1" "$0" "${@[2,-1]}""#;
+        let (program, args) =
+            login_command(Some("two"), &shell("/opt/my shells/fish", true, &[]), false);
         assert_eq!(program, "/usr/bin/login");
         assert_eq!(
             args,
@@ -388,17 +463,51 @@ mod tests {
                 "two",
                 "/bin/zsh",
                 "-fc",
-                r#"export SHELL="$0"; exec -a "-${0:t}" "$0""#,
-                "/opt/my shells/fish"
+                script,
+                "/opt/my shells/fish",
+                "-fish"
             ]
         );
-        let (_, args) = login_command(Some("two"), Path::new("/bin/zsh"), true);
+        let (_, args) = login_command(Some("two"), &shell("/bin/zsh", true, &[]), true);
         assert_eq!(args[0], "-qflp");
 
-        let (program, args) = login_command(None, Path::new("/bin/zsh"), false);
+        // A shell that must not be a login shell keeps its plain name, and gets its arguments.
+        let bash = shell("/bin/bash", false, &["--init-file", "/x/y z"]);
+        let (_, args) = login_command(Some("two"), &bash, false);
+        assert_eq!(args[5..], ["/bin/bash", "bash", "--init-file", "/x/y z"]);
+
+        let (program, args) = login_command(None, &shell("/bin/zsh", true, &[]), false);
         assert_eq!(
             (program.as_str(), args),
             ("/bin/zsh", vec!["-l".to_owned()])
         );
+        let (_, args) = login_command(None, &bash, false);
+        assert_eq!(args, ["--init-file", "/x/y z"]);
+    }
+
+    /// The wrapper itself, run as `login` would run it.
+    #[test]
+    fn the_login_wrapper_passes_argv0_and_arguments_untouched() {
+        let shell = ShellCommand {
+            path: PathBuf::from("/bin/sh"),
+            login: true,
+            args: [
+                "-c",
+                r#"printf '%s|' "$0" "$@""#,
+                "zero",
+                "a b",
+                "$HOME",
+                "",
+            ]
+            .map(String::from)
+            .to_vec(),
+            env: Vec::new(),
+        };
+        let (_, args) = login_command(Some("two"), &shell, false);
+        let output = std::process::Command::new(&args[2])
+            .args(&args[3..])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "zero|a b|$HOME||");
     }
 }

@@ -1,0 +1,93 @@
+# Twominal's shell integration for zsh, loaded from its .zshenv in interactive shells.
+#
+# It marks where prompts and commands begin and end (OSC 133, A-02), and lets the smart command
+# line hand zsh a command to run, or a line to go on editing, exactly as shown (SCL-04). The
+# prompt itself is never touched (SCL-05). The hooks install at the first prompt, after the
+# user's startup files.
+
+autoload -Uz is-at-least add-zsh-hook
+# add-zle-hook-widget arrived in zsh 5.3; older shells run without integration.
+if ! is-at-least 5.3; then
+  unset __twominal_token
+  return 0
+fi
+
+typeset -gi __twominal_ran=0
+
+# Writes marker $1, with the token and any further parameter $2.
+__twominal_mark() {
+  builtin printf '\e]133;%s;tw=%s%s\a' "$1" "$__twominal_token" "${2:+;$2}"
+}
+
+__twominal_precmd() {
+  local ret=$?
+  if (( __twominal_ran )); then
+    __twominal_mark "D;$ret"
+    __twominal_ran=0
+  fi
+  __twominal_mark A
+  __twominal_bind
+}
+
+__twominal_preexec() {
+  __twominal_ran=1
+  __twominal_mark C
+}
+
+# The line editor starts reading. Only a new command line counts, not a continuation (PS2) or
+# `vared`. PENDING counts what was typed ahead, which zsh reads into the line first.
+__twominal_line_init() {
+  [[ $CONTEXT == start ]] || return 0
+  __twominal_bind
+  __twominal_mark B "pending=$PENDING"
+}
+
+# ESC [ 5000 ~, then the command, then ESC [ 201 ~: runs the command through the user's own
+# accept-line, so history and wrappers see it as typed. Should zsh's line hold text typed ahead,
+# the command is added to it instead, and nothing runs that the screen did not show.
+__twominal_run() {
+  emulate -L zsh
+  local text
+  zle .bracketed-paste text
+  if [[ -n $BUFFER ]]; then
+    LBUFFER+=$text
+    return 0
+  fi
+  BUFFER=$text
+  CURSOR=$#BUFFER
+  zle accept-line
+}
+
+# ESC [ 5001 ~, then the text before the cursor and the text after it, each ended by
+# ESC [ 201 ~: zsh's own line editor takes the line over from the smart command line.
+__twominal_hand_off() {
+  emulate -L zsh
+  local before after
+  zle .bracketed-paste before
+  zle .bracketed-paste after
+  LBUFFER+=$before
+  RBUFFER=$after$RBUFFER
+}
+
+# Bound again at every prompt, in case a plugin rebuilt the keymaps.
+__twominal_bind() {
+  local keymap
+  for keymap in emacs viins vicmd; do
+    builtin bindkey -M $keymap '\e[5000~' __twominal_run
+    builtin bindkey -M $keymap '\e[5001~' __twominal_hand_off
+  done
+}
+
+__twominal_init() {
+  add-zsh-hook -d precmd __twominal_init
+  zle -N __twominal_run
+  zle -N __twominal_hand_off
+  autoload -Uz add-zle-hook-widget
+  add-zle-hook-widget line-init __twominal_line_init
+  add-zsh-hook preexec __twominal_preexec
+  # First, so the status is the command's and the prompt begins before anything else prints.
+  precmd_functions=(__twominal_precmd ${precmd_functions:#__twominal_precmd})
+  __twominal_precmd
+}
+
+add-zsh-hook precmd __twominal_init

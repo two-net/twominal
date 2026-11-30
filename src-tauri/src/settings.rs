@@ -51,6 +51,9 @@ pub struct Settings {
     pub colors: ColorOverrides,
     /// The terminal's font (FNT-01).
     pub font: FontSettings,
+    /// The smart command line edits commands at the prompt (SCL-06). Turned off, new shells
+    /// start without integration and every tab is a plain terminal.
+    pub smart_command_line: bool,
 }
 
 impl Default for Settings {
@@ -72,6 +75,7 @@ impl Default for Settings {
             smooth_cursor: false,
             colors: ColorOverrides::default(),
             font: FontSettings::default(),
+            smart_command_line: true,
         }
     }
 }
@@ -494,6 +498,7 @@ mod tests {
         assert_eq!(settings["theme"], "system");
         assert_eq!(settings["animations"], "system");
         assert_eq!(settings["smoothCursor"], false);
+        assert_eq!(settings["smartCommandLine"], true);
         let font = &settings["font"];
         assert_eq!(font["family"], "Cascadia Code");
         assert_eq!(font["size"], 13);

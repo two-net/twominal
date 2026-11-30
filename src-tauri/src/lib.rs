@@ -6,6 +6,7 @@ mod platform;
 mod services;
 mod session;
 mod settings;
+mod shell;
 mod state;
 mod term_core;
 mod theme;
@@ -27,8 +28,14 @@ pub fn run() {
         .manage(SettingsStore::default())
         .manage(Windows::default())
         .setup(|app| {
-            let state_path = app.path().app_data_dir()?.join("state.json");
-            app.manage(StateStore::load(state_path));
+            let data = app.path().app_data_dir()?;
+            app.manage(StateStore::load(data.join("state.json")));
+
+            // The smart command line's shell integration (A-02). Without it, shells start plain.
+            let scripts = shell::Scripts::install(data.join("shell-integration"))
+                .map_err(|err| eprintln!("The shell integration couldn’t be installed: {err}"))
+                .ok();
+            app.manage(shell::Installed(scripts.map(std::sync::Arc::new)));
 
             // Setup runs on the main thread, where the OS appearance can be read and watched.
             let handle = app.handle().clone();
@@ -88,6 +95,7 @@ pub fn run() {
             services::shells_list,
             session::session_spawn,
             session::session_input,
+            session::session_command_line,
             session::session_report,
             session::session_paste,
             session::session_resize,
@@ -105,6 +113,7 @@ pub fn run() {
             session::session_link_at,
             session::session_busy_program,
             session::session_close,
+            menu::menu_sync_tab,
             settings::settings_set_shell,
             settings::settings_set_font,
             state::tour_mark_seen,

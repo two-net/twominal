@@ -57,6 +57,7 @@ const fn predefined(
 
 const TABS: &str = "Windows and tabs";
 const TERMINAL: &str = "Terminal";
+const COMMAND_LINE: &str = "Smart command line";
 const APP: &str = "Application";
 
 #[rustfmt::skip]
@@ -101,6 +102,8 @@ const ACTIONS: &[Action] = &[
     custom("zoom-out", "Smaller", TERMINAL, Some("CmdOrCtrl+Minus")),
     custom("zoom-reset", "Actual Size", TERMINAL, Some("CmdOrCtrl+0")),
     custom("font-settings", "Font…", TERMINAL, None),
+    custom("smart-command-line", "Smart Command Line", COMMAND_LINE, None),
+    custom("smart-command-line-tab", "Smart Command Line in This Tab", COMMAND_LINE, None),
     predefined("minimize", "Minimize", APP, "CmdOrCtrl+M"),
     predefined("fullscreen", "Enter Full Screen", APP, "Ctrl+CmdOrCtrl+F"),
     predefined("hide", "Hide Twominal", APP, "CmdOrCtrl+H"),
