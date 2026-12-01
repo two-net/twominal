@@ -164,6 +164,8 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
     // The command being edited at the prompt, and whether the user turned it off here (SCL-06).
     commandLine: new CommandLine(),
     commandLineOff: false,
+    // Numbers the requests for suggestions, so only the latest one's answer shows (SCL-12).
+    suggestions: 0,
     // Where the shell starts, kept for Retry.
     where: { cwd, cwdFrom },
     // The shell waits for input; until then, typing is held in `pending` (SPL-04).
@@ -674,7 +676,7 @@ function onKeydown(event) {
     layout: keyboardLayout,
   };
   if (editsCommandLine(tab)) {
-    const action = keyAction(event, mode, tab.commandLine.empty);
+    const action = keyAction(event, mode, tab.commandLine);
     if (!action) return;
     event.preventDefault();
     commandLineKey(tab, action);
@@ -775,6 +777,7 @@ function commandLineKey(tab, action) {
 }
 
 function editCommandLine(tab, change) {
+  const before = tab.commandLine.text;
   try {
     change(tab.commandLine);
   } catch (error) {
@@ -786,6 +789,30 @@ function editCommandLine(tab, change) {
   if (scroll.active) resetScroll();
   if (tab.view.offset > 0) invoke("session_scroll", { id: tab.session, delta: 0, toBottom: true });
   showCommandLine(tab);
+  if (tab.commandLine.text !== before) requestSuggestion(tab);
+}
+
+/**
+ * Asks for the most likely command for the line as it now stands (SCL-10). The suggestion shown
+ * meanwhile stays while the text still begins it. An answer shows only if the line is still the
+ * one asked about, at the same prompt.
+ */
+function requestSuggestion(tab) {
+  const { text } = tab.commandLine;
+  const { seq } = tab.line;
+  const request = ++tab.suggestions;
+  if (!text.trim()) {
+    tab.commandLine.suggest(null);
+    return;
+  }
+  invoke("command_line_suggest", { session: tab.session, text })
+    .then((command) => {
+      const current = request === tab.suggestions && tab.line.seq === seq && tab.commandLine.text === text;
+      if (!current || !editsCommandLine(tab)) return;
+      tab.commandLine.suggest(command);
+      showCommandLine(tab);
+    })
+    .catch((error) => console.warn(error));
 }
 
 /** Hands the command to the shell to run. Keys typed from now on go to the shell. */

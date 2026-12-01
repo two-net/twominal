@@ -5,7 +5,8 @@
 //! files (C-05). The script reports where prompts and commands begin and end (`markers`), from
 //! which the session tells whether the shell waits at its prompt (`prompt`). The adapter also
 //! says how to hand the shell a finished command, or the line to go on editing, so that the
-//! shell's own history, aliases, functions and job control keep working (SCL-04).
+//! shell's own history, aliases, functions and job control keep working (SCL-04). zsh and bash
+//! split words alike, so they share one splitter (`words`).
 //!
 //! zsh and bash have adapters (SCL-01). fish has features of its own, so the smart command line
 //! stays out of its way (SCL-08); it is never launched or depended on (C-02). Other shells run as
@@ -14,6 +15,7 @@
 mod bash;
 pub mod markers;
 pub mod prompt;
+pub mod words;
 mod zsh;
 
 use std::fs;

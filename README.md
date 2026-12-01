@@ -50,7 +50,7 @@ The default terminal font is [Cascadia Code](https://github.com/microsoft/cascad
 | What | Where |
 |---|---|
 | Settings file | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/` |
-| History and app state | `~/Library/Application Support/com.two.twominal/` |
+| History (`history.jsonl`) and app state | `~/Library/Application Support/com.two.twominal/` |
 | Shell integration scripts | `~/Library/Application Support/com.two.twominal/shell-integration/` |
 
 All are readable by their owner only.
@@ -62,7 +62,7 @@ The smart command line needs to know when zsh or bash waits at its prompt. Twomi
 - **zsh** stays a login shell. `ZDOTDIR` points at Twominal's `.zshenv`, which restores the user's `ZDOTDIR` and `.zshenv` before anything else loads.
 - **bash** runs the script as its `--init-file`, which reads `/etc/profile` and the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile` itself, since a login shell would ignore it. bash therefore reports that it is not a login shell.
 
-The scripts mark prompts and commands with OSC 133 sequences that carry a per-session token, and bind two private keys through which the smart command line hands over a command. Other shells, fish included, start unchanged, as does every shell while the smart command line is turned off.
+The scripts mark prompts and commands with OSC 133 sequences that carry a per-session token, and bind two private keys through which the smart command line hands over a command. They also report the shell's `PATH` whenever it changes, so suggestions offer the commands the shell would find; the app's own `PATH` is no guide when it starts from Finder. Other shells, fish included, start unchanged, as does every shell while the smart command line is turned off.
 
 ## Recommended IDE Setup
 

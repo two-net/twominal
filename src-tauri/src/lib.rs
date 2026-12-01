@@ -1,3 +1,4 @@
+mod command_line;
 mod editor;
 mod keymap;
 mod manpage;
@@ -27,9 +28,16 @@ pub fn run() {
         .manage(Sessions::default())
         .manage(SettingsStore::default())
         .manage(Windows::default())
+        .manage(command_line::completion::Commands::default())
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             app.manage(StateStore::load(data.join("state.json")));
+            // Commands run from the smart command line go to its history (SCL-10).
+            let history = command_line::history::History::open(data.join("history.jsonl"));
+            app.manage(history.clone());
+            app.manage(session::CommandLog(std::sync::Arc::new(
+                move |text, cwd| history.record(text, cwd),
+            )));
 
             // The smart command line's shell integration (A-02). Without it, shells start plain.
             let scripts = shell::Scripts::install(data.join("shell-integration"))
@@ -93,6 +101,7 @@ pub fn run() {
             services::fonts_monospaced,
             services::open_external,
             services::shells_list,
+            command_line::command_line_suggest,
             session::session_spawn,
             session::session_input,
             session::session_command_line,

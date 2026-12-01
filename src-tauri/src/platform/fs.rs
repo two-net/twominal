@@ -37,7 +37,6 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Runs `work` on its own thread and gives up waiting after `timeout`. A thread stuck on a slow
 /// file system is left to finish on its own; while too many are stuck, lookups fail at once
 /// rather than start more (SCL-09).
-#[cfg_attr(not(test), allow(dead_code))] // Used by completion and highlighting (#10, #11).
 pub fn with_deadline<T: Send + 'static>(
     timeout: Duration,
     work: impl FnOnce() -> T + Send + 'static,
@@ -135,13 +134,13 @@ pub struct Listing {
 /// Reads up to `max_entries` entries of `dir`, giving up after `timeout` with
 /// [`io::ErrorKind::TimedOut`]. Names that are not valid UTF-8 are skipped, since they cannot be
 /// typed on the command line.
-#[cfg_attr(not(test), allow(dead_code))] // Used by completion (#11).
 pub fn list_dir(dir: PathBuf, max_entries: usize, timeout: Duration) -> io::Result<Listing> {
-    with_deadline(timeout, move || read_dir(&dir, max_entries))
+    with_deadline(timeout, move || list_dir_blocking(&dir, max_entries))
         .unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into()))
 }
 
-fn read_dir(dir: &Path, max_entries: usize) -> io::Result<Listing> {
+/// Like [`list_dir`] with no time limit of its own, for work already running under one.
+pub fn list_dir_blocking(dir: &Path, max_entries: usize) -> io::Result<Listing> {
     let mut entries = Vec::new();
     let mut truncated = false;
     for entry in fs::read_dir(dir)? {

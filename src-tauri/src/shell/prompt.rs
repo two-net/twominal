@@ -105,6 +105,8 @@ impl PromptTracker {
                     self.state = State::Busy;
                 }
             }
+            // Says nothing about the prompt.
+            Marker::Path(_) => {}
         }
     }
 

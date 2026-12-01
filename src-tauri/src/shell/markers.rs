@@ -4,6 +4,9 @@
 //! - `A`: a prompt begins; `B`: the prompt ends and the line editor waits for input;
 //! - `C`: a command starts running; `D;<status>`: it finished.
 //!
+//! Twominal's own `P;path=<PATH>` reports the shell's command search path whenever it changes,
+//! for the smart command line's suggestions (SCL-10). The app's own `PATH` is no guide to it.
+//!
 //! Each carries the session's token (`tw=<token>`), which only the session's own shell knows: it
 //! is never exported to programs. This filter, between the pseudo-terminal and the parser, takes
 //! out the marks that carry the token and reports them in order. Every other OSC 133, such as one
@@ -16,11 +19,11 @@ const BEL: u8 = 0x07;
 const PREFIX: &[u8] = b"]133;";
 
 /// Bytes of a sequence that might still be a marker are held back until the rest arrives. Ours
-/// are short, so anything longer is let through at once.
-const MAX_HELD: usize = 160;
+/// are short but for the one carrying `PATH`, so anything longer is let through at once.
+const MAX_HELD: usize = 4096;
 
 /// A mark the session's own shell made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Marker {
     /// A prompt begins.
     PromptStart,
@@ -31,6 +34,8 @@ pub enum Marker {
     CommandStart,
     /// The last command finished, with its status if the shell said.
     CommandEnd { status: Option<i32> },
+    /// The shell's `PATH` changed to this.
+    Path(String),
 }
 
 /// Takes the markers that carry `token` out of a pseudo-terminal's output.
@@ -136,6 +141,11 @@ impl MarkerFilter {
 /// Reads a marker's body, e.g. `D;0;tw=…` or `B;tw=…;pending=3`, if it carries `token`.
 fn parse(body: &[u8], token: &str) -> Option<Marker> {
     let body = std::str::from_utf8(body).ok()?;
+    // `path` comes last and takes the rest, since `PATH` may hold `;`.
+    let (body, path) = match body.split_once(";path=") {
+        Some((body, path)) => (body, Some(path)),
+        None => (body, None),
+    };
     let mut parts = body.split(';');
     let kind = parts.next()?;
     let mut ours = false;
@@ -157,6 +167,7 @@ fn parse(body: &[u8], token: &str) -> Option<Marker> {
         "B" => Marker::InputStart { pending },
         "C" => Marker::CommandStart,
         "D" => Marker::CommandEnd { status },
+        "P" => Marker::Path(path?.to_owned()),
         _ => return None,
     })
 }
@@ -237,10 +248,31 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_path_is_reported_whole() {
+        let path = format!("/opt/a;b/bin:{}:/usr/bin", "/x".repeat(1000));
+        let bytes = format!("\x1b]133;P;tw=tok;path={path}\x07% ").into_bytes();
+        for split in [0, 7, 40, bytes.len() - 3] {
+            let mut filter = MarkerFilter::new("tok");
+            let (out, markers) = run(&mut filter, &[&bytes[..split], &bytes[split..]]);
+            assert_eq!(out, b"% ", "split at {split}");
+            assert_eq!(markers, [Marker::Path(path.clone())]);
+        }
+        // Without the token, or without a path, it is not ours.
+        for foreign in [
+            &b"\x1b]133;P;tw=abc;path=/bin\x07"[..],
+            b"\x1b]133;P;tw=tok\x07",
+        ] {
+            let (out, markers) = run(&mut MarkerFilter::new("tok"), &[foreign]);
+            assert_eq!(out, foreign);
+            assert!(markers.is_empty());
+        }
+    }
+
+    #[test]
     fn long_or_unfinished_sequences_are_let_through() {
         let mut filter = MarkerFilter::new("tok");
         let mut long = b"\x1b]133;B;".to_vec();
-        long.extend(std::iter::repeat_n(b'x', 400));
+        long.extend(std::iter::repeat_n(b'x', MAX_HELD));
         long.extend_from_slice(b";tw=tok\x07");
         let (out, markers) = run(&mut filter, &[&long]);
         assert_eq!(out, long);

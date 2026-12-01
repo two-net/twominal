@@ -48,7 +48,7 @@ test("Home and End go to the ends of the cursor's line", () => {
 
 test("keys edit, run, or hand the line to the shell", () => {
   const mode = { appCursor: false, optionAsMeta: true };
-  const action = (event, empty = false) => keyAction(event, mode, empty);
+  const action = (event, empty = false) => keyAction(event, mode, { empty });
   assert.deepEqual(action(key("ArrowLeft")), { edit: "left" });
   assert.deepEqual(action(key("Backspace")), { edit: "backspace" });
   assert.deepEqual(action(key("a", { ctrl: true })), { edit: "home" });
@@ -61,7 +61,7 @@ test("keys edit, run, or hand the line to the shell", () => {
   assert.deepEqual(action(key("c", { ctrl: true })), { handOff: "\x03" });
   assert.deepEqual(action(key("Tab")), { handOff: "\t" });
   assert.deepEqual(action(key("ArrowUp")), { handOff: "\x1b[A" });
-  assert.deepEqual(keyAction(key("ArrowUp"), { appCursor: true }, false), { handOff: "\x1bOA" });
+  assert.deepEqual(keyAction(key("ArrowUp"), { appCursor: true }, { empty: false }), { handOff: "\x1bOA" });
   assert.deepEqual(action(key("b", { alt: true, code: "KeyB" })), { handOff: "\x1bb" });
   assert.deepEqual(action(key("ArrowLeft", { alt: true })), { handOff: "\x1b[1;3D" });
   // Text arrives through the input element; ⌘ belongs to the menu.
@@ -104,4 +104,99 @@ test("long lines wrap, newlines start at column 0, and tabs reach the next stop"
   assert.deepEqual(lines.cursor, [1, 3]);
 
   assert.deepEqual(layoutCommandLine("a\tb", 3, 2, 80).rows, [[run(2, "a     b")]]);
+});
+
+/** A line with `text` typed and `command` suggested for it. */
+function suggesting(text, command, cursor = text.length) {
+  const line = new CommandLine(text, cursor);
+  line.suggest(command);
+  return line;
+}
+
+test("a suggestion shows after the cursor while the line begins it", () => {
+  assert.equal(suggesting("git ch", "git checkout main").suggestion, "eckout main");
+  // Typing what it suggests keeps it; anything else hides it (SCL-12).
+  const line = suggesting("git ch", "git checkout main");
+  line.insert("e");
+  assert.equal(line.suggestion, "ckout main");
+  line.insert("x");
+  assert.equal(line.suggestion, "");
+  line.edit("backspace");
+  assert.equal(line.suggestion, "ckout main", "back again");
+  // Only at the end of the line, and only for a longer command.
+  assert.equal(suggesting("git ch", "git checkout main", 3).suggestion, "");
+  assert.equal(suggesting("ls", "ls").suggestion, "");
+  assert.equal(suggesting("", "ls").suggestion, "");
+  assert.equal(suggesting("ls", null).suggestion, "");
+  // A new prompt starts without one.
+  line.clear();
+  assert.equal(line.suggested, "");
+});
+
+test("→, ⌃F and End take the whole suggestion, without running it", () => {
+  for (const edit of ["right", "end"]) {
+    const line = suggesting("git ch", "git checkout main");
+    line.edit(edit);
+    assert.deepEqual([line.text, line.cursor, line.suggestion], ["git checkout main", 17, ""]);
+  }
+  // With none showing, they move as ever.
+  assert.equal(edited("ls -l", 2, "right"), "ls |-l");
+  const moved = suggesting("ls -l", "ls -la", 2);
+  moved.edit("end");
+  assert.deepEqual([moved.text, moved.suggestion], ["ls -l", "a"], "at the end, it shows again");
+
+  const mode = { optionAsMeta: true };
+  const line = suggesting("git ch", "git checkout main");
+  assert.deepEqual(keyAction(key("ArrowRight"), mode, line), { edit: "right" });
+  assert.deepEqual(keyAction(key("f", { ctrl: true }), mode, line), { edit: "right" });
+  assert.deepEqual(keyAction(key("End"), mode, line), { edit: "end" });
+  assert.deepEqual(keyAction(key("Enter"), mode, line), { run: true });
+});
+
+test("⌥→ takes the suggestion a word at a time", () => {
+  const line = suggesting("git ch", "git checkout main -- src/js/main.js");
+  const taken = [];
+  while (line.suggestion) {
+    const before = line.text;
+    line.edit("acceptWord");
+    taken.push(line.text.slice(before.length));
+  }
+  assert.deepEqual(taken, ["eckout", " main", " --", " src/", "js/", "main.js"]);
+  assert.equal(line.cursor, line.text.length);
+  const root = suggesting("cd", "cd /usr");
+  root.edit("acceptWord");
+  assert.equal(root.text, "cd /");
+
+  // ⌥→ is the key, Option as Meta or not; with nothing suggested it goes to the shell as ever.
+  const event = key("ArrowRight", { alt: true });
+  for (const optionAsMeta of [true, false]) {
+    assert.deepEqual(keyAction(event, { optionAsMeta }, suggesting("git ch", "git checkout")), {
+      edit: "acceptWord",
+    });
+    assert.deepEqual(keyAction(event, { optionAsMeta }, suggesting("git ch", null)), { handOff: "\x1b[1;3C" });
+  }
+});
+
+const suggested = (col, text, flags = 0) => run(col, text, flags | FLAG.SUGGESTION);
+
+test("the suggestion is laid out after the text, in runs of its own", () => {
+  const layout = layoutCommandLine("git ch", 6, 2, 80, "eckout main");
+  assert.deepEqual(layout.rows, [[run(2, "git ch"), suggested(8, "eckout main")]]);
+  assert.deepEqual(layout.cursor, [0, 8]);
+  assert.equal(layout.height, 1);
+
+  // It wraps and keeps its lines, but its rows are not the text's: nothing moves for them.
+  const long = layoutCommandLine("for", 3, 5, 10, " x in a\ndo b\ndone");
+  assert.deepEqual(long.rows, [
+    [run(5, "for"), suggested(8, " x")],
+    [suggested(0, " in a")],
+    [suggested(0, "do b")],
+    [suggested(0, "done")],
+  ]);
+  assert.equal(long.height, 1);
+  // Only as many rows as the view has left.
+  assert.equal(layoutCommandLine("for", 3, 5, 10, " x in a\ndo b\ndone", 2).rows.length, 2);
+  assert.equal(layoutCommandLine("for", 3, 5, 10, " x in a\ndo b\ndone", 1).rows.length, 1);
+  // A mark never joins across into it.
+  assert.deepEqual(layoutCommandLine("e", 1, 0, 80, "\u0301").rows, [[run(0, "e"), suggested(1, "\u0301")]]);
 });

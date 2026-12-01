@@ -28,6 +28,8 @@ export const FLAG = {
   INVERSE: 1 << 9,
   HIDDEN: 1 << 10,
   WIDE: 1 << 11,
+  /** The smart command line's suggestion (SCL-10); the Terminal Core never sends it. */
+  SUGGESTION: 1 << 16,
 };
 const ANY_UNDERLINE =
   FLAG.UNDERLINE | FLAG.DOUBLE_UNDERLINE | FLAG.CURLY_UNDERLINE | FLAG.DOTTED_UNDERLINE | FLAG.DASHED_UNDERLINE;
@@ -258,6 +260,9 @@ export class TerminalView {
     // The smart command line, drawn over the shell's empty line (§4.6).
     this.lineElement = document.createElement("div");
     this.lineElement.className = "command-line";
+    /** The whole command whose suggestion shows, and since when, for its fade (ANI-01). */
+    this.shownSuggestion = null;
+    this.suggestionSince = 0;
     this.grid.append(this.edges.above, this.edges.below, this.lineElement, this.marks, this.cursorElement);
     this.element.append(this.grid);
     parent.append(this.element);
@@ -328,13 +333,21 @@ export class TerminalView {
   }
 
   /**
-   * Shows the smart command line's text and cursor over the shell's empty line, or takes it away
-   * with null. It is laid out again with every frame, from where the shell's cursor is then.
+   * Shows the smart command line's text, cursor and suggestion over the shell's empty line, or
+   * takes it away with null. It is laid out again with every frame, from where the shell's
+   * cursor is then.
    *
-   * @param {{text: string, cursor: number} | null} line
+   * @param {{text: string, cursor: number, suggestion?: string, suggested?: string} | null} line
    */
   setCommandLine(line) {
-    this.commandLine = line ? { text: line.text, cursor: line.cursor } : null;
+    const suggestion = line?.suggestion ?? "";
+    if (!line?.text) this.shownSuggestion = null;
+    // A new suggestion fades in; one that only gets shorter as it is typed does not (ANI-01).
+    if (suggestion && line.suggested !== this.shownSuggestion) {
+      this.shownSuggestion = line.suggested;
+      this.suggestionSince = performance.now();
+    }
+    this.commandLine = line ? { text: line.text, cursor: line.cursor, suggestion } : null;
     this.drawCommandLine();
     this.placeCursor(this.drawnCursor());
   }
@@ -356,13 +369,14 @@ export class TerminalView {
       return;
     }
     const [row, col] = anchor;
-    const layout = layoutCommandLine(line.text, line.cursor, col, this.cols);
+    const viewRows = this.rowElements.length - row;
+    const layout = layoutCommandLine(line.text, line.cursor, col, this.cols, line.suggestion, viewRows);
     this.lineLayout = { row, col, ...layout };
     // Like zsh, a right prompt shows until the text reaches it.
     const rightPrompt = firstContent(this.rowRuns[row], col);
     const cell = this.cell();
     const elements = [];
-    for (let i = 0; i < layout.height; i++) {
+    for (let i = 0; i < Math.max(layout.height, layout.rows.length); i++) {
       let runs = layout.rows[i] ?? [];
       if (i === layout.cursor[0] && this.splitLigatures()) runs = splitRunsAt(runs, layout.cursor[1]);
       const start = i === 0 ? col : 0;
@@ -380,6 +394,11 @@ export class TerminalView {
       }
       element.append(...runs.flatMap((run) => drawRun(run, cell)));
       elements.push(element);
+    }
+    // The line is drawn anew with each frame; the suggestion's fade carries on from its start.
+    if (line.suggestion) {
+      const age = Math.round(performance.now() - this.suggestionSince);
+      this.lineElement.style.setProperty("--suggestion-age", `${-age}ms`);
     }
     this.lineElement.replaceChildren(...elements);
   }
@@ -786,6 +805,7 @@ export function drawRun(run, cell) {
     if (flags & FLAG.ITALIC) span.classList.add("i");
     if (flags & FLAG.DIM) span.classList.add("d");
     if (flags & FLAG.WIDE) span.classList.add("wide");
+    if (flags & FLAG.SUGGESTION) span.classList.add("suggestion");
 
     const lines = [];
     if (flags & ANY_UNDERLINE) lines.push("underline");

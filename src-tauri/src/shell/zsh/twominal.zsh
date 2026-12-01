@@ -1,9 +1,9 @@
 # Twominal's shell integration for zsh, loaded from its .zshenv in interactive shells.
 #
-# It marks where prompts and commands begin and end (OSC 133, A-02), and lets the smart command
-# line hand zsh a command to run, or a line to go on editing, exactly as shown (SCL-04). The
-# prompt itself is never touched (SCL-05). The hooks install at the first prompt, after the
-# user's startup files.
+# It marks where prompts and commands begin and end (OSC 133, A-02), reports PATH whenever it
+# changes, for suggestions (SCL-10), and lets the smart command line hand zsh a command to run, or
+# a line to go on editing, exactly as shown (SCL-04). The prompt itself is never touched (SCL-05).
+# The hooks install at the first prompt, after the user's startup files.
 
 autoload -Uz is-at-least add-zsh-hook
 # add-zle-hook-widget arrived in zsh 5.3; older shells run without integration.
@@ -13,6 +13,7 @@ if ! is-at-least 5.3; then
 fi
 
 typeset -gi __twominal_ran=0
+typeset -g __twominal_path=
 
 # Writes marker $1, with the token and any further parameter $2.
 __twominal_mark() {
@@ -26,6 +27,10 @@ __twominal_precmd() {
     __twominal_ran=0
   fi
   __twominal_mark A
+  if [[ $PATH != "$__twominal_path" ]]; then
+    __twominal_path=$PATH
+    __twominal_mark P "path=$PATH"
+  fi
   __twominal_bind
 }
 

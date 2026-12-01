@@ -2,8 +2,8 @@
 #
 # bash reads no startup file of its own then, so this one first reads the files a login shell
 # reads, since Twominal starts the user's shell as a login shell (SI-01). Then it marks where
-# prompts and commands begin and end (OSC 133, A-02). The smart command line types its commands
-# into readline (SCL-04). The prompt looks as before (SCL-05): only an invisible mark goes at the
+# prompts and commands begin and end (OSC 133, A-02), and reports PATH whenever it changes, for
+# suggestions (SCL-10). The smart command line types its commands into readline (SCL-04). The prompt looks as before (SCL-05): only an invisible mark goes at the
 # end of PS1.
 
 # Kept in the shell, never exported: programs, nested shells and remote hosts must not see it.
@@ -25,6 +25,7 @@ if [ -n "$__twominal_token" ]; then
   # The end of the prompt: the line editor waits for input.
   __twominal_b='\[\033]133;B;tw='$__twominal_token'\007\]'
   __twominal_prompted=
+  __twominal_path=
 
   __twominal_mark() {
     builtin printf '\033]133;%s;tw=%s\007' "$1" "$__twominal_token"
@@ -39,6 +40,10 @@ if [ -n "$__twominal_token" ]; then
     fi
     __twominal_prompted=1
     __twominal_mark A
+    if [ "$PATH" != "$__twominal_path" ]; then
+      __twominal_path=$PATH
+      builtin printf '\033]133;P;tw=%s;path=%s\007' "$__twominal_token" "$PATH"
+    fi
     return $ret
   }
 

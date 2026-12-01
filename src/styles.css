@@ -396,6 +396,15 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   background: var(--term-bg);
 }
 
+/* An autosuggestion after the cursor (SCL-10), at full strength once faded in, for its
+   contrast (THM-05). The line is drawn anew each frame; the negative delay keeps the fade going
+   from where it was (ANI-01). */
+.suggestion {
+  color: var(--suggestion);
+  animation: fade-in var(--motion-enter) var(--ease-out) both;
+  animation-delay: var(--suggestion-age, 0ms);
+}
+
 /* The lines just beyond the view, shown only while it is scrolled by part of a line. */
 .row.edge {
   visibility: hidden;

@@ -129,6 +129,12 @@ pub enum LineAction {
 type Sink = Box<dyn Fn(SessionEvent) + Send>;
 /// Receives text that a program put on the clipboard (OSC 52).
 type ClipboardSink = Box<dyn Fn(String) + Send>;
+/// Told of each command the smart command line runs, with the shell's directory.
+pub type CommandSink = Arc<dyn Fn(&str, Option<PathBuf>) + Send + Sync>;
+
+/// Where every session tells of the commands the smart command line runs: the history, as the
+/// app wires it up, so sessions need not know of it.
+pub struct CommandLog(pub CommandSink);
 
 enum WorkerMsg {
     Term(Event),
@@ -342,6 +348,8 @@ struct Session {
     tx: Sender<WorkerMsg>,
     master: Arc<File>,
     cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// The shell's `PATH`, as its integration last reported it.
+    path_env: Arc<Mutex<Option<String>>>,
     /// The first process on the terminal: `login`, or the program itself.
     child: i32,
     exited: Arc<AtomicBool>,
@@ -363,6 +371,8 @@ pub struct SpawnOptions {
     pub dark: bool,
     /// The shell integration scripts, when the smart command line is on (SCL-06).
     pub integration: Option<Arc<Scripts>>,
+    /// Told of the commands the smart command line runs, for the history.
+    pub on_command: Option<CommandSink>,
 }
 
 /// The terminal's configuration. Programs may at most write the clipboard, never read it
@@ -457,6 +467,7 @@ impl Sessions {
         event_loop.spawn();
 
         let cwd = Arc::new(Mutex::new(Some(options.cwd)));
+        let path_env = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             rx,
@@ -482,6 +493,8 @@ impl Sessions {
             home: platform::home_dir(),
             app_name: options.app_name,
             cwd: cwd.clone(),
+            path_env: path_env.clone(),
+            on_command: options.on_command,
             child,
             startup: Some(Startup::new(Instant::now())),
             palette: options.palette,
@@ -503,6 +516,7 @@ impl Sessions {
             tx,
             master,
             cwd,
+            path_env,
             child,
             exited,
         };
@@ -538,6 +552,13 @@ impl Sessions {
         platform::foreground_pgid(session.master.as_raw_fd())
             .and_then(platform::process_cwd)
             .or_else(|| session.cwd.lock().unwrap().clone())
+    }
+
+    /// The shell's `PATH`, once its integration reported it.
+    pub fn shell_path(&self, id: u64) -> Option<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let path_env = sessions.get(&id)?.path_env.lock().unwrap().clone();
+        path_env
     }
 
     /// The name of the program running in the session, or `None` while the shell is idle at
@@ -674,6 +695,8 @@ struct Worker {
     home: PathBuf,
     app_name: String,
     cwd: Arc<Mutex<Option<PathBuf>>>,
+    path_env: Arc<Mutex<Option<String>>>,
+    on_command: Option<CommandSink>,
     /// The first process on the terminal: `login`, or the program itself.
     child: i32,
     /// Until the shell waits for input; `None` once the tab was told, or the shell exited.
@@ -898,6 +921,9 @@ impl Worker {
                 SchemeRequest::Subscribe(on) => self.scheme_subscribed = on,
                 SchemeRequest::Reset => self.scheme_subscribed = false,
             },
+            WorkerMsg::Marker(Marker::Path(path)) => {
+                *self.path_env.lock().unwrap() = Some(path);
+            }
             WorkerMsg::Marker(marker) => {
                 let mut tracker = self.tracker;
                 tracker.marker(marker, || self.shell_in_front());
@@ -1039,6 +1065,13 @@ impl Worker {
             LineAction::Run { text } => {
                 self.write(adapter.run(&text));
                 self.tracker.submitted();
+                if self.on_command.is_some() {
+                    let cwd = self.shell_group().and_then(platform::process_cwd);
+                    let cwd = cwd.or_else(|| self.cwd.lock().unwrap().clone());
+                    if let Some(on_command) = &self.on_command {
+                        on_command(&text, cwd);
+                    }
+                }
             }
             LineAction::HandOff { before, after, key } => {
                 let mut bytes = adapter.hand_off(&before, &after);
@@ -1339,6 +1372,7 @@ pub async fn session_spawn(
     sessions: State<'_, Sessions>,
     settings: State<'_, SettingsStore>,
     scripts: State<'_, shell::Installed>,
+    log: State<'_, CommandLog>,
     on_event: Channel<SessionEvent>,
     cols: u16,
     rows: u16,
@@ -1373,6 +1407,7 @@ pub async fn session_spawn(
             .smart_command_line
             .then(|| scripts.0.clone())
             .flatten(),
+        on_command: Some(log.0.clone()),
     };
     let sink: Sink = Box::new(move |event| {
         let _ = on_event.send(event);
@@ -1596,6 +1631,7 @@ mod tests {
             palette: test_palette(),
             dark: true,
             integration: None,
+            on_command: None,
         }
     }
 
@@ -2160,6 +2196,8 @@ mod tests {
         home: PathBuf,
         screen: Vec<String>,
         line: (LineState, u32),
+        /// The commands the smart command line ran, with the shell's directory.
+        ran: Receiver<(String, Option<PathBuf>)>,
     }
 
     impl ShellSession {
@@ -2193,6 +2231,10 @@ mod tests {
             options.cwd = home.clone();
             options.integration =
                 integrated.then(|| Arc::new(Scripts::install(base.join("scripts")).unwrap()));
+            let (ran_tx, ran) = mpsc::channel();
+            options.on_command = Some(Arc::new(move |text, cwd| {
+                let _ = ran_tx.send((text.to_owned(), cwd));
+            }));
             let sessions = Sessions::default();
             let rx = spawn_with(&sessions, options);
             Self {
@@ -2201,6 +2243,7 @@ mod tests {
                 home,
                 screen: Vec::new(),
                 line: (LineState::Starting, 0),
+                ran,
             }
         }
 
@@ -2293,6 +2336,16 @@ mod tests {
             std::fs::read_to_string(self.home.join(file)).unwrap_or_default()
         }
 
+        /// The command the smart command line ran last, and where, if it ran one since asked.
+        fn last_ran(&self) -> Option<(String, Option<PathBuf>)> {
+            self.ran.try_iter().last()
+        }
+
+        /// The session's `PATH` as the shell reported it.
+        fn shell_path(&self) -> String {
+            self.sessions.shell_path(1).unwrap_or_default()
+        }
+
         fn exit(self) {
             self.type_keys(b"exit\r");
             collect_until_exit(&self.rx);
@@ -2302,6 +2355,7 @@ mod tests {
     const ZSHRC: &str = r#"
 PS1=$'first line\n%# '
 RPROMPT='[right]'
+path=($HOME/bin $path)
 HISTFILE=$HOME/history
 HISTSIZE=100
 SAVEHIST=100
@@ -2330,6 +2384,17 @@ add-zle-hook-widget line-finish __unsuggest
 
         zsh.run("print -r -- \"$((6*7)) a\tb\" \"it's\" '$HOME' > out");
         assert_eq!(zsh.read("out"), "42 a\tb it's $HOME\n");
+        // The history hears of it, and where it ran; suggestions know the shell's PATH (SCL-10).
+        let home = zsh.home.canonicalize().unwrap();
+        assert_eq!(
+            zsh.last_ran(),
+            Some((
+                "print -r -- \"$((6*7)) a\tb\" \"it's\" '$HOME' > out".into(),
+                Some(home)
+            ))
+        );
+        let bin = format!("{}/bin:", zsh.home.display());
+        assert!(zsh.shell_path().starts_with(&bin), "{}", zsh.shell_path());
         zsh.run("fc -ln -1 > previous");
         assert_eq!(
             zsh.read("previous"),
@@ -2344,6 +2409,12 @@ add-zle-hook-widget line-finish __unsuggest
 
         zsh.run("print -r -- one > lines\nprint -r -- two >> lines");
         assert_eq!(zsh.read("lines"), "one\ntwo\n");
+        zsh.run("PATH=/changed:$PATH");
+        assert!(
+            zsh.shell_path().starts_with("/changed:"),
+            "{}",
+            zsh.shell_path()
+        );
 
         // The integration hands zsh back its own settings and keeps its token from programs.
         zsh.run(
@@ -2428,6 +2499,7 @@ add-zle-hook-widget line-finish __unsuggest
 
     const BASH_PROFILE: &str = r#"
 PS1='first line\n\$ '
+PATH=$HOME/bin:$PATH
 HISTFILE=$HOME/history
 # Ends with `;`, as many do.
 PROMPT_COMMAND='history -a;'
@@ -2443,6 +2515,20 @@ PROMPT_COMMAND='history -a;'
 
         bash.run("printf '%s|' \"$((6*7)) a\tb\" \"it's\" '$HOME' > out");
         assert_eq!(bash.read("out"), "42 a\tb|it's|$HOME|");
+        let ran = bash.last_ran().unwrap();
+        assert_eq!(
+            ran.0,
+            "printf '%s|' \"$((6*7)) a\tb\" \"it's\" '$HOME' > out"
+        );
+        assert_eq!(ran.1, Some(bash.home.canonicalize().unwrap()));
+        let bin = format!("{}/bin:", bash.home.display());
+        assert!(bash.shell_path().starts_with(&bin), "{}", bash.shell_path());
+        bash.run("PATH=/changed:$PATH");
+        assert!(
+            bash.shell_path().starts_with("/changed:"),
+            "{}",
+            bash.shell_path()
+        );
         bash.run("printf one > lines\nprintf two >> lines");
         assert_eq!(bash.read("lines"), "onetwo");
         bash.run("true");
