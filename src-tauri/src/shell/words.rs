@@ -55,6 +55,9 @@ pub struct Word {
     pub expands: bool,
     /// It is where a command name goes: a command or a keyword.
     pub command: bool,
+    /// It is the command `command`, `builtin` or `exec` runs, which skips aliases and functions,
+    /// and so abbreviations too (SCL-50).
+    pub after_precommand: bool,
     pub role: Role,
 }
 
@@ -291,7 +294,7 @@ struct Lexer<'a> {
 }
 
 /// Whether `c` ends an unquoted word.
-fn ends_word(c: u8) -> bool {
+pub fn ends_word(c: u8) -> bool {
     matches!(
         c,
         b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b')'
@@ -615,6 +618,7 @@ impl Lexer<'_> {
                 } else {
                     st.expect = Expect::Command;
                     self.command_word(st, index);
+                    self.out.words[index].after_precommand = true;
                 }
             }
             Expect::Argument => self.argument(st, index),
@@ -1032,6 +1036,7 @@ impl Lexer<'_> {
                         quoted: false,
                         expands: true,
                         command: false,
+                        after_precommand: false,
                         role: Role::Other,
                     });
                 }
@@ -1118,6 +1123,7 @@ impl Lexer<'_> {
             quoted: false,
             expands: false,
             command: false,
+            after_precommand: false,
             role: Role::Other,
         });
         let zsh = self.syntax.zsh();
@@ -1771,6 +1777,36 @@ mod tests {
                 errors(line, zsh()).is_empty(),
                 "{line}: {:?}",
                 errors(line, zsh())
+            );
+        }
+    }
+
+    #[test]
+    fn commands_run_through_command_builtin_or_exec_are_marked() {
+        for syntax in [bash(), zsh()] {
+            let lexed = lex(
+                "command -p gco; builtin echo; exec -a x ls; gco; sudo gco",
+                &syntax,
+            );
+            let marked: Vec<(&str, bool)> = lexed
+                .words
+                .iter()
+                .filter(|w| w.role == Role::Command)
+                .map(|w| (w.text.as_str(), w.after_precommand))
+                .collect();
+            assert_eq!(
+                marked,
+                [
+                    ("command", false),
+                    ("gco", true),
+                    ("builtin", false),
+                    ("echo", true),
+                    ("exec", false),
+                    ("ls", true),
+                    ("gco", false),
+                    ("sudo", false),
+                ],
+                "{syntax:?}"
             );
         }
     }

@@ -14,6 +14,12 @@
 // ↑ and ↓ move between the lines of a command of several, then step through the history, whose
 // match is marked on the line (SCL-41); ⌃R searches the history (SCL-42, history.js).
 //
+// Space after an abbreviation asks the backend whether it expands there, which only the shell's
+// syntax can say (SCL-50, ARC-05); the answer comes at once and is put on the line, where ⌘Z
+// takes it back (SCL-51). ⇧Space types a space that expands nothing. Every change is a step that
+// undo and redo go through: typing a word at a time, deleting a run at a time, everything else
+// one change at a time (SCL-60).
+//
 // Keys it does not handle yet hand the line to the shell's own line editor, which goes on with it
 // until the next prompt, so nothing is lost before the other features arrive (REL-04).
 //
@@ -47,6 +53,8 @@ const KEPT_TO_THEMSELVES = new Set(["unknown", "error"]);
 const PAIR_BACKGROUND = "match-focused";
 /** The background of the text a history step found (SCL-41). */
 const MATCH_BACKGROUND = "match";
+/** How many steps undo goes back. */
+const UNDO_STEPS = 100;
 
 /** The command being edited: its text, the cursor as an index into it, and a suggestion. */
 export class CommandLine {
@@ -59,6 +67,13 @@ export class CommandLine {
     this.highlighting = null;
     /** A range marked as a match, and the text it is for, or null. */
     this.marked = null;
+    /** The states undo goes back to, and those redo goes forward to: `{text, cursor}`. */
+    this.undos = [];
+    this.redos = [];
+    /** The step more typing or deleting joins: its kind, and the text and cursor it left. */
+    this.group = null;
+    /** Words a Space asked to expand, not answered yet: the text up to the space, and the end. */
+    this.pending = [];
   }
 
   get empty() {
@@ -174,81 +189,193 @@ export class CommandLine {
     return this.text.slice(this.cursor);
   }
 
+  /** Empties the line for a new command: nothing to undo, nothing waiting to expand. */
   clear() {
     this.text = "";
     this.cursor = 0;
     this.suggested = "";
     this.highlighting = null;
     this.marked = null;
+    this.undos = [];
+    this.redos = [];
+    this.group = null;
+    this.pending = [];
   }
 
-  /** Inserts typed or pasted text at the cursor, as `cleanText` leaves it. */
-  insert(text) {
+  /**
+   * Inserts typed or pasted text at the cursor, as `cleanText` leaves it. Typing joins the step
+   * being typed, so undo takes back a word at a time: a blank after a word starts the next one.
+   * A paste is a step of its own.
+   */
+  insert(text, { paste = false } = {}) {
     const clean = cleanText(text);
-    this.text = this.before + clean + this.after;
-    this.cursor += clean.length;
+    const startsWord = /^\s/.test(clean) && /\S$/.test(this.before);
+    record(this, paste ? null : "type", startsWord, () => {
+      this.text = this.before + clean + this.after;
+      this.cursor += clean.length;
+    });
   }
 
   /**
    * Puts `text`, kept as it is, in place of `start` to `end` (a completion, SCL-31), and the
-   * cursor after it.
+   * cursor after it. The steps of one `kind` join: "walk" makes a walk through the history one.
    */
-  replace(start, end, text) {
-    this.text = this.text.slice(0, start) + text + this.text.slice(end);
-    this.cursor = start + text.length;
+  replace(start, end, text, kind = null) {
+    record(this, kind, false, () => {
+      this.text = this.text.slice(0, start) + text + this.text.slice(end);
+      this.cursor = start + text.length;
+    });
+  }
+
+  /**
+   * Puts an abbreviation's expansion `text` in place of `start` to `end` (SCL-50), as a step of
+   * its own, so undo brings back the abbreviation as typed (SCL-51). What was typed after the
+   * word since stays, and so does the cursor among it. Other answers for the word are moot.
+   */
+  expand(start, end, text) {
+    this.pending = this.pending.filter((asked) => asked.end !== end);
+    record(this, null, false, () => {
+      this.text = this.text.slice(0, start) + text + this.text.slice(end);
+      if (this.cursor >= end) this.cursor += text.length - (end - start);
+      else if (this.cursor > start) this.cursor = start + text.length;
+    });
+  }
+
+  /**
+   * Notes that a Space has asked whether the word ending at `end` expands. Returns what to give
+   * `settle` with the answer.
+   */
+  awaitExpansion(end) {
+    const asked = { prefix: this.text.slice(0, end + 1), end };
+    this.pending.push(asked);
+    return asked;
+  }
+
+  /**
+   * Takes the answer to `asked`: the expansion `{start, end, text}`, by the text as it was asked
+   * about, or null. It goes on the line only while the text still starts as it did, up to the
+   * space after the word. Returns whether it did.
+   */
+  settle(asked, found) {
+    const index = this.pending.indexOf(asked);
+    if (index < 0) return false;
+    this.pending.splice(index, 1);
+    if (!found || !this.text.startsWith(asked.prefix)) return false;
+    this.expand(found.start, found.end, found.text);
+    return true;
+  }
+
+  /**
+   * Where the words a Space asked about end, for those not answered yet and still where they
+   * were: ↩ has them expanded with the command (SCL-50).
+   */
+  get pendingEnds() {
+    return this.pending.filter((asked) => this.text.startsWith(asked.prefix)).map((asked) => asked.end);
+  }
+
+  /** Goes back a step (SCL-60). Returns whether there was one. */
+  undo() {
+    return travel(this, this.undos, this.redos);
+  }
+
+  /** Goes forward a step that undo went back. Returns whether there was one. */
+  redo() {
+    return travel(this, this.redos, this.undos);
   }
 
   /**
    * Applies one of the edits `keyAction` names. → and End at the end take the suggestion; up and
-   * down go to the line above or below in a command of several, at the same column.
+   * down go to the line above or below in a command of several, at the same column. Deleting
+   * joins the step being deleted; taking a suggestion is a step of its own.
    */
   edit(name) {
-    const { text, cursor } = this;
-    switch (name) {
-      case "up":
-      case "down": {
-        const start = text.lastIndexOf("\n", cursor - 1) + 1;
-        const lineEnd = text.indexOf("\n", cursor);
-        if (name === "up" ? start === 0 : lineEnd < 0) break;
-        const target = name === "up" ? text.lastIndexOf("\n", start - 2) + 1 : lineEnd + 1;
-        const targetEnd = text.indexOf("\n", target);
-        const column = cellsBetween(text, start, cursor);
-        this.cursor = indexAtColumn(text, target, targetEnd < 0 ? text.length : targetEnd, column);
-        break;
-      }
-      case "left":
-        this.cursor = previousBoundary(text, cursor);
-        break;
-      case "right":
-        if (this.suggestion) this.accept();
-        else this.cursor = nextBoundary(text, cursor);
-        break;
-      case "acceptWord":
-        this.acceptWord();
-        break;
-      case "home":
-        this.cursor = text.lastIndexOf("\n", cursor - 1) + 1;
-        break;
-      case "end": {
-        if (this.suggestion) {
-          this.accept();
+    const deletes = name === "backspace" || name === "delete";
+    record(this, deletes ? "delete" : null, false, () => {
+      const { text, cursor } = this;
+      switch (name) {
+        case "up":
+        case "down": {
+          const start = text.lastIndexOf("\n", cursor - 1) + 1;
+          const lineEnd = text.indexOf("\n", cursor);
+          if (name === "up" ? start === 0 : lineEnd < 0) break;
+          const target = name === "up" ? text.lastIndexOf("\n", start - 2) + 1 : lineEnd + 1;
+          const targetEnd = text.indexOf("\n", target);
+          const column = cellsBetween(text, start, cursor);
+          this.cursor = indexAtColumn(text, target, targetEnd < 0 ? text.length : targetEnd, column);
           break;
         }
-        const end = text.indexOf("\n", cursor);
-        this.cursor = end < 0 ? text.length : end;
-        break;
+        case "left":
+          this.cursor = previousBoundary(text, cursor);
+          break;
+        case "right":
+          if (this.suggestion) this.accept();
+          else this.cursor = nextBoundary(text, cursor);
+          break;
+        case "acceptWord":
+          this.acceptWord();
+          break;
+        case "home":
+          this.cursor = text.lastIndexOf("\n", cursor - 1) + 1;
+          break;
+        case "end": {
+          if (this.suggestion) {
+            this.accept();
+            break;
+          }
+          const end = text.indexOf("\n", cursor);
+          this.cursor = end < 0 ? text.length : end;
+          break;
+        }
+        case "backspace": {
+          const start = previousBoundary(text, cursor);
+          this.text = text.slice(0, start) + text.slice(cursor);
+          this.cursor = start;
+          break;
+        }
+        case "delete":
+          this.text = text.slice(0, cursor) + text.slice(nextBoundary(text, cursor));
+          break;
       }
-      case "backspace": {
-        const start = previousBoundary(text, cursor);
-        this.text = text.slice(0, start) + text.slice(cursor);
-        this.cursor = start;
-        break;
-      }
-      case "delete":
-        this.text = text.slice(0, cursor) + text.slice(nextBoundary(text, cursor));
-        break;
-    }
+    });
   }
+}
+
+/**
+ * Makes what `change` does to `line` a step that undo takes back. A change of the same `kind`
+ * ("type", "delete", "walk") joins the step before it, while nothing else happened in between
+ * and it doesn't start a `fresh` one. A change that leaves the text as it was, such as a move,
+ * ends the step.
+ */
+function record(line, kind, fresh, change) {
+  const before = { text: line.text, cursor: line.cursor };
+  const open = line.group;
+  const joins = Boolean(kind) && !fresh && open?.kind === kind && open.text === line.text && open.cursor === line.cursor;
+  change();
+  if (line.text === before.text) {
+    line.group = null;
+    return;
+  }
+  if (!joins) {
+    line.undos.push(before);
+    if (line.undos.length > UNDO_STEPS) line.undos.shift();
+  }
+  line.redos = [];
+  line.group = kind ? { kind, text: line.text, cursor: line.cursor } : null;
+}
+
+/**
+ * Moves `line` to the last state of `from`, keeping where it was in `to`. A state with the text
+ * as it stands is no step, as when Esc ends a walk through the history with the line as typed.
+ */
+function travel(line, from, to) {
+  while (from.length && from.at(-1).text === line.text) from.pop();
+  const state = from.pop();
+  if (!state) return false;
+  to.push({ text: line.text, cursor: line.cursor });
+  line.text = state.text;
+  line.cursor = state.cursor;
+  line.group = null;
+  return true;
 }
 
 /**
@@ -366,7 +493,8 @@ function nextBoundary(text, index) {
  * What a key press does to the command line:
  *
  * - `{ edit }`: an edit done here (see `CommandLine.edit`);
- * - `{ insert }`: text to insert, as if typed;
+ * - `{ insert, expand }`: text to insert, as if typed, and whether it may expand the abbreviation
+ *   before it (SCL-50);
  * - `{ run: true }`: run the command;
  * - `{ key }`: send a key that leaves the line alone, such as ⌃L clearing the screen;
  * - `{ pass }`: send a key while the line is empty, such as ⌃D ending the shell;
@@ -380,9 +508,10 @@ function nextBoundary(text, index) {
  *   ⌘ shortcuts go to the menu.
  *
  * →, ⌃F and End take a suggestion showing at the end of the line, and ⌥→ its next word (SCL-11),
- * whether Option is Meta or not. ⌥Space types a plain space, rather than the no-break space
- * macOS gives it (SCL-24). ⌃P and ⌃N are ↑ and ↓, as in the shell's own line editor; Esc cancels
- * only while stepping through the history.
+ * whether Option is Meta or not. Space may expand the abbreviation before it; ⇧Space never does
+ * (SCL-51). ⌥Space types a plain space, rather than the no-break space macOS gives it (SCL-24), and
+ * expands like Space unless ⇧ is down too. ⌃P and ⌃N are ↑ and ↓, as in the shell's own line
+ * editor; Esc cancels only while stepping through the history.
  *
  * @param {{key: string, code: string, ctrlKey: boolean, altKey: boolean, shiftKey: boolean, metaKey: boolean}} event
  * @param {{appCursor?: boolean, optionAsMeta?: boolean, layout?: Record<string, [string, string]>}} mode
@@ -393,6 +522,7 @@ export function keyAction(event, mode, line) {
   const { key, ctrlKey: ctrl, altKey: alt, shiftKey: shift, metaKey: cmd } = event;
   const { empty } = line;
   if (cmd) return null;
+  if (key === " " && !ctrl && !alt) return shift ? { insert: " " } : { insert: " ", expand: true };
   if (!ctrl && !alt && !shift) {
     const edit = PLAIN_EDITS[key];
     if (edit) return { edit };
@@ -403,7 +533,7 @@ export function keyAction(event, mode, line) {
   }
   if (key === "Tab" && !ctrl && !alt) return { complete: shift ? -1 : 1 };
   if (alt && !ctrl && !shift && key === "ArrowRight" && line.suggestion) return { edit: "acceptWord" };
-  if (alt && !ctrl && event.code === "Space") return { insert: " " };
+  if (alt && !ctrl && event.code === "Space") return shift ? { insert: " " } : { insert: " ", expand: true };
   if (ctrl && !alt && !cmd) {
     const letter = (/^Key([A-Z])$/.exec(event.code)?.[1] ?? key).toLowerCase();
     const edit = CONTROL_EDITS[letter];

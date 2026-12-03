@@ -129,6 +129,25 @@
       </form>
     </dialog>
 
+    <dialog id="abbreviations" aria-labelledby="abbreviations-title">
+      <h2 id="abbreviations-title">Abbreviations</h2>
+      <p class="confirm-message">
+        Type an abbreviation where a command goes, then Space or <kbd>↩</kbd>, and it becomes what it expands
+        to. <kbd>⇧Space</kbd> types a space without expanding it, and <kbd>⌘Z</kbd> takes an expansion back.
+      </p>
+      <form method="dialog" class="abbreviation-form">
+        <div class="abbreviation-head" aria-hidden="true">
+          <span>Abbreviation</span><span>Expands to</span><span>Description</span><span>Anywhere</span>
+        </div>
+        <div class="abbreviation-list"></div>
+        <p class="abbreviation-empty">None yet. Add one, such as <code>gco</code> for <code>git checkout</code>.</p>
+        <div class="dialog-actions">
+          <button type="button" value="add" class="secondary">Add</button>
+          <button value="done">Done</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- The splash screen (SPL), shown only when the root has data-splash (splash.js). -->
     <div id="splash" aria-hidden="true">
       <div class="splash-content">

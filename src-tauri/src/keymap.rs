@@ -104,10 +104,16 @@ const ACTIONS: &[Action] = &[
     custom("zoom-out", "Smaller", TERMINAL, Some("CmdOrCtrl+Minus")),
     custom("zoom-reset", "Actual Size", TERMINAL, Some("CmdOrCtrl+0")),
     custom("font-settings", "Font…", TERMINAL, None),
+    // Undo and redo edits of the command line, an abbreviation's expansion included (SCL-51,
+    // SCL-60).
+    custom("undo", "Undo", COMMAND_LINE, Some("CmdOrCtrl+Z")),
+    custom("redo", "Redo", COMMAND_LINE, Some("CmdOrCtrl+Shift+Z")),
     custom("smart-command-line", "Smart Command Line", COMMAND_LINE, None),
     custom("smart-command-line-tab", "Smart Command Line in This Tab", COMMAND_LINE, None),
     // In the Settings window once it exists (SCL-44, #18).
     custom("clear-history", "Clear History…", COMMAND_LINE, None),
+    // In the Settings window once it exists (SCL-52, #18).
+    custom("abbreviations", "Abbreviations…", COMMAND_LINE, None),
     predefined("minimize", "Minimize", APP, "CmdOrCtrl+M"),
     predefined("fullscreen", "Enter Full Screen", APP, "Ctrl+CmdOrCtrl+F"),
     predefined("hide", "Hide Twominal", APP, "CmdOrCtrl+H"),

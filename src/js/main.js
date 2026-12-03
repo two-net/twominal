@@ -6,12 +6,14 @@
 // screen, a key or click first closes it. The mouse opens links with ⌘, goes to a program that
 // tracks the mouse, or selects text.
 
+import { mayExpand } from "./abbreviations.js";
 import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
 import { CommandLine, keyAction } from "./command-line.js";
 import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
 import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
 import {
+  abbreviationsDialog,
   chooseShellDialog,
   confirmDialog,
   fontDialog,
@@ -94,6 +96,7 @@ const tourDialog = document.getElementById("tour");
 const confirmElement = document.getElementById("confirm");
 const chooseShellElement = document.getElementById("choose-shell");
 const fontElement = document.getElementById("font-settings");
+const abbreviationsElement = document.getElementById("abbreviations");
 
 // The font (FNT-01): the Font setting, with this window's zoom on top (TERM-15). Cells are
 // measured in the font itself, once it has loaded.
@@ -644,6 +647,18 @@ async function openFontDialog() {
   fontPreview = null;
 }
 
+/**
+ * Opens the Abbreviations dialog (SCL-52), which stands in for the Settings window's list until
+ * it exists (#18). Each abbreviation applies to every window once it is entered.
+ */
+function openAbbreviationsDialog() {
+  abbreviationsDialog(abbreviationsElement, {
+    abbreviations: settings.abbreviations ?? [],
+    apply: (abbreviations) =>
+      invoke("settings_set_abbreviations", { abbreviations }).catch((error) => console.warn(error)),
+  });
+}
+
 // Scrollback (TERM-07): a view scrolled back stays put while output arrives, and says so.
 
 function showNewOutput() {
@@ -807,10 +822,11 @@ input.addEventListener("paste", (event) => {
   const text = event.clipboardData?.getData("text/plain");
   const tab = tabs.active;
   if (!text || !tab || tab.exited || tab.failed) return;
-  // At the prompt, a paste lands in the command line to be looked over, never run (SEC-04).
+  // At the prompt, a paste lands in the command line to be looked over, never run (SEC-04). It
+  // expands no abbreviation, and undo takes it back whole.
   if (editsCommandLine(tab)) {
     endWalk(tab);
-    editCommandLine(tab, (line) => line.insert(text));
+    editCommandLine(tab, (line) => line.insert(text, { paste: true }));
   } else if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
   else holdInput(tab.pending, { paste: text });
 });
@@ -820,7 +836,9 @@ input.addEventListener("paste", (event) => {
 // program untouched (SCL-02). Keys the command line doesn't handle yet hand the line over to the
 // shell's own line editor, as does anything going wrong (REL-04). Tab completes the word at
 // the cursor, opening a menu when there is a choice to make (SCL-30 – SCL-36). ↑, ↓ and ⌃R go
-// through the history (SCL-41, SCL-42).
+// through the history (SCL-41, SCL-42). Space, or a completion that ends a word, expands the
+// abbreviation before it, and ↩ the one at the cursor (SCL-50). Keys typed before the shell is
+// ready go to its own line editor as they are, and expand nothing.
 
 /** Whether the smart command line is on for `tab`, by the setting and the tab (SCL-06). */
 function commandLineOn(tab) {
@@ -845,7 +863,11 @@ function showCommandLine(tab) {
 
 function commandLineKey(tab, action) {
   if (action.edit) editCommandLine(tab, (line) => line.edit(action.edit));
-  else if (action.insert) editCommandLine(tab, (line) => line.insert(action.insert));
+  else if (action.insert) {
+    editCommandLine(tab, (line) => line.insert(action.insert));
+    // Typed into history search, the line is the query: nothing expands there.
+    if (action.expand && !tab.search) expandBefore(tab, tab.commandLine.cursor - 1);
+  }
   else if (action.complete) complete(tab, action.complete);
   else if (action.step) stepHistory(tab, action.step);
   else if (action.cancel) endWalk(tab, { restore: true });
@@ -964,6 +986,7 @@ function requestCompletion(tab, { filtering = false } = {}) {
         }
       } else if (completion?.insert != null) {
         editCommandLine(tab, (line) => line.replace(completion.start, completion.end, completion.insert));
+        if (completion.insert.endsWith(" ")) expandBefore(tab, tab.commandLine.cursor - 1);
       } else if (completion?.candidates.length > 1) {
         tab.completion = new CompletionMenu(completion);
         tab.commandLine.suggest(null);
@@ -996,6 +1019,7 @@ function acceptCompletion(tab) {
   if (!chosen) return;
   const end = Math.max(chosen.start, tab.commandLine.cursor);
   editCommandLine(tab, (line) => line.replace(chosen.start, end, chosen.text));
+  if (chosen.text.endsWith(" ")) expandBefore(tab, tab.commandLine.cursor - 1);
 }
 
 /** Closes the tab's menu, if open; the suggestion may show again. */
@@ -1085,8 +1109,9 @@ function stepHistory(tab, delta) {
 function showStep(tab, cmd) {
   const walk = tab.walk;
   walk.shown = cmd;
+  // A walk is one step for undo, however far it goes.
   editCommandLine(tab, (line) => {
-    line.replace(0, line.text.length, cmd);
+    line.replace(0, line.text.length, cmd, "walk");
     line.mark(walk.matchRange(cmd));
   });
 }
@@ -1099,7 +1124,7 @@ function endWalk(tab, { restore = false } = {}) {
   if (restore) {
     const { text, cursor } = walk.original;
     editCommandLine(tab, (line) => {
-      line.replace(0, line.text.length, text);
+      line.replace(0, line.text.length, text, "walk");
       line.cursor = cursor;
       line.mark(null);
     });
@@ -1229,14 +1254,65 @@ async function offerImport() {
   await invoke(confirmed ? "history_import" : "history_import_declined");
 }
 
-/** Hands the command to the shell to run. Keys typed from now on go to the shell. */
+/**
+ * Asks whether the word ending at `end`, which a space now follows, is an abbreviation that
+ * expands there (SCL-50). Only the shell's syntax can say, so the backend does (ARC-05), at once.
+ * The expansion goes on the line while it still starts as it did, at the same prompt, edited
+ * rather than searched or walked through the history; until then ↩ has it expanded with the
+ * command.
+ */
+function expandBefore(tab, end) {
+  const line = tab.commandLine;
+  if (end < 0 || !mayExpand(line.text.slice(0, end), settings.abbreviations)) return;
+  const { text } = line;
+  const { seq } = tab.line;
+  const asked = line.awaitExpansion(end);
+  invoke("command_line_expand", { session: tab.session, text, end })
+    .then((found) => {
+      const current =
+        tab.line.seq === seq && editsCommandLine(tab) && !tab.search && !walking(tab) && line.text.startsWith(asked.prefix);
+      if (!found || !current) {
+        line.settle(asked, null);
+        return;
+      }
+      // A menu open meanwhile was for the line before the expansion.
+      closeCompletion(tab);
+      editCommandLine(tab, (line) => line.settle(asked, found));
+    })
+    .catch((error) => {
+      line.settle(asked, null);
+      console.warn(error);
+    });
+}
+
+/**
+ * Hands the command to the shell to run, with the abbreviation at the cursor expanded on the way,
+ * and any a Space asked about whose answer hasn't come (SCL-50, SCL-51). The shell shows the
+ * command in full as it runs it, and the history keeps it so. Keys typed from now on go to the
+ * shell, after it: like typing, the command isn't waited for.
+ */
 function runCommandLine(tab) {
-  const text = tab.commandLine.text;
+  const line = tab.commandLine;
+  const { text } = line;
+  const expand = [line.cursor, ...line.pendingEnds];
   tab.walk = null;
-  tab.commandLine.clear();
+  line.clear();
   tab.line = { ...tab.line, state: "busy" };
-  sendLine(tab, { type: "run", text });
+  if (scroll.active) resetScroll();
+  invoke("command_line_run", { session: tab.session, text, expand }).catch((error) => console.warn(error));
   lineChanged(tab);
+}
+
+/**
+ * ⌘Z, or ⇧⌘Z for `redo`: back or forward a step on the command line, an abbreviation's expansion
+ * included (SCL-51, SCL-60). A dialog's fields and the find bar get no undo from here: WebKit's
+ * undo is one for the whole page, and could bring back keys typed through the input element.
+ */
+function undo(tab, redo = false) {
+  if (document.querySelector("dialog[open]") || findBar.hasFocus() || !editsCommandLine(tab)) return;
+  closeCompletion(tab);
+  endWalk(tab);
+  editCommandLine(tab, (line) => (redo ? line.redo() : line.undo()));
 }
 
 /** Gives the line to the shell's own line editor, then sends `key`: the shell edits from here. */
@@ -1682,7 +1758,7 @@ window.addEventListener("focus", () => setWindowFocused(true));
 window.addEventListener("blur", () => setWindowFocused(false));
 setWindowFocused(windowFocused);
 
-for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellElement, fontElement]) {
+for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellElement, fontElement, abbreviationsElement]) {
   dialog.addEventListener("close", () => focusTerminal());
 }
 
@@ -1699,6 +1775,8 @@ const runAction = createActionRouter({
   selectTab: (index) => tabs.tabs[index] && activate(tabs.tabs[index].id),
   "move-tab-left": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) - 1),
   "move-tab-right": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) + 1),
+  undo: () => undo(tabs.active),
+  redo: () => undo(tabs.active, true),
   copy: () => copy(),
   "select-all": () => selectAll(),
   find: () => findBar.open(),
@@ -1710,6 +1788,7 @@ const runAction = createActionRouter({
   "font-settings": () => openFontDialog(),
   "smart-command-line-tab": () => tabs.active && setTabCommandLine(tabs.active, tabs.active.commandLineOff),
   "clear-history": () => clearHistory(),
+  abbreviations: () => openAbbreviationsDialog(),
   "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, init.keymap),
   "welcome-tour": () => openDialog(tourDialog),
 });
@@ -1726,6 +1805,7 @@ listenAll("history-changed", () => {
 });
 listenAll("settings-changed", (event) => {
   const font = settings.font;
+  const abbreviations = JSON.stringify(settings.abbreviations);
   // Turned off, the smart command line hands what it held to the shells (SCL-06).
   if (!event.payload.smartCommandLine) {
     for (const tab of tabs.tabs) if (editsCommandLine(tab) && !tab.commandLine.empty) handOff(tab, "");
@@ -1738,6 +1818,10 @@ listenAll("settings-changed", (event) => {
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
   if (fontChanged(font, settings.font)) applyFont();
   for (const tab of tabs.tabs) lineChanged(tab);
+  // An abbreviation is coloured as the command it becomes (SCL-50), so a line may change colour.
+  if (JSON.stringify(settings.abbreviations) !== abbreviations) {
+    for (const tab of tabs.tabs) if (editsCommandLine(tab)) requestHighlight(tab);
+  }
 });
 
 // Start: the tabs of this window from the last quit (TERM-18), or one tab (TERM-01).

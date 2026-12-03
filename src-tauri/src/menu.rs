@@ -154,6 +154,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .item(&smart_command_line)
         .item(&smart_command_line_tab)
         .item(&item("clear-history")?)
+        .item(&item("abbreviations")?)
         .separator()
         .item(&item("close-tab")?)
         .item(&item("close-window")?)
@@ -164,7 +165,11 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .item(&item("find-next")?)
         .item(&item("find-previous")?)
         .build()?;
+    // Undo and Redo act on the smart command line (SCL-51, SCL-60), so they are our own items.
     let edit = SubmenuBuilder::new(app, "Edit")
+        .item(&item("undo")?)
+        .item(&item("redo")?)
+        .separator()
         .item(&item("copy")?)
         .paste()
         .item(&item("select-all")?)

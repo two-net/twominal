@@ -1,10 +1,13 @@
 //! The smart command line's providers (§6) that need the file system, the history or the shell:
 //! for now, autosuggestions (SCL-10 – SCL-14), highlighting (SCL-20 – SCL-24, `highlight`), Tab
-//! completion (SCL-30 – SCL-36, `completion`) and the history (SCL-40 – SCL-47, `history`). The
-//! editing itself happens in the page (`src/js/command-line.js`), which asks for a suggestion and
-//! the highlighting after each change, for completions on Tab, and for history on ↑, ↓ and ⌃R,
-//! and never waits on them (SCL-09).
+//! completion (SCL-30 – SCL-36, `completion`), the history (SCL-40 – SCL-47, `history`) and
+//! abbreviations (SCL-50 – SCL-52, `abbreviations`). The editing itself happens in the page
+//! (`src/js/command-line.js`), which asks for a suggestion and the highlighting after each change,
+//! for completions on Tab, for history on ↑, ↓ and ⌃R, and for an abbreviation's expansion on
+//! Space, and never waits on them (SCL-09). ↩ runs the command through here, so the abbreviation
+//! it ends with expands on the way to the shell.
 
+pub mod abbreviations;
 pub mod completion;
 pub mod highlight;
 pub mod history;
@@ -17,7 +20,8 @@ use tauri::State;
 
 use crate::platform;
 use crate::platform::paths::shorten_home;
-use crate::session::Sessions;
+use crate::session::{LineAction, Sessions};
+use crate::settings::{Abbreviation, SettingsStore};
 use crate::shell::names::ShellNames;
 use crate::shell::words::Syntax;
 use crate::shell::{self, Adapter, ShellHistory};
@@ -75,10 +79,12 @@ pub async fn command_line_complete(
     sessions: State<'_, Sessions>,
     commands: State<'_, Commands>,
     man_pages: State<'_, ManPages>,
+    settings: State<'_, SettingsStore>,
     session: u64,
     text: String,
     cursor: usize,
 ) -> Result<Option<Completion>, String> {
+    let abbreviations = settings.abbreviations();
     let cwd = sessions.cwd(session);
     let path_env = sessions.shell_path(session);
     let names = sessions.shell_names(session);
@@ -99,6 +105,7 @@ pub async fn command_line_complete(
         let sources = Sources {
             commands: &commands,
             man_pages: &man_pages,
+            abbreviations: &abbreviations,
         };
         let mut completion = completion::complete(&request, &sources)?;
         completion.start = utf16[completion.start];
@@ -107,6 +114,91 @@ pub async fn command_line_complete(
     })
     .await
     .map_err(|err| err.to_string())
+}
+
+/// Where an abbreviation expands (SCL-50): `text` takes the place of `start` to `end`, in UTF-16
+/// code units.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Expansion {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// The abbreviation to expand in `text`, typed at the session's prompt, where a word ends at
+/// `end` in UTF-16 code units, as when a Space has just been typed after it (SCL-50). `None` when
+/// that word doesn't expand. Reading the line takes no lookups, so the answer comes at once.
+#[tauri::command]
+pub fn command_line_expand(
+    sessions: State<'_, Sessions>,
+    settings: State<'_, SettingsStore>,
+    session: u64,
+    text: String,
+    end: usize,
+) -> Option<Expansion> {
+    let abbreviations = settings.abbreviations();
+    if abbreviations.is_empty() {
+        return None;
+    }
+    let syntax = syntax(
+        sessions.adapter(session),
+        sessions.shell_names(session).as_deref(),
+    );
+    expansion(&text, end, &syntax, &abbreviations)
+}
+
+fn expansion(
+    text: &str,
+    end: usize,
+    syntax: &Syntax,
+    abbreviations: &[Abbreviation],
+) -> Option<Expansion> {
+    let utf16 = utf16_offsets(text);
+    let end = exact_byte(text, &utf16, end)?;
+    let (range, expansion) = abbreviations::expansion_at(text, end, syntax, abbreviations)?;
+    Some(Expansion {
+        start: utf16[range.start],
+        end: utf16[range.end],
+        text: expansion.to_owned(),
+    })
+}
+
+/// Runs `text`, finished at the session's prompt (SCL-04), with the abbreviations that end at
+/// `expand` expanded first: the cursor's word on ↩, and those a Space asked about whose answer
+/// hadn't come (SCL-50, SCL-51). Offsets count UTF-16 code units; one that no longer marks the
+/// end of a word is passed over, and the command still runs. The shell shows the command it gets
+/// in full on its prompt line, then runs it, and the history holds it in full.
+///
+/// Like typing, it isn't waited for, and it is a plain command rather than an async one, so it
+/// stays in order with the keys typed after it.
+#[tauri::command]
+pub fn command_line_run(
+    sessions: State<'_, Sessions>,
+    settings: State<'_, SettingsStore>,
+    session: u64,
+    text: String,
+    expand: Vec<usize>,
+) -> Result<(), String> {
+    let abbreviations = settings.abbreviations();
+    let text = if abbreviations.is_empty() || expand.is_empty() {
+        text
+    } else {
+        let syntax = syntax(
+            sessions.adapter(session),
+            sessions.shell_names(session).as_deref(),
+        );
+        expanded(&text, &expand, &syntax, &abbreviations)
+    };
+    sessions.command_line(session, LineAction::Run { text })
+}
+
+fn expanded(text: &str, ends: &[usize], syntax: &Syntax, abbreviations: &[Abbreviation]) -> String {
+    let utf16 = utf16_offsets(text);
+    let ends: Vec<usize> = ends
+        .iter()
+        .filter_map(|&end| exact_byte(text, &utf16, end))
+        .collect();
+    abbreviations::expand_all(text, &ends, syntax, abbreviations)
 }
 
 /// The next command back from ↑ with `query` typed (SCL-41): the newest one before `before`, the
@@ -281,6 +373,12 @@ fn byte_offset(line: &str, utf16: &[usize], units: usize) -> usize {
         .unwrap_or(line.len())
 }
 
+/// The byte of `line` at exactly UTF-16 offset `units`, given its `utf16_offsets`: where a
+/// character starts, or the end of the line. `None` inside a character or past the end.
+fn exact_byte(line: &str, utf16: &[usize], units: usize) -> Option<usize> {
+    (0..=line.len()).find(|&at| line.is_char_boundary(at) && utf16[at] == units)
+}
+
 /// How a session's shell reads a line: as its adapter does, with the options it reported. A
 /// shell without integration has no smart command line; bash's syntax stands in.
 fn syntax(adapter: Option<Adapter>, names: Option<&ShellNames>) -> Syntax {
@@ -427,6 +525,51 @@ mod tests {
         let found = search_history(&history, "", 10, &dir);
         let dirs: Vec<Option<&str>> = found.items.iter().map(|item| item.dir.as_deref()).collect();
         assert_eq!(dirs, [None, Some("/tmp"), Some("~/src")]);
+    }
+
+    #[test]
+    fn expansions_count_utf16_code_units() {
+        let syntax = Syntax::default();
+        let abbreviations = [Abbreviation {
+            name: "gco".into(),
+            expansion: "git checkout".into(),
+            ..Abbreviation::default()
+        }];
+        // The emoji is two code units and four bytes.
+        let text = "😀; gco ";
+        assert_eq!(
+            expansion(text, 7, &syntax, &abbreviations),
+            Some(Expansion {
+                start: 4,
+                end: 7,
+                text: "git checkout".into()
+            })
+        );
+        assert_eq!(
+            expansion(text, 1, &syntax, &abbreviations),
+            None,
+            "inside the emoji"
+        );
+        assert_eq!(
+            expansion(text, 6, &syntax, &abbreviations),
+            None,
+            "inside the word"
+        );
+        assert_eq!(
+            expansion(text, 40, &syntax, &abbreviations),
+            None,
+            "past the end"
+        );
+        assert_eq!(
+            expanded(
+                "😀; gco main; gco",
+                &[7, 17, 1, 99],
+                &syntax,
+                &abbreviations
+            ),
+            "😀; git checkout main; git checkout",
+            "ends that aren't word ends are passed over"
+        );
     }
 
     #[test]

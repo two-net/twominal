@@ -2,8 +2,9 @@
 //! is, and what Tab does with them.
 //!
 //! The word is read with the shell's syntax (`context`). Depending on what it names, the
-//! candidates are commands (`commands`), files and directories (`files`), options (`options`),
-//! variables, or the arguments of common tools (`builtin`, `tools`). Typed text matches them in
+//! candidates are commands (`commands`) and the user's abbreviations, described as the user
+//! described them (SCL-52), files and directories (`files`), options (`options`), variables, or
+//! the arguments of common tools (`builtin`, `tools`). Typed text matches them in
 //! the best way any of them allows (`matching`, SCL-34). With one candidate, or several whose
 //! shared start goes beyond what was typed, Tab puts that into the line; otherwise the page
 //! opens the completion menu (SCL-31). Inserted text is quoted the way the word is.
@@ -28,6 +29,7 @@ use serde::Serialize;
 
 use crate::command_line::history::resolve;
 use crate::platform::fs::with_deadline;
+use crate::settings::Abbreviation;
 use crate::shell::names::ShellNames;
 use crate::shell::words::Syntax;
 use builtin::{Args, Git, GitWant};
@@ -57,6 +59,8 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(1);
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     Command,
+    /// One of the user's abbreviations (SCL-52).
+    Abbreviation,
     Directory,
     File,
     Option,
@@ -140,6 +144,7 @@ pub struct Request<'a> {
 pub struct Sources<'a> {
     pub commands: &'a Commands,
     pub man_pages: &'a ManPages,
+    pub abbreviations: &'a [Abbreviation],
 }
 
 /// The completion of the word at the cursor, or `None` where there is no word to complete, as in
@@ -275,13 +280,33 @@ fn gather(target: &Target, request: &Request, sources: &Sources) -> Option<Gathe
         What::Variable => Some(variables(text, request.names)),
         What::Command if text.contains('/') => paths(text, "", request, Filter::Runnable),
         What::Command => {
-            let mut items = commands::items(
+            // Abbreviations first, so one named like a command keeps its own description. Only
+            // where they would expand: never after `sudo` or inside quotes.
+            let mut items: Vec<Item> = sources
+                .abbreviations
+                .iter()
+                .filter(|_| target.command_position)
+                .map(|abbreviation| {
+                    let description = if abbreviation.description.is_empty() {
+                        &abbreviation.expansion
+                    } else {
+                        &abbreviation.description
+                    };
+                    Item::new(
+                        abbreviation.name.clone(),
+                        description,
+                        Kind::Abbreviation,
+                        true,
+                    )
+                })
+                .collect();
+            items.extend(commands::items(
                 request.names,
                 request.path_env,
                 "",
                 sources.commands,
                 LOOKUP_TIMEOUT,
-            );
+            ));
             // With `autocd`, a directory's name runs as `cd` to it.
             if request.names.is_some_and(|names| names.autocd) {
                 let found = files::paths(
@@ -821,6 +846,7 @@ mod tests {
         let sources = Sources {
             commands: &Commands::default(),
             man_pages: &ManPages::default(),
+            abbreviations: &[],
         };
         complete(&request, &sources)
     }
@@ -960,6 +986,7 @@ mod tests {
         let sources = Sources {
             commands: &Commands::default(),
             man_pages: &ManPages::default(),
+            abbreviations: &[],
         };
         let completion = complete(&request, &sources).unwrap();
         assert_eq!((completion.start, completion.end), (4, 7));
@@ -1103,6 +1130,73 @@ mod tests {
             .candidates
             .iter()
             .all(|c| !c.description.is_empty()));
+    }
+
+    #[test]
+    fn abbreviations_complete_where_they_expand_with_their_descriptions() {
+        let dir = temp_dir("tab-abbreviations");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        file(bin.join("twcov"), 0o755);
+        file(bin.join("twls"), 0o755);
+        let path_env = bin.display().to_string();
+        let abbreviation = |name: &str, expansion: &str, description: &str| Abbreviation {
+            name: name.into(),
+            expansion: expansion.into(),
+            description: description.into(),
+            anywhere: false,
+        };
+        let abbreviations = [
+            abbreviation("twco", "git checkout", "Switch branches"),
+            abbreviation("twls", "git ls-files", ""),
+        ];
+        let syntax = Syntax::default();
+        let candidates = |line: &str| {
+            let request = Request {
+                line,
+                cursor: line.len(),
+                syntax: &syntax,
+                cwd: &dir,
+                home: &dir,
+                path_env: Some(&path_env),
+                names: None,
+            };
+            let sources = Sources {
+                commands: &Commands::default(),
+                man_pages: &ManPages::default(),
+                abbreviations: &abbreviations,
+            };
+            let completion = complete(&request, &sources).unwrap();
+            let found: Vec<_> = completion
+                .candidates
+                .into_iter()
+                .map(|c| (format!("{}={}", c.text.trim_end(), c.description), c.kind))
+                .collect();
+            found
+        };
+        // An abbreviation's description, else its expansion; one named like a command wins.
+        assert_eq!(
+            candidates("tw"),
+            [
+                ("twco=Switch branches".to_owned(), Kind::Abbreviation),
+                ("twls=git ls-files".to_owned(), Kind::Abbreviation),
+                ("twcov=Command".to_owned(), Kind::Command),
+            ]
+        );
+        assert_eq!(candidates("ls | twc")[0].1, Kind::Abbreviation);
+        // Not where they wouldn't expand.
+        for line in ["sudo twc", "command twc", "\"twc"] {
+            assert!(
+                candidates(line)
+                    .iter()
+                    .all(|(_, kind)| *kind != Kind::Abbreviation),
+                "{line:?}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(Kind::Abbreviation).unwrap(),
+            "abbreviation"
+        );
     }
 
     #[test]

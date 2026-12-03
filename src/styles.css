@@ -1165,6 +1165,102 @@ dialog h2 {
   margin-right: auto;
 }
 
+/* The Abbreviations dialog (SCL-52) */
+#abbreviations {
+  width: 560px;
+}
+
+.abbreviation-form {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.abbreviation-head,
+.abbreviation-row {
+  display: grid;
+  grid-template-columns: 92px 1fr 1fr 58px 22px;
+  align-items: center;
+  gap: 6px;
+}
+
+.abbreviation-head {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.abbreviation-head[hidden] {
+  display: none;
+}
+
+.abbreviation-head span:nth-child(4) {
+  text-align: center;
+}
+
+.abbreviation-list {
+  display: grid;
+  gap: 6px;
+  max-height: 280px;
+  overflow: auto;
+}
+
+.abbreviation-row input[type="text"] {
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--control);
+  border-radius: 5px;
+  background: var(--term-bg);
+  color: var(--term-fg);
+  font: 13px var(--ui-font);
+}
+
+.abbreviation-row input:is([name="name"], [name="expansion"]) {
+  font-family: var(--mono-font);
+}
+
+.abbreviation-row input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+.abbreviation-row input[type="checkbox"] {
+  justify-self: center;
+  margin: 0;
+  accent-color: var(--cursor);
+}
+
+.abbreviation-row .remove {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  box-shadow: inset 0 0 0 1px var(--control);
+  font: 600 14px var(--ui-font);
+  line-height: 1;
+}
+
+.abbreviation-problem {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--error);
+  font-size: 11px;
+}
+
+.abbreviation-empty {
+  margin: 4px 0;
+  color: var(--muted);
+}
+
+.abbreviation-form .dialog-actions {
+  margin-top: 6px;
+}
+
+.abbreviation-form .dialog-actions .secondary {
+  margin-right: auto;
+}
+
 /* The splash screen (SPL). The backend shows it from the page's first frame through the root's
    data-splash; it uses the theme's own colours, so it is never brighter than the terminal under
    it (SPL-02). The entrance ends within 800 ms (SPL-01): the logo settles, the cursor types the

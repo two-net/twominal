@@ -201,7 +201,7 @@ impl Adapter {
 
 /// `text` without control characters other than tab and newline. They could end a hand-over
 /// early, or reach the shell as keys and signals rather than text. Line ends become newlines.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
         .map(|c| if c == '\r' { '\n' } else { c })

@@ -355,12 +355,163 @@ test("invisible and look-alike characters are marked (SCL-24)", () => {
     [run(0, "ls"), run(2, "\u00a0", FLAG.INVISIBLE), run(3, "-l")],
   ]);
 
-  // ⌥Space types a plain space, not the no-break space macOS gives it, Option as Meta or not.
+  // ⌥Space types a plain space, not the no-break space macOS gives it, Option as Meta or not. It
+  // expands an abbreviation as Space does, unless ⇧ is down too (SCL-51).
   for (const optionAsMeta of [true, false]) {
     for (const shift of [false, true]) {
       const event = key(" ", { alt: true, shift, code: "Space" });
-      assert.deepEqual(keyAction(event, { optionAsMeta }, { empty: false }), { insert: " " });
+      const expected = shift ? { insert: " " } : { insert: " ", expand: true };
+      assert.deepEqual(keyAction(event, { optionAsMeta }, { empty: false }), expected);
     }
   }
-  assert.equal(keyAction(key(" ", { code: "Space" }), { optionAsMeta: true }, { empty: false }), null);
+});
+
+test("Space may expand an abbreviation, ⇧Space never does (SCL-50, SCL-51)", () => {
+  const mode = { optionAsMeta: true };
+  assert.deepEqual(keyAction(key(" ", { code: "Space" }), mode, { empty: false }), { insert: " ", expand: true });
+  assert.deepEqual(keyAction(key(" ", { code: "Space", shift: true }), mode, { empty: true }), { insert: " " });
+  // ⌃Space is still the shell's, and ⌘Space the system's.
+  assert.deepEqual(keyAction(key(" ", { code: "Space", ctrl: true }), mode, { empty: false }), { handOff: "\x00" });
+  assert.equal(keyAction(key(" ", { code: "Space", cmd: true }), mode, { empty: false }), null);
+});
+
+/** Types `text` a character at a time, as keys arrive. */
+function type(line, text) {
+  for (const char of text) line.insert(char);
+}
+
+test("an expansion goes on the line as one step that undo takes back (AT-09)", () => {
+  const line = new CommandLine();
+  type(line, "gco ");
+  const asked = line.awaitExpansion(3);
+  assert.deepEqual(line.pendingEnds, [3]);
+  assert.equal(line.settle(asked, { start: 0, end: 3, text: "git checkout" }), true);
+  assert.equal(line.text, "git checkout ");
+  assert.equal(line.cursor, 13);
+  assert.deepEqual(line.pendingEnds, []);
+
+  // ⌘Z brings back the abbreviation as typed, space and all; ⇧⌘Z expands it again.
+  assert.equal(line.undo(), true);
+  assert.deepEqual([line.text, line.cursor], ["gco ", 4]);
+  assert.equal(line.redo(), true);
+  assert.deepEqual([line.text, line.cursor], ["git checkout ", 13]);
+  assert.equal(line.redo(), false);
+});
+
+test("an expansion keeps what was typed after it, and the cursor there", () => {
+  const line = new CommandLine();
+  type(line, "gco ma");
+  line.expand(0, 3, "git checkout");
+  assert.deepEqual([line.text, line.cursor], ["git checkout ma", 15]);
+  const before = new CommandLine("ls; gco main", 1);
+  before.expand(4, 7, "git checkout");
+  assert.equal(before.cursor, 1, "a cursor before the word stays");
+  const inside = new CommandLine("gco main", 2);
+  inside.expand(0, 3, "git checkout");
+  assert.equal(inside.cursor, 12, "a cursor inside the word goes after its expansion");
+});
+
+test("an answer goes on the line only while it still starts as it did", () => {
+  // The space was deleted before the answer came.
+  const deleted = new CommandLine();
+  type(deleted, "gco ");
+  const asked = deleted.awaitExpansion(3);
+  deleted.edit("backspace");
+  assert.deepEqual(deleted.pendingEnds, [], "↩ won't expand it either");
+  assert.equal(deleted.settle(asked, { start: 0, end: 3, text: "git checkout" }), false);
+  assert.equal(deleted.text, "gco");
+
+  // Typed on meanwhile: still expands. Asked twice about one word: the second answer is moot.
+  const line = new CommandLine();
+  type(line, "gco ");
+  const first = line.awaitExpansion(3);
+  line.edit("backspace");
+  type(line, " ");
+  const second = line.awaitExpansion(3);
+  type(line, "m");
+  assert.deepEqual(line.pendingEnds, [3, 3]);
+  assert.equal(line.settle(second, { start: 0, end: 3, text: "git checkout" }), true);
+  assert.equal(line.text, "git checkout m");
+  assert.deepEqual(line.pendingEnds, [], "the stale end can't expand `git` on ↩");
+  assert.equal(line.settle(first, { start: 0, end: 3, text: "git checkout" }), false);
+  assert.equal(line.text, "git checkout m");
+
+  // No expansion, or a new prompt: nothing changes, nothing is left waiting.
+  const none = new CommandLine();
+  type(none, "ls ");
+  assert.equal(none.settle(none.awaitExpansion(2), null), false);
+  assert.deepEqual(none.pendingEnds, []);
+  const cleared = new CommandLine();
+  type(cleared, "gco ");
+  const gone = cleared.awaitExpansion(3);
+  cleared.clear();
+  assert.equal(cleared.settle(gone, { start: 0, end: 3, text: "git checkout" }), false);
+});
+
+test("undo takes back typing a word at a time, and deleting a run at a time (SCL-60)", () => {
+  const line = new CommandLine();
+  type(line, "git checkout main");
+  const undone = [];
+  while (line.undo()) undone.push(line.text);
+  assert.deepEqual(undone, ["git checkout", "git", ""]);
+  const redone = [];
+  while (line.redo()) redone.push(line.text);
+  assert.deepEqual(redone, ["git", "git checkout", "git checkout main"]);
+
+  // Keys that arrive together still type; a paste is a step of its own.
+  const pasted = new CommandLine();
+  pasted.insert("ec");
+  pasted.insert("ho");
+  pasted.insert(" a b", { paste: true });
+  pasted.undo();
+  assert.equal(pasted.text, "echo");
+  pasted.undo();
+  assert.equal(pasted.text, "");
+
+  // Deleting joins deleting; a move ends the step.
+  const deleting = new CommandLine("one two");
+  deleting.edit("backspace");
+  deleting.edit("backspace");
+  deleting.edit("left");
+  deleting.edit("backspace");
+  assert.equal(deleting.text, "onet");
+  deleting.undo();
+  assert.equal(deleting.text, "one t");
+  deleting.undo();
+  assert.deepEqual([deleting.text, deleting.cursor], ["one two", 7]);
+});
+
+test("undo takes back a suggestion taken, a completion and a walk through the history", () => {
+  const line = new CommandLine();
+  type(line, "git ch");
+  line.suggest("git checkout main");
+  line.edit("end");
+  assert.equal(line.text, "git checkout main");
+  line.undo();
+  assert.equal(line.text, "git ch");
+  line.replace(4, 6, "checkout ");
+  line.undo();
+  assert.equal(line.text, "git ch");
+
+  // However far a walk goes, it is one step; one that ends as typed leaves none.
+  const walked = new CommandLine();
+  type(walked, "ma");
+  walked.replace(0, 2, "make", "walk");
+  walked.replace(0, 4, "make test", "walk");
+  walked.undo();
+  assert.equal(walked.text, "ma");
+  const restored = new CommandLine();
+  type(restored, "ma");
+  restored.replace(0, 2, "make", "walk");
+  restored.replace(0, 4, "ma", "walk");
+  assert.equal(restored.undo(), true);
+  assert.equal(restored.text, "", "the step before the walk, not the line as it already is");
+
+  // A new prompt forgets them all; a new change forgets what was undone.
+  line.clear();
+  assert.equal(line.undo(), false);
+  type(line, "a b");
+  line.undo();
+  type(line, "c");
+  assert.equal(line.redo(), false);
 });

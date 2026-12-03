@@ -21,6 +21,10 @@ pub struct Target {
     /// It has something the shell expands, other than a leading `~/`.
     pub expands: bool,
     pub what: What,
+    /// It is where an abbreviation expands (SCL-50): the name of the command, unquoted, and not
+    /// run through `command`, `builtin` or `exec`. `What::Command` also covers the command that
+    /// `sudo` and the like run, where none does.
+    pub command_position: bool,
 }
 
 /// How text added to the word is quoted.
@@ -102,6 +106,10 @@ fn read(line: &str, lexed: &Lexed, index: usize, probe: bool) -> Target {
             _ => What::File { lead: 0 },
         }
     };
+    let command_position = word.role == Role::Command
+        && !word.after_precommand
+        && quoting == Quoting::Plain
+        && (probe || !word.quoted);
     Target {
         start: word.start,
         quoted: word.quoted && !probe,
@@ -110,6 +118,7 @@ fn read(line: &str, lexed: &Lexed, index: usize, probe: bool) -> Target {
         text,
         quoting,
         what,
+        command_position,
     }
 }
 
@@ -245,6 +254,17 @@ mod tests {
         assert_eq!(what("env FOO=1 make "), argument("make", &[]));
         assert_eq!(what("nohup sudo git push or"), argument("git", &["push"]));
         assert_eq!(what("command gi"), What::Command);
+    }
+
+    #[test]
+    fn abbreviations_go_only_where_the_shell_runs_the_word_itself() {
+        let position = |line: &str| at_end(line).unwrap().command_position;
+        for line in ["", "gc", "ls | g", "ls; ", "FOO=1 g", "if g"] {
+            assert!(position(line), "{line:?}");
+        }
+        for line in ["sudo g", "command g", "echo g", "'gc", "\"gc", "g\\c", "if"] {
+            assert!(!position(line), "{line:?}");
+        }
     }
 
     #[test]

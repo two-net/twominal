@@ -551,6 +551,18 @@ impl Sessions {
         Ok(())
     }
 
+    /// Hands the shell what the smart command line finished, in order with what was sent before
+    /// and after it. A shell no longer waiting at its prompt gets nothing.
+    pub fn command_line(&self, id: u64, action: LineAction) -> Result<(), String> {
+        self.send(
+            id,
+            WorkerMsg::CommandLine {
+                action,
+                reply: None,
+            },
+        )
+    }
+
     /// Sends a message that carries a reply channel and waits for the worker's answer.
     fn request<R>(&self, id: u64, msg: impl FnOnce(Sender<R>) -> WorkerMsg) -> Result<R, String> {
         let (tx, rx) = mpsc::channel();
@@ -1458,7 +1470,6 @@ pub fn session_input(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
     sessions.send(id, WorkerMsg::Input(data.into_bytes()))
 }
 
-/// Sends a mouse report (TERM-03), as raw bytes: legacy reports are not UTF-8.
 /// Hands the shell what the smart command line finished (SCL-04). Like typing, it is not
 /// waited for, so it stays in order with the keys typed after it. A shell no longer waiting at
 /// its prompt gets nothing.
@@ -1468,15 +1479,10 @@ pub fn session_command_line(
     id: u64,
     action: LineAction,
 ) -> Result<(), String> {
-    sessions.send(
-        id,
-        WorkerMsg::CommandLine {
-            action,
-            reply: None,
-        },
-    )
+    sessions.command_line(id, action)
 }
 
+/// Sends a mouse report (TERM-03), as raw bytes: legacy reports are not UTF-8.
 #[tauri::command]
 pub fn session_report(
     sessions: State<'_, Sessions>,

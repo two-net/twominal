@@ -3,6 +3,7 @@
 //!
 //! Values live in memory with the Appendix C defaults. Reading and watching the settings file
 //! (SET-02) comes with the Settings work; components already subscribe to `settings-changed`.
+//! Until then, dialogs set what the Settings window will: the font, and abbreviations (SCL-52).
 //! The OS appearance arrives from the platform layer (SI-03, SI-04) and is resolved here, with the
 //! Theme setting (THM-01), into the effective appearance that every window applies, published as
 //! `appearance-changed`. Its colours come from `theme`.
@@ -59,6 +60,9 @@ pub struct Settings {
     pub completion_menu_rows: usize,
     /// How many commands the history keeps (SCL-47). Chosen in the settings file (#18).
     pub history_size: usize,
+    /// Words the smart command line expands as they are typed (SCL-50). Set in the
+    /// Abbreviations dialog until the settings file arrives (#18).
+    pub abbreviations: Vec<Abbreviation>,
 }
 
 impl Default for Settings {
@@ -83,6 +87,7 @@ impl Default for Settings {
             smart_command_line: true,
             completion_menu_rows: 10,
             history_size: 50_000,
+            abbreviations: Vec::new(),
         }
     }
 }
@@ -151,6 +156,52 @@ impl Default for FontSettings {
             features: BTreeMap::new(),
         }
     }
+}
+
+/// An abbreviation (SCL-50): typing `name` and then Space or ↩ puts `expansion` in its place,
+/// where a command goes, or anywhere when `anywhere` is set. The completion menu shows
+/// `description` (SCL-52).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Abbreviation {
+    pub name: String,
+    pub expansion: String,
+    pub description: String,
+    pub anywhere: bool,
+}
+
+impl Abbreviation {
+    /// Whether `name` can name an abbreviation: one word of letters, digits and `_.+,:@%-`, not
+    /// starting with `-`. Nothing in it is special to a shell, so it is typed as it reads, and it
+    /// can't be taken for an option. The Abbreviations dialog checks the same (abbreviations.js).
+    pub fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_.+,:@%-".contains(c))
+    }
+}
+
+/// `abbreviations` with every one made valid: fields trimmed, the expansion and description
+/// without control characters but tab and newline, and those without a valid name or an
+/// expansion dropped. Of several with the same name, the first is kept.
+pub fn sanitize_abbreviations(abbreviations: Vec<Abbreviation>) -> Vec<Abbreviation> {
+    let mut names = std::collections::HashSet::new();
+    abbreviations
+        .into_iter()
+        .map(|abbreviation| Abbreviation {
+            name: abbreviation.name.trim().to_owned(),
+            expansion: crate::shell::clean(abbreviation.expansion.trim()),
+            description: crate::shell::clean(abbreviation.description.trim()),
+            anywhere: abbreviation.anywhere,
+        })
+        .filter(|abbreviation| {
+            Abbreviation::valid_name(&abbreviation.name)
+                && !abbreviation.expansion.is_empty()
+                && names.insert(abbreviation.name.clone())
+        })
+        .collect()
 }
 
 /// The Theme setting (THM-01).
@@ -316,6 +367,12 @@ impl SettingsStore {
         self.settings.read().unwrap().clone()
     }
 
+    /// The abbreviations (SCL-50), without copying the other settings, for the lookups made as
+    /// the user types.
+    pub fn abbreviations(&self) -> Vec<Abbreviation> {
+        self.settings.read().unwrap().abbreviations.clone()
+    }
+
     /// Applies `change` and tells every window about the new settings, and about the new
     /// appearance if they changed it.
     pub fn update(&self, app: &AppHandle, change: impl FnOnce(&mut Settings)) -> Settings {
@@ -378,6 +435,20 @@ pub fn settings_set_shell(
 #[tauri::command]
 pub fn settings_set_font(app: AppHandle, store: State<'_, SettingsStore>, font: FontSettings) {
     store.update(&app, |settings| settings.font = font.sanitized());
+}
+
+/// Sets the abbreviations (SCL-50) from the Abbreviations dialog, which stands in for the
+/// Settings window until it exists (SCL-52, #18). Invalid ones are dropped rather than refused,
+/// as the dialog has already pointed them out.
+#[tauri::command]
+pub fn settings_set_abbreviations(
+    app: AppHandle,
+    store: State<'_, SettingsStore>,
+    abbreviations: Vec<Abbreviation>,
+) {
+    store.update(&app, |settings| {
+        settings.abbreviations = sanitize_abbreviations(abbreviations)
+    });
 }
 
 #[cfg(test)]
@@ -508,6 +579,7 @@ mod tests {
         assert_eq!(settings["smartCommandLine"], true);
         assert_eq!(settings["completionMenuRows"], 10);
         assert_eq!(settings["historySize"], 50_000);
+        assert_eq!(settings["abbreviations"], serde_json::json!([]));
         let font = &settings["font"];
         assert_eq!(font["family"], "Cascadia Code");
         assert_eq!(font["size"], 13);
@@ -575,6 +647,47 @@ mod tests {
         assert!(
             font.split_ligatures_at_cursor,
             "missing fields keep defaults"
+        );
+    }
+
+    #[test]
+    fn abbreviations_are_made_valid() {
+        let given: Vec<Abbreviation> = serde_json::from_value(serde_json::json!([
+            { "name": " gco ", "expansion": " git checkout ", "description": "Switch\u{7} branches" },
+            { "name": "gco", "expansion": "git commit" },
+            { "name": "L", "expansion": "| less", "anywhere": true },
+            { "name": "é.2", "expansion": "x" },
+            { "name": "-x", "expansion": "y" },
+            { "name": "g co", "expansion": "y" },
+            { "name": "g$", "expansion": "y" },
+            { "name": "empty", "expansion": "  " },
+            { "name": "", "expansion": "y" },
+        ]))
+        .unwrap();
+        let kept = sanitize_abbreviations(given);
+        let summary: Vec<(&str, &str, &str, bool)> = kept
+            .iter()
+            .map(|a| {
+                (
+                    a.name.as_str(),
+                    a.expansion.as_str(),
+                    a.description.as_str(),
+                    a.anywhere,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("gco", "git checkout", "Switch branches", false),
+                ("L", "| less", "", true),
+                ("é.2", "x", "", false),
+            ],
+            "the first of a name is kept; bad names and empty expansions go"
+        );
+        assert_eq!(
+            serde_json::to_value(&kept[1]).unwrap(),
+            serde_json::json!({ "name": "L", "expansion": "| less", "description": "", "anywhere": true })
         );
     }
 

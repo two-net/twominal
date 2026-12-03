@@ -5,7 +5,7 @@
 //! The shell's syntax comes from its adapter's lexer (`shell::words`, ARC-05). Whether a command
 //! exists depends on what the shell reported (aliases, functions, builtins, its `PATH`) and on
 //! the file system, which has a time limit. A word that can't be settled is left uncoloured,
-//! never called unknown.
+//! never called unknown. An abbreviation where it would expand counts as a command (SCL-50).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use crate::platform::{
     fs::{path_kind, with_deadline, Kind},
 };
 use crate::session::Sessions;
+use crate::settings::{Abbreviation, SettingsStore};
 use crate::shell::names::ShellNames;
 use crate::shell::words::{lex, Role, Syntax, TokenKind, Word};
 
@@ -70,6 +71,8 @@ pub struct Context<'a> {
     pub cwd: Option<&'a Path>,
     pub home: &'a Path,
     pub timeout: Duration,
+    /// The user's abbreviations, which become commands as they expand (SCL-50).
+    pub abbreviations: &'a [Abbreviation],
 }
 
 /// The highlighting of `text` typed at the session's prompt.
@@ -77,6 +80,7 @@ pub struct Context<'a> {
 pub async fn command_line_highlight(
     sessions: State<'_, Sessions>,
     commands: State<'_, Commands>,
+    settings: State<'_, SettingsStore>,
     session: u64,
     text: String,
 ) -> Result<Highlight, String> {
@@ -85,6 +89,7 @@ pub async fn command_line_highlight(
     let path_env = sessions.shell_path(session);
     let cwd = sessions.cwd(session);
     let commands = commands.inner().clone();
+    let abbreviations = settings.abbreviations();
     tauri::async_runtime::spawn_blocking(move || {
         let home = platform::home_dir();
         let context = Context {
@@ -94,6 +99,7 @@ pub async fn command_line_highlight(
             cwd: cwd.as_deref(),
             home: &home,
             timeout: LOOKUP_TIMEOUT,
+            abbreviations: &abbreviations,
         };
         highlight(&text, &syntax, &context)
     })
@@ -200,6 +206,15 @@ fn judge(line: &str, words: &[Word], context: &Context) -> Judged {
         }
         match word.role {
             Role::Command => {
+                // Where an abbreviation expands, it is as good as the command it becomes.
+                let abbreviation = !word.quoted
+                    && !word.expands
+                    && !word.after_precommand
+                    && context.abbreviations.iter().any(|a| a.name == text);
+                if abbreviation {
+                    judged.commands.push((index, Style::Command));
+                    continue;
+                }
                 let defined_before = words[..index]
                     .iter()
                     .any(|other| other.role == Role::Definition && other.text == text);
@@ -362,6 +377,7 @@ mod tests {
                 cwd: Some(&self.dir),
                 home: &self.dir,
                 timeout: Duration::from_secs(5),
+                abbreviations: &[],
             }
         }
 
@@ -457,6 +473,48 @@ mod tests {
             .is_empty());
         let found = highlight("git", &Syntax::of(Adapter::Zsh), &context);
         assert_eq!(found.spans, [(0, 3, Style::Command)]);
+    }
+
+    #[test]
+    fn abbreviations_count_as_commands_where_they_expand() {
+        let fixture = Fixture::new("abbreviations");
+        let abbreviations = [Abbreviation {
+            name: "gco".into(),
+            expansion: "git checkout".into(),
+            ..Abbreviation::default()
+        }];
+        let context = Context {
+            abbreviations: &abbreviations,
+            ..fixture.context()
+        };
+        let style_of = |line: &str, start: usize| {
+            highlight(line, &Syntax::of(Adapter::Zsh), &context)
+                .spans
+                .into_iter()
+                .find(|&(from, _, _)| from == start)
+                .map(|(_, _, style)| style)
+        };
+        assert_eq!(
+            style_of("gco", 0),
+            Some(Style::Command),
+            "not unknown before it expands"
+        );
+        assert_eq!(style_of("ls | gco main", 5), Some(Style::Command));
+        assert_eq!(
+            style_of("command gco", 8),
+            Some(Style::Unknown),
+            "`command` skips it"
+        );
+        assert_eq!(
+            style_of("'gco'", 0),
+            Some(Style::Unknown),
+            "quoted, it doesn't expand"
+        );
+        assert_eq!(
+            fixture.style_of("gco", "gco"),
+            Some(Style::Unknown),
+            "without it"
+        );
     }
 
     #[test]

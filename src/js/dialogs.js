@@ -1,8 +1,10 @@
 // Dialogs: the Keyboard Shortcuts sheet (UI-06), the welcome tour (UI-07), confirmations
 // before ending running programs (TERM-13), choosing another shell when the shell won't start
-// (SPL-09) and the Font dialog (FNT-01), whose content is in index.html. The sheet lists the
-// effective bindings, the same ones the menu uses, so the user's changes appear there too.
+// (SPL-09), the Font dialog (FNT-01) and the Abbreviations dialog (SCL-52), whose content is in
+// index.html. The sheet lists the effective bindings, the same ones the menu uses, so the user's
+// changes appear there too.
 
+import { checkAbbreviations } from "./abbreviations.js";
 import { FONT_DEFAULTS, familyOptions, fontFromFields, formatFeatures } from "./fonts.js";
 import { FLAG, drawRun } from "./terminal-view.js";
 
@@ -270,5 +272,136 @@ export function fontDialog(dialog, { font, families, apply, preview }) {
     if (!timer) return;
     clearTimeout(timer);
     apply(current);
+  });
+}
+
+const BLANK_ABBREVIATION = { name: "", expansion: "", description: "", anywhere: false };
+
+/**
+ * The Abbreviations dialog (SCL-52), until the Settings window lists them (#18): each
+ * abbreviation, what it expands to, a description for the completion menu, and whether it
+ * expands anywhere rather than only where a command goes (SCL-50). A row goes to `apply` once it
+ * is entered, as the user leaves a field, ticks Anywhere or removes a row, so a name half typed
+ * never expands in any window. A row with a problem says what it is and waits. Resolves when the
+ * dialog closes, with every valid row applied.
+ *
+ * @param {HTMLDialogElement} dialog
+ * @param {{abbreviations: typeof BLANK_ABBREVIATION[], apply: (abbreviations: typeof BLANK_ABBREVIATION[]) => void}} options
+ */
+export function abbreviationsDialog(dialog, { abbreviations, apply }) {
+  if (dialog.open) return Promise.resolve();
+  const list = dialog.querySelector(".abbreviation-list");
+  const rows = () => [...list.querySelectorAll(".abbreviation-row")];
+  let applied = JSON.stringify(abbreviations);
+  let problems = 0;
+
+  const textField = (name, label, value) => {
+    const field = document.createElement("input");
+    field.type = "text";
+    field.name = name;
+    field.value = value;
+    field.setAttribute("aria-label", label);
+    for (const [attribute, setting] of [
+      ["autocapitalize", "off"],
+      ["autocomplete", "off"],
+      ["autocorrect", "off"],
+      ["spellcheck", "false"],
+    ]) {
+      field.setAttribute(attribute, setting);
+    }
+    return field;
+  };
+  const addRow = (abbreviation) => {
+    const row = document.createElement("div");
+    row.className = "abbreviation-row";
+    const name = textField("name", "Abbreviation", abbreviation.name);
+    const expansion = textField("expansion", "Expands to", abbreviation.expansion);
+    const description = textField("description", "Description", abbreviation.description);
+    const anywhere = document.createElement("input");
+    anywhere.type = "checkbox";
+    anywhere.name = "anywhere";
+    anywhere.checked = abbreviation.anywhere;
+    anywhere.setAttribute("aria-label", "Expands anywhere, not only where a command goes");
+    anywhere.title = "Expands anywhere, not only where a command goes";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "remove";
+    remove.textContent = "−";
+    remove.setAttribute("aria-label", "Remove");
+    remove.title = "Remove";
+    const problem = document.createElement("p");
+    problem.className = "abbreviation-problem";
+    problem.id = `abbreviation-problem-${++problems}`;
+    problem.hidden = true;
+    for (const field of [name, expansion]) field.setAttribute("aria-describedby", problem.id);
+    row.append(name, expansion, description, anywhere, remove, problem);
+    list.append(row);
+    return row;
+  };
+  const showEmpty = () => {
+    const empty = rows().length === 0;
+    dialog.querySelector(".abbreviation-empty").hidden = !empty;
+    dialog.querySelector(".abbreviation-head").hidden = empty;
+  };
+  const read = (row) => ({
+    name: row.querySelector('[name="name"]').value,
+    expansion: row.querySelector('[name="expansion"]').value,
+    description: row.querySelector('[name="description"]').value,
+    anywhere: row.querySelector('[name="anywhere"]').checked,
+  });
+  const commit = () => {
+    const found = checkAbbreviations(rows().map(read));
+    rows().forEach((row, index) => {
+      const problem = found.problems.get(index);
+      const message = row.querySelector(".abbreviation-problem");
+      message.hidden = !problem;
+      message.textContent = problem?.message ?? "";
+      for (const name of ["name", "expansion"]) {
+        const field = row.querySelector(`[name="${name}"]`);
+        if (problem?.field === name) field.setAttribute("aria-invalid", "true");
+        else field.removeAttribute("aria-invalid");
+      }
+    });
+    const json = JSON.stringify(found.valid);
+    if (json === applied) return;
+    applied = json;
+    apply(found.valid);
+  };
+
+  list.replaceChildren();
+  for (const abbreviation of abbreviations) addRow({ ...BLANK_ABBREVIATION, ...abbreviation });
+  showEmpty();
+
+  const done = new AbortController();
+  const form = dialog.querySelector("form");
+  form.addEventListener("change", commit, { signal: done.signal });
+  list.addEventListener(
+    "click",
+    (event) => {
+      const row = event.target.closest(".remove")?.closest(".abbreviation-row");
+      if (!row) return;
+      const next = row.nextElementSibling ?? row.previousElementSibling;
+      row.remove();
+      showEmpty();
+      commit();
+      (next?.querySelector('[name="name"]') ?? dialog.querySelector('button[value="add"]')).focus();
+    },
+    { signal: done.signal },
+  );
+  dialog.querySelector('button[value="add"]').addEventListener(
+    "click",
+    () => {
+      const row = addRow(BLANK_ABBREVIATION);
+      showEmpty();
+      row.querySelector('[name="name"]').focus();
+    },
+    { signal: done.signal },
+  );
+
+  const closed = openDialog(dialog);
+  (list.querySelector('[name="name"]') ?? dialog.querySelector('button[value="add"]')).focus();
+  return closed.then(() => {
+    done.abort();
+    commit();
   });
 }
