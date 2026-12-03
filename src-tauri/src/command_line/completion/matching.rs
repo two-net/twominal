@@ -1,7 +1,9 @@
 //! How typed text matches a candidate (SCL-34): as the start of it exactly, then as its start in
 //! any case, then anywhere in it, then as characters in order. Only the best kind of match that
 //! any candidate reaches counts. An uppercase letter in the typed text makes every kind
-//! case-sensitive.
+//! case-sensitive. History search (SCL-42) matches the same way.
+
+use std::ops::Range;
 
 /// Kinds of match, best first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,6 +79,54 @@ impl Matcher {
             .collect();
         (best, kept)
     }
+
+    /// Where `candidate` holds the typed text, as byte ranges of it, for showing the match: the
+    /// first place it appears whole, or else each of its characters in order, neighbours joined
+    /// into one range. Empty when nothing was typed or it doesn't match. Characters are compared
+    /// one by one, in any case unless matching is case-sensitive, so the ranges always fall on
+    /// the candidate's own characters.
+    pub fn positions(&self, candidate: &str) -> Vec<Range<usize>> {
+        let fold = |c: char| {
+            if self.case_sensitive {
+                c
+            } else {
+                c.to_lowercase().next().unwrap_or(c)
+            }
+        };
+        let typed: Vec<char> = self.typed.chars().map(fold).collect();
+        if typed.is_empty() {
+            return Vec::new();
+        }
+        let chars: Vec<(usize, char)> = candidate.char_indices().collect();
+        let end_of = |index: usize| chars.get(index).map_or(candidate.len(), |&(at, _)| at);
+        let whole = chars.windows(typed.len()).position(|window| {
+            window
+                .iter()
+                .zip(&typed)
+                .all(|(&(_, c), &wanted)| fold(c) == wanted)
+        });
+        if let Some(start) = whole {
+            return std::iter::once(chars[start].0..end_of(start + typed.len())).collect();
+        }
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut wanted = typed.iter().peekable();
+        for (index, &(at, c)) in chars.iter().enumerate() {
+            let Some(&&next) = wanted.peek() else { break };
+            if fold(c) != next {
+                continue;
+            }
+            wanted.next();
+            let end = end_of(index + 1);
+            match ranges.last_mut() {
+                Some(last) if last.end == at => last.end = end,
+                _ => ranges.push(at..end),
+            }
+        }
+        if wanted.peek().is_some() {
+            return Vec::new();
+        }
+        ranges
+    }
 }
 
 /// Whether the characters of `typed` appear in `candidate` in the same order.
@@ -133,5 +183,26 @@ mod tests {
             (Tier::Prefix, vec![])
         );
         assert!(Tier::PrefixIgnoringCase.is_prefix() && !Tier::Substring.is_prefix());
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn positions_show_where_the_typed_text_matched() {
+        let matcher = Matcher::new("ma");
+        assert_eq!(matcher.positions("git checkout main"), [13..15]);
+        assert_eq!(matcher.positions("Makefile"), [0..2]);
+        assert_eq!(matcher.positions("my_app"), [0..1, 3..4]);
+        assert_eq!(matcher.positions("am"), Vec::<Range<usize>>::new());
+        assert_eq!(Matcher::new("").positions("ls"), Vec::<Range<usize>>::new());
+        // Neighbours join; ranges fall on whole characters.
+        assert_eq!(Matcher::new("gco").positions("git commit"), [0..1, 4..6]);
+        assert_eq!(Matcher::new("é").positions("café é"), [3..5]);
+        assert_eq!(Matcher::new("ÉT").positions("café ÉTÉ"), [6..9]);
+        // An uppercase letter makes it case-sensitive.
+        assert_eq!(
+            Matcher::new("Ma").positions("make Make"),
+            [5..7],
+            "not the first, lowercase one"
+        );
     }
 }

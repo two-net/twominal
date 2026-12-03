@@ -4,7 +4,8 @@
 # changes, for suggestions (SCL-10), its aliases, functions and builtins, for highlighting
 # (SCL-21), and the names of its variables, for completion (SCL-30). It lets the smart command line hand zsh a command to run, or a line to go on editing,
 # exactly as shown (SCL-04). The prompt itself is never touched (SCL-05).
-# The hooks install at the first prompt, after the user's startup files.
+# The hooks install at the first prompt, after the user's startup files. In a private tab, zsh
+# then stops saving its history file (SCL-45).
 
 autoload -Uz is-at-least add-zsh-hook
 # add-zle-hook-widget arrived in zsh 5.3; older shells run without integration.
@@ -116,6 +117,8 @@ __twominal_bind() {
 
 __twominal_init() {
   add-zsh-hook -d precmd __twominal_init
+  # Without a history file zsh keeps this shell's commands in memory only.
+  [[ -n $__twominal_private ]] && unset HISTFILE
   zle -N __twominal_run
   zle -N __twominal_hand_off
   autoload -Uz add-zle-hook-widget

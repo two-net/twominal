@@ -16,7 +16,7 @@ mod builtin;
 mod commands;
 mod context;
 mod files;
-mod matching;
+pub mod matching;
 mod options;
 mod tools;
 

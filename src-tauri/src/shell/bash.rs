@@ -52,6 +52,41 @@ pub fn hand_off(before: &str, after: &str) -> Vec<u8> {
     keys.into_bytes()
 }
 
+/// The commands in a bash history file, oldest first, each with when it ran. With
+/// `HISTTIMEFORMAT` set, bash writes `#<seconds>` before each command, and the lines up to the
+/// next such line are one command, as readline reads them back. Without, each line is a command,
+/// and when it ran isn't known (0).
+pub fn parse_history(bytes: &[u8]) -> Vec<(String, u64)> {
+    let text = String::from_utf8_lossy(bytes);
+    let stamp = |line: &str| {
+        let digits = line.strip_prefix('#')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u64>().ok()
+    };
+    let mut commands: Vec<(String, u64)> = Vec::new();
+    let mut timed = false;
+    for line in text.lines() {
+        if let Some(time) = stamp(line) {
+            commands.push((String::new(), time));
+            timed = true;
+            continue;
+        }
+        match commands.last_mut() {
+            Some((command, _)) if timed => {
+                if !command.is_empty() {
+                    command.push('\n');
+                }
+                command.push_str(line);
+            }
+            _ => commands.push((line.to_owned(), 0)),
+        }
+    }
+    commands.retain(|(command, _)| !command.is_empty());
+    commands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +104,25 @@ mod tests {
             b"git ch\xc3\xa9 x\x1b[D\x1b[D\x1b[D"
         );
         assert_eq!(hand_off("ls", ""), b"ls");
+    }
+
+    #[test]
+    fn history_files_are_read_with_or_without_times() {
+        assert_eq!(
+            parse_history(b"ls -l\ngit status\n#not a stamp\n"),
+            [
+                ("ls -l".into(), 0),
+                ("git status".into(), 0),
+                ("#not a stamp".into(), 0),
+            ]
+        );
+        assert_eq!(
+            parse_history(b"#1700000000\nmake\n#1700000005\nfor x in a\ndo :\ndone\n#1700000009\n"),
+            [
+                ("make".into(), 1_700_000_000),
+                ("for x in a\ndo :\ndone".into(), 1_700_000_005),
+            ]
+        );
+        assert!(parse_history(b"").is_empty());
     }
 }

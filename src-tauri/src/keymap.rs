@@ -64,6 +64,8 @@ const APP: &str = "Application";
 const ACTIONS: &[Action] = &[
     custom("new-window", "New Window", TABS, Some("CmdOrCtrl+N")),
     custom("new-tab", "New Tab", TABS, Some("CmdOrCtrl+T")),
+    // Nothing typed in it is stored (SCL-45).
+    custom("new-private-tab", "New Private Tab", TABS, Some("CmdOrCtrl+Shift+N")),
     custom("close-tab", "Close Tab", TABS, Some("CmdOrCtrl+W")),
     custom("close-window", "Close Window", TABS, Some("CmdOrCtrl+Shift+W")),
     custom("prev-tab", "Previous Tab", TABS, Some("CmdOrCtrl+Shift+BracketLeft")),
@@ -104,6 +106,8 @@ const ACTIONS: &[Action] = &[
     custom("font-settings", "Font…", TERMINAL, None),
     custom("smart-command-line", "Smart Command Line", COMMAND_LINE, None),
     custom("smart-command-line-tab", "Smart Command Line in This Tab", COMMAND_LINE, None),
+    // In the Settings window once it exists (SCL-44, #18).
+    custom("clear-history", "Clear History…", COMMAND_LINE, None),
     predefined("minimize", "Minimize", APP, "CmdOrCtrl+M"),
     predefined("fullscreen", "Enter Full Screen", APP, "Ctrl+CmdOrCtrl+F"),
     predefined("hide", "Hide Twominal", APP, "CmdOrCtrl+H"),

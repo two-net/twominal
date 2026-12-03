@@ -6,11 +6,14 @@
 # suggestions (SCL-10), its aliases, functions and builtins, for highlighting (SCL-21), and the
 # names of its variables, for completion (SCL-30). The
 # smart command line types its commands into readline (SCL-04). The prompt looks as before
-# (SCL-05): only an invisible mark goes at the end of PS1.
+# (SCL-05): only an invisible mark goes at the end of PS1. In a private tab, bash keeps no
+# history file (SCL-45).
 
 # Kept in the shell, never exported: programs, nested shells and remote hosts must not see it.
 __twominal_token=${TWOMINAL_TOKEN-}
 unset TWOMINAL_TOKEN
+__twominal_private=${TWOMINAL_PRIVATE-}
+unset TWOMINAL_PRIVATE
 
 if [ -r /etc/profile ]; then
   . /etc/profile
@@ -22,6 +25,11 @@ for __twominal_file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile
   fi
 done
 unset __twominal_file
+
+# After the startup files, which may set it. Unset, it would send `history -a` to ~/.history.
+if [ -n "$__twominal_private" ]; then
+  HISTFILE=/dev/null
+fi
 
 if [ -n "$__twominal_token" ]; then
   # The end of the prompt: the line editor waits for input.

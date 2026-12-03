@@ -15,7 +15,7 @@ mod title;
 mod windows;
 
 use tauri::webview::PageLoadEvent;
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Listener, Manager, RunEvent, WindowEvent};
 
 use session::Sessions;
 use settings::SettingsStore;
@@ -33,9 +33,24 @@ pub fn run() {
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             app.manage(StateStore::load(data.join("state.json")));
-            // Commands run from the smart command line go to its history (SCL-10).
-            let history = command_line::history::History::open(data.join("history.jsonl"));
+            // Commands run from the smart command line go to its history (SCL-10), which keeps
+            // as many as the settings say (SCL-47). Every window hears when it changes (SCL-40).
+            let handle = app.handle().clone();
+            let history = command_line::history::History::open(
+                data.join("history.jsonl"),
+                app.state::<SettingsStore>().get().history_size,
+                Box::new(move || {
+                    let _ = handle.emit("history-changed", ());
+                }),
+            );
             app.manage(history.clone());
+            let resized = history.clone();
+            app.listen_any("settings-changed", move |event| {
+                let settings = serde_json::from_str::<serde_json::Value>(event.payload());
+                if let Some(size) = settings.ok().and_then(|s| s["historySize"].as_u64()) {
+                    resized.resize(usize::try_from(size).unwrap_or(usize::MAX));
+                }
+            });
             app.manage(session::CommandLog(std::sync::Arc::new(
                 move |text, cwd| history.record(text, cwd),
             )));
@@ -105,6 +120,13 @@ pub fn run() {
             command_line::command_line_suggest,
             command_line::command_line_complete,
             command_line::highlight::command_line_highlight,
+            command_line::command_line_history_step,
+            command_line::command_line_history_search,
+            command_line::command_line_history_delete,
+            command_line::command_line_history_clear,
+            command_line::history_import_offer,
+            command_line::history_import,
+            command_line::history_import_declined,
             session::session_spawn,
             session::session_input,
             session::session_command_line,

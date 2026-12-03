@@ -11,6 +11,9 @@
 // drawn moved onto the new text, so typing never waits on it (SCL-09). Invisible and look-alike
 // characters are marked here, from the text alone (SCL-24).
 //
+// ↑ and ↓ move between the lines of a command of several, then step through the history, whose
+// match is marked on the line (SCL-41); ⌃R searches the history (SCL-42, history.js).
+//
 // Keys it does not handle yet hand the line to the shell's own line editor, which goes on with it
 // until the next prompt, so nothing is lost before the other features arrive (REL-04).
 //
@@ -42,6 +45,8 @@ const STYLES = {
 const KEPT_TO_THEMSELVES = new Set(["unknown", "error"]);
 /** The background of the bracket or quote by the cursor, and of its partner (SCL-23). */
 const PAIR_BACKGROUND = "match-focused";
+/** The background of the text a history step found (SCL-41). */
+const MATCH_BACKGROUND = "match";
 
 /** The command being edited: its text, the cursor as an index into it, and a suggestion. */
 export class CommandLine {
@@ -52,10 +57,29 @@ export class CommandLine {
     this.suggested = "";
     /** The last highlighting and the text it is for, or null. */
     this.highlighting = null;
+    /** A range marked as a match, and the text it is for, or null. */
+    this.marked = null;
   }
 
   get empty() {
     return this.text === "";
+  }
+
+  /** Whether the cursor is on the command's first line, and on its last. */
+  get onFirstLine() {
+    return this.text.lastIndexOf("\n", this.cursor - 1) < 0;
+  }
+
+  get onLastLine() {
+    return this.text.indexOf("\n", this.cursor) < 0;
+  }
+
+  /**
+   * Marks `[start, end]` of the text as it now stands as a match, such as what a history step
+   * found (SCL-41); null for none. The mark goes as soon as the text changes.
+   */
+  mark(range) {
+    this.marked = range ? { text: this.text, range } : null;
   }
 
   /**
@@ -83,9 +107,10 @@ export class CommandLine {
 
   /**
    * How each character of the line looks, by its index: `{fg, bg, flags}`, or nothing for the
-   * default. The last highlighting is moved onto the text as it now stands. The bracket or quote
-   * by the cursor lights up with its partner while that highlighting is current (SCL-23), and
-   * invisible characters are marked (SCL-24).
+   * default. The last highlighting is moved onto the text as it now stands. A marked match
+   * shows while the text is the one it was marked in (SCL-41). The bracket or quote by the cursor
+   * lights up with its partner while that highlighting is current (SCL-23), and invisible
+   * characters are marked (SCL-24).
    */
   get styles() {
     const { text, highlighting: shown } = this;
@@ -95,6 +120,9 @@ export class CommandLine {
       const end = Math.min(range[1], text.length);
       for (let i = Math.max(0, range[0]); i < end; i++) styles[i] = change(styles[i] ?? { fg: -1, bg: -2, flags: 0 });
     };
+    if (this.marked?.text === text) {
+      apply(this.marked.range, (cell) => ({ ...cell, bg: MATCH_BACKGROUND }));
+    }
     if (shown) {
       const edit = shown.text === text ? null : editBetween(shown.text, text);
       const move = (range, grows) => (edit ? moveRange(range, edit, grows) : range);
@@ -151,6 +179,7 @@ export class CommandLine {
     this.cursor = 0;
     this.suggested = "";
     this.highlighting = null;
+    this.marked = null;
   }
 
   /** Inserts typed or pasted text at the cursor, as `cleanText` leaves it. */
@@ -169,10 +198,24 @@ export class CommandLine {
     this.cursor = start + text.length;
   }
 
-  /** Applies one of the edits `keyAction` names. → and End at the end take the suggestion. */
+  /**
+   * Applies one of the edits `keyAction` names. → and End at the end take the suggestion; up and
+   * down go to the line above or below in a command of several, at the same column.
+   */
   edit(name) {
     const { text, cursor } = this;
     switch (name) {
+      case "up":
+      case "down": {
+        const start = text.lastIndexOf("\n", cursor - 1) + 1;
+        const lineEnd = text.indexOf("\n", cursor);
+        if (name === "up" ? start === 0 : lineEnd < 0) break;
+        const target = name === "up" ? text.lastIndexOf("\n", start - 2) + 1 : lineEnd + 1;
+        const targetEnd = text.indexOf("\n", target);
+        const column = cellsBetween(text, start, cursor);
+        this.cursor = indexAtColumn(text, target, targetEnd < 0 ? text.length : targetEnd, column);
+        break;
+      }
       case "left":
         this.cursor = previousBoundary(text, cursor);
         break;
@@ -287,6 +330,30 @@ function previousBoundary(text, index) {
   return previous;
 }
 
+/** How many cells a character, as the user sees one, takes. */
+const graphemeWidth = (segment) => Math.max(0, charWidth(segment.codePointAt(0)));
+
+/** How many cells the characters of `text` from `start` to `end` take. */
+function cellsBetween(text, start, end) {
+  let cells = 0;
+  for (const { segment } of graphemes.segment(text.slice(start, end))) cells += graphemeWidth(segment);
+  return cells;
+}
+
+/**
+ * The index of the character `column` cells after `start`, before `end`: the one the column falls
+ * on, or `end` when the text is shorter.
+ */
+function indexAtColumn(text, start, end, column) {
+  let cells = 0;
+  for (const { index, segment } of graphemes.segment(text.slice(start, end))) {
+    const width = graphemeWidth(segment);
+    if (cells + width > column) return start + index;
+    cells += width;
+  }
+  return end;
+}
+
 /** The start of the character after the one at `index`. */
 function nextBoundary(text, index) {
   for (const { index: start, segment } of graphemes.segment(text)) {
@@ -305,17 +372,22 @@ function nextBoundary(text, index) {
  * - `{ pass }`: send a key while the line is empty, such as ⌃D ending the shell;
  * - `{ complete }`: complete the word at the cursor (SCL-31), or with the menu open move through
  *   it: 1 for Tab, -1 for ⇧Tab;
+ * - `{ step }`: ↑ (-1) or ↓ (1): to the line above or below, else through the history (SCL-41);
+ * - `{ search: true }`: search the history (SCL-42);
+ * - `{ cancel: true }`: put back the line as typed before stepping through the history;
  * - `{ handOff }`: give the line to the shell's own line editor, then send these bytes;
  * - null: no key for the command line. Typed text arrives through the input element instead, and
  *   ⌘ shortcuts go to the menu.
  *
  * →, ⌃F and End take a suggestion showing at the end of the line, and ⌥→ its next word (SCL-11),
  * whether Option is Meta or not. ⌥Space types a plain space, rather than the no-break space
- * macOS gives it (SCL-24).
+ * macOS gives it (SCL-24). ⌃P and ⌃N are ↑ and ↓, as in the shell's own line editor; Esc cancels
+ * only while stepping through the history.
  *
  * @param {{key: string, code: string, ctrlKey: boolean, altKey: boolean, shiftKey: boolean, metaKey: boolean}} event
  * @param {{appCursor?: boolean, optionAsMeta?: boolean, layout?: Record<string, [string, string]>}} mode
- * @param {{empty: boolean, suggestion?: string}} line the line as it stands
+ * @param {{empty: boolean, suggestion?: string, walking?: boolean}} line the line as it stands,
+ *   and whether ↑ and ↓ are stepping through the history
  */
 export function keyAction(event, mode, line) {
   const { key, ctrlKey: ctrl, altKey: alt, shiftKey: shift, metaKey: cmd } = event;
@@ -325,6 +397,9 @@ export function keyAction(event, mode, line) {
     const edit = PLAIN_EDITS[key];
     if (edit) return { edit };
     if (key === "Enter") return { run: true };
+    if (key === "ArrowUp") return { step: -1 };
+    if (key === "ArrowDown") return { step: 1 };
+    if (key === "Escape" && line.walking) return { cancel: true };
   }
   if (key === "Tab" && !ctrl && !alt) return { complete: shift ? -1 : 1 };
   if (alt && !ctrl && !shift && key === "ArrowRight" && line.suggestion) return { edit: "acceptWord" };
@@ -334,6 +409,9 @@ export function keyAction(event, mode, line) {
     const edit = CONTROL_EDITS[letter];
     if (edit) return { edit };
     if (letter === "i" && !shift) return { complete: 1 };
+    if (letter === "p" && !shift) return { step: -1 };
+    if (letter === "n" && !shift) return { step: 1 };
+    if (letter === "r" && !shift) return { search: true };
     if (letter === "l") return { key: "\x0c" };
     if (letter === "d" && empty) return { pass: "\x04" };
   }

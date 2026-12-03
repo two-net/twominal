@@ -10,6 +10,7 @@ import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
 import { CommandLine, keyAction } from "./command-line.js";
 import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
+import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
 import {
   chooseShellDialog,
   confirmDialog,
@@ -141,6 +142,15 @@ const completionView = new CompletionMenuView(document, {
   },
 });
 
+const historyView = new HistorySearchView(document, {
+  pick: (index) => {
+    const tab = tabs.active;
+    if (!tab?.search) return;
+    tab.search.selected = index;
+    acceptSearch(tab);
+  },
+});
+
 let resolveFirstFrame;
 const firstFrame = new Promise((resolve) => (resolveFirstFrame = resolve));
 
@@ -156,7 +166,8 @@ function withSession(call) {
 
 // Tabs and sessions
 
-function openTab({ cwd = null, cwdFrom = null } = {}) {
+/** Opens a tab in `cwd`, or where session `cwdFrom` is; nothing typed in a `private` one is kept. */
+function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}) {
   const previous = tabs.active;
   const tab = tabs.add({
     title: "Twominal",
@@ -167,8 +178,10 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
       splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
       cell: () => cell,
     }),
-    // Reported by Vim mode and private mode once they exist, and the smart command line (UI-05).
-    indicators: { vimMode: null, private: false, scl: null },
+    // Reported by Vim mode once it exists, private mode and the smart command line (UI-05).
+    indicators: { vimMode: null, private: isPrivate, scl: null },
+    // Nothing typed here is stored, by Twominal or by the shell, nor reopened (SCL-45).
+    private: isPrivate,
     // Where the shell stands for the smart command line, as its session last said (SCL-02).
     line: { state: "starting", seq: 0 },
     // The command being edited at the prompt, and whether the user turned it off here (SCL-06).
@@ -183,6 +196,11 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
     // the latest one's answer counts (SCL-30 – SCL-32).
     completion: null,
     completions: 0,
+    // A walk through the history with ↑ and ↓ (SCL-41), and history search while it is open,
+    // with its requests numbered like the completions' (SCL-42).
+    walk: null,
+    search: null,
+    searches: 0,
     // Where the shell starts, kept for Retry.
     where: { cwd, cwdFrom },
     // The shell waits for input; until then, typing is held in `pending` (SPL-04).
@@ -224,6 +242,7 @@ async function startSession(tab) {
       cellHeight: cell.height,
       cwd: tab.where.cwd,
       cwdFrom: tab.where.cwdFrom,
+      private: tab.private,
     });
   } catch (error) {
     if (current()) fail(tab, { error });
@@ -339,6 +358,8 @@ function onSessionEvent(tab, event) {
       // A new prompt starts with an empty line.
       if (event.state === "prompt" && event.seq !== tab.line.seq) {
         closeCompletion(tab);
+        closeSearch(tab);
+        tab.walk = null;
         tab.commandLine.clear();
       }
       tab.line = { state: event.state, seq: event.seq };
@@ -365,6 +386,7 @@ function showActive(previous = null) {
   const tab = tabs.active;
   if (previous && previous !== tab) {
     closeCompletion(previous);
+    closeSearch(previous);
     previous.view.hide();
     previous.view.setLink(null);
     if (previous.session) {
@@ -440,7 +462,10 @@ function closeTab(id) {
   const wasActive = tabs.activeId === id;
   const previous = tabs.active;
   const closing = tabs.get(id);
-  if (closing) closeCompletion(closing);
+  if (closing) {
+    closeCompletion(closing);
+    closeSearch(closing);
+  }
   const tab = tabs.close(id);
   if (!tab) return;
   tab.view.destroy();
@@ -479,9 +504,12 @@ listenHere("confirm-quit", async (event) => {
   if (confirmed) invoke("app_quit");
 });
 
-/** Tells the backend this window's tabs, so they reopen after a relaunch (TERM-18). */
+/**
+ * Tells the backend this window's tabs, so they reopen after a relaunch (TERM-18). Private tabs
+ * leave no trace, not even their directory (SCL-45).
+ */
 function reportTabs() {
-  const live = tabs.tabs.filter((tab) => tab.session);
+  const live = tabs.tabs.filter((tab) => tab.session && !tab.private);
   invoke("window_tabs_changed", {
     sessions: live.map((tab) => tab.session),
     active: Math.max(0, live.indexOf(tabs.active)),
@@ -507,6 +535,7 @@ function refit() {
   resetScroll();
   tabs.tabs.forEach(resizeSession);
   if (tabs.active?.completion) showCompletion(tabs.active);
+  if (tabs.active?.search) showSearch(tabs.active);
   overlays.layout();
   placeInput();
 }
@@ -706,13 +735,23 @@ function onKeydown(event) {
       completionKey(tab, menuAction);
       return;
     }
-    const action = keyAction(event, mode, tab.commandLine);
+    const searchAction = tab.search && searchKeyAction(event);
+    if (searchAction) {
+      event.preventDefault();
+      searchKey(tab, searchAction);
+      return;
+    }
+    const line = tab.commandLine;
+    const action = keyAction(event, mode, { empty: line.empty, suggestion: line.suggestion, walking: walking(tab) });
     if (!action) return;
     event.preventDefault();
-    // Typing and deleting filter the menu (SCL-32); any other key closes it, then acts.
-    if (!action.complete && !action.insert && !["backspace", "delete"].includes(action.edit)) {
-      closeCompletion(tab);
-    }
+    // Typing and deleting filter the menu and history search (SCL-32, SCL-42); any other key
+    // closes them, then acts.
+    const filters = Boolean(action.insert) || ["backspace", "delete"].includes(action.edit);
+    if (!filters && !action.complete) closeCompletion(tab);
+    if (!filters) closeSearch(tab);
+    // Any key but ↑, ↓ and Esc ends a walk through the history, keeping what it found (SCL-41).
+    if (!action.step && !action.cancel) endWalk(tab);
     commandLineKey(tab, action);
     return;
   }
@@ -756,8 +795,10 @@ function flushInput() {
   const text = input.value;
   input.value = "";
   const tab = tabs.active;
-  if (text && editsCommandLine(tab)) editCommandLine(tab, (line) => line.insert(text));
-  else send(text);
+  if (text && editsCommandLine(tab)) {
+    endWalk(tab);
+    editCommandLine(tab, (line) => line.insert(text));
+  } else send(text);
 }
 
 input.addEventListener("paste", (event) => {
@@ -767,8 +808,10 @@ input.addEventListener("paste", (event) => {
   const tab = tabs.active;
   if (!text || !tab || tab.exited || tab.failed) return;
   // At the prompt, a paste lands in the command line to be looked over, never run (SEC-04).
-  if (editsCommandLine(tab)) editCommandLine(tab, (line) => line.insert(text));
-  else if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
+  if (editsCommandLine(tab)) {
+    endWalk(tab);
+    editCommandLine(tab, (line) => line.insert(text));
+  } else if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
   else holdInput(tab.pending, { paste: text });
 });
 
@@ -776,7 +819,8 @@ input.addEventListener("paste", (event) => {
 // here, and ↩ hands it to the shell to run as shown (SCL-04). Everywhere else, keys go to the
 // program untouched (SCL-02). Keys the command line doesn't handle yet hand the line over to the
 // shell's own line editor, as does anything going wrong (REL-04). Tab completes the word at
-// the cursor, opening a menu when there is a choice to make (SCL-30 – SCL-36).
+// the cursor, opening a menu when there is a choice to make (SCL-30 – SCL-36). ↑, ↓ and ⌃R go
+// through the history (SCL-41, SCL-42).
 
 /** Whether the smart command line is on for `tab`, by the setting and the tab (SCL-06). */
 function commandLineOn(tab) {
@@ -803,6 +847,9 @@ function commandLineKey(tab, action) {
   if (action.edit) editCommandLine(tab, (line) => line.edit(action.edit));
   else if (action.insert) editCommandLine(tab, (line) => line.insert(action.insert));
   else if (action.complete) complete(tab, action.complete);
+  else if (action.step) stepHistory(tab, action.step);
+  else if (action.cancel) endWalk(tab, { restore: true });
+  else if (action.search) openSearch(tab);
   else if (action.run) runCommandLine(tab);
   else if (action.key) sendLine(tab, { type: "key", key: action.key });
   else if (action.pass) {
@@ -830,6 +877,7 @@ function editCommandLine(tab, change) {
     requestSuggestion(tab);
     requestHighlight(tab);
     if (tab.completion) requestCompletion(tab, { filtering: true });
+    if (tab.search) requestSearch(tab);
   }
 }
 
@@ -842,15 +890,17 @@ function requestSuggestion(tab) {
   const { text } = tab.commandLine;
   const { seq } = tab.line;
   const request = ++tab.suggestions;
-  // The menu shows the choices instead, so no suggestion shows with it.
-  if (!text.trim() || tab.completion) {
+  // The menu and history search show the choices instead, and a walk through the history shows
+  // what it found, so no suggestion shows with them.
+  const quiet = () => tab.completion || tab.search || walking(tab);
+  if (!text.trim() || quiet()) {
     tab.commandLine.suggest(null);
     return;
   }
   invoke("command_line_suggest", { session: tab.session, text })
     .then((command) => {
       const current = request === tab.suggestions && tab.line.seq === seq && tab.commandLine.text === text;
-      if (!current || !editsCommandLine(tab) || tab.completion) return;
+      if (!current || !editsCommandLine(tab) || quiet()) return;
       tab.commandLine.suggest(command);
       showCommandLine(tab);
     })
@@ -975,9 +1025,214 @@ function showCompletion(tab) {
   overlays.show("completion", completionView.element, { anchor: "below", height: layout.height + 1 });
 }
 
+// History (SCL-40 – SCL-47). ↑ and ↓ move between the lines of a command of several, then walk
+// through the commands holding the text typed, one more from the backend at a time. ⌃R opens
+// history search below the command line, where the completion menu goes too, so only one of
+// them is open at a time.
+
+/** Whether ↑ and ↓ are walking through the history: the line still shows what the walk found. */
+function walking(tab) {
+  return Boolean(tab.walk) && tab.commandLine.text === tab.walk.shown;
+}
+
+/**
+ * ↑ (-1) or ↓ (1): to the line above or below in a command of several, else to the next older or
+ * newer command holding the text typed (SCL-41). Past the newest, the line is back as typed; with
+ * nothing older, the bell rings, as Tab does with nothing to complete.
+ */
+function stepHistory(tab, delta) {
+  const line = tab.commandLine;
+  // ↓ before anything was found has nothing newer to go to: it moves between lines as usual.
+  if (!walking(tab) || (delta > 0 && tab.walk.index < 0)) {
+    tab.walk = null;
+    if (delta < 0 ? !line.onFirstLine : !line.onLastLine) {
+      editCommandLine(tab, (line) => line.edit(delta < 0 ? "up" : "down"));
+      return;
+    }
+    if (delta > 0) return;
+    tab.walk = new HistoryWalk(line.text, line.cursor);
+  }
+  const walk = tab.walk;
+  if (walk.pending) return;
+  if (delta > 0) {
+    const next = walk.newer();
+    if (next?.cmd != null) showStep(tab, next.cmd);
+    else if (next) endWalk(tab, { restore: true });
+    return;
+  }
+  const next = walk.older();
+  if (!next) ring(tab);
+  else if (next.cmd != null) showStep(tab, next.cmd);
+  else {
+    walk.pending = true;
+    const { seq } = tab.line;
+    invoke("command_line_history_step", { query: walk.query, before: next.fetch })
+      .then((step) => {
+        walk.pending = false;
+        if (tab.walk !== walk || tab.line.seq !== seq || !walking(tab) || !editsCommandLine(tab)) return;
+        const cmd = walk.add(step);
+        if (cmd == null) ring(tab);
+        else showStep(tab, cmd);
+      })
+      .catch((error) => {
+        walk.pending = false;
+        console.warn(error);
+      });
+  }
+}
+
+/** Shows `cmd`, which the walk found, with the typed text marked in it and the cursor at its end. */
+function showStep(tab, cmd) {
+  const walk = tab.walk;
+  walk.shown = cmd;
+  editCommandLine(tab, (line) => {
+    line.replace(0, line.text.length, cmd);
+    line.mark(walk.matchRange(cmd));
+  });
+}
+
+/** Ends the tab's walk through the history, keeping the line as it is, or as typed (Esc). */
+function endWalk(tab, { restore = false } = {}) {
+  const walk = tab.walk;
+  if (!walk) return;
+  tab.walk = null;
+  if (restore) {
+    const { text, cursor } = walk.original;
+    editCommandLine(tab, (line) => {
+      line.replace(0, line.text.length, text);
+      line.cursor = cursor;
+      line.mark(null);
+    });
+    return;
+  }
+  if (!editsCommandLine(tab)) return;
+  tab.commandLine.mark(null);
+  showCommandLine(tab);
+  requestSuggestion(tab);
+}
+
+/** ⌃R: opens history search for the line as typed (SCL-42). */
+function openSearch(tab) {
+  closeCompletion(tab);
+  endWalk(tab);
+  tab.search = new HistorySearch();
+  tab.commandLine.suggest(null);
+  showCommandLine(tab);
+  requestSearch(tab);
+}
+
+/**
+ * Asks for the commands matching the line as it now stands. An answer counts only if the search,
+ * the line and the prompt are still the ones asked about.
+ */
+function requestSearch(tab) {
+  const search = tab.search;
+  const query = tab.commandLine.text;
+  const { seq } = tab.line;
+  const request = ++tab.searches;
+  invoke("command_line_history_search", { query, limit: search.limit })
+    .then((result) => {
+      const current =
+        request === tab.searches && tab.search === search && tab.line.seq === seq && tab.commandLine.text === query;
+      if (!current || !editsCommandLine(tab)) return;
+      search.update(result, query);
+      showSearch(tab);
+    })
+    .catch((error) => console.warn(error));
+}
+
+/** A key history search takes: moving, taking the selected command, deleting it, or closing. */
+function searchKey(tab, action) {
+  const search = tab.search;
+  if (action.accept) acceptSearch(tab);
+  else if (action.close) closeSearch(tab);
+  else if (action.remove) deleteFromHistory(tab);
+  else {
+    search.move(action.move ?? action.page * searchLayout(search).rows.length);
+    if (search.wantsMore) {
+      search.askMore();
+      requestSearch(tab);
+    }
+    showSearch(tab);
+  }
+}
+
+/** Puts the selected command in the line, without running it, and closes the search. */
+function acceptSearch(tab) {
+  const chosen = tab.search.chosen;
+  closeSearch(tab);
+  if (chosen != null) editCommandLine(tab, (line) => line.replace(0, line.text.length, chosen));
+}
+
+/** Deletes the selected command from the history (SCL-44); every open search hears of it. */
+function deleteFromHistory(tab) {
+  const chosen = tab.search.chosen;
+  if (chosen == null) return;
+  invoke("command_line_history_delete", { cmd: chosen }).catch((error) => console.warn(error));
+  tab.search.remove(chosen);
+  showSearch(tab);
+}
+
+/** Closes the tab's history search, if open; the suggestion may show again. */
+function closeSearch(tab) {
+  if (!tab.search) return;
+  tab.search = null;
+  tab.searches++;
+  if (historyView.owner === tab) {
+    historyView.owner = null;
+    overlays.hide("history");
+  }
+  if (editsCommandLine(tab)) requestSuggestion(tab);
+}
+
+function searchLayout(search) {
+  const maxRows = Math.max(1, settings.completionMenuRows ?? 10);
+  return layoutSearch(search, { cols: grid.cols, maxRows, now: Date.now() / 1000 });
+}
+
+/** Draws the active tab's history search below the command line (UI-04). */
+function showSearch(tab) {
+  if (tab !== tabs.active || !tab.search) return;
+  const layout = searchLayout(tab.search);
+  tab.search.top = layout.top;
+  historyView.owner = tab;
+  historyView.render(tab.search, layout);
+  // One extra row covers the list's padding and border.
+  overlays.show("history", historyView.element, { anchor: "below", height: layout.height + 1 });
+}
+
+/** Asks before forgetting every command (SCL-44). Settings will offer it too (#18). */
+async function clearHistory() {
+  const confirmed = await confirmDialog(confirmElement, {
+    title: "Clear all history?",
+    message:
+      "Twominal forgets every command it has kept, in every tab and window. The shell's own history files are left as they are.",
+    confirm: "Clear History",
+  });
+  if (confirmed) invoke("command_line_history_clear").catch((error) => console.warn(error));
+}
+
+/** Once, after the welcome: offers to import the user's zsh and bash history (SCL-46). */
+async function offerImport() {
+  const files = await invoke("history_import_offer");
+  // Another dialog is up: the offer waits for the next launch.
+  if (!files.length || confirmElement.open) return;
+  const counts = files.map(({ path, count }) => `${count.toLocaleString("en-US")} in ${path}`);
+  const found = counts.length > 1 ? `${counts.slice(0, -1).join(", ")} and ${counts.at(-1)}` : counts[0];
+  const one = files.length === 1 && files[0].count === 1;
+  const confirmed = await confirmDialog(confirmElement, {
+    title: "Import your shell history?",
+    message: `Twominal found ${one ? "a command" : "commands"} you ran before: ${found}. Imported, they come up in suggestions, with ↑ and with ⌃R. The files are left as they are.`,
+    confirm: "Import",
+    cancel: "Not Now",
+  });
+  await invoke(confirmed ? "history_import" : "history_import_declined");
+}
+
 /** Hands the command to the shell to run. Keys typed from now on go to the shell. */
 function runCommandLine(tab) {
   const text = tab.commandLine.text;
+  tab.walk = null;
   tab.commandLine.clear();
   tab.line = { ...tab.line, state: "busy" };
   sendLine(tab, { type: "run", text });
@@ -987,6 +1242,7 @@ function runCommandLine(tab) {
 /** Gives the line to the shell's own line editor, then sends `key`: the shell edits from here. */
 function handOff(tab, key) {
   const { before, after } = tab.commandLine;
+  tab.walk = null;
   tab.commandLine.clear();
   tab.line = { ...tab.line, state: "native" };
   sendLine(tab, { type: "handOff", before, after, key });
@@ -1000,7 +1256,11 @@ function sendLine(tab, action) {
 
 /** Brings the command line, the indicators and the menu in line with the tab. */
 function lineChanged(tab) {
-  if (!editsCommandLine(tab)) closeCompletion(tab);
+  if (!editsCommandLine(tab)) {
+    closeCompletion(tab);
+    closeSearch(tab);
+    tab.walk = null;
+  }
   showCommandLine(tab);
   tab.indicators.scl = commandLineIndicator(tab);
   if (tab === tabs.active) {
@@ -1430,6 +1690,7 @@ for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellEl
 
 const runAction = createActionRouter({
   "new-tab": () => openTab({ cwdFrom: tabs.active?.session ?? null }),
+  "new-private-tab": () => openTab({ cwdFrom: tabs.active?.session ?? null, private: true }),
   "new-window": () => invoke("window_open", { cwdFrom: tabs.active?.session ?? null }),
   "close-tab": () => tabs.active && requestCloseTab(tabs.activeId),
   "close-window": () => appWindow.close(),
@@ -1448,6 +1709,7 @@ const runAction = createActionRouter({
   "zoom-reset": () => zoom("zoom-reset"),
   "font-settings": () => openFontDialog(),
   "smart-command-line-tab": () => tabs.active && setTabCommandLine(tabs.active, tabs.active.commandLineOff),
+  "clear-history": () => clearHistory(),
   "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, init.keymap),
   "welcome-tour": () => openDialog(tourDialog),
 });
@@ -1458,6 +1720,10 @@ listenHere("menu-action", (event) => {
 });
 listenAll("appearance-changed", (event) => changeAppearance(document.documentElement, event.payload, document));
 listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
+// A command ran, or was deleted, anywhere: open searches show the history as it now is (SCL-40).
+listenAll("history-changed", () => {
+  for (const tab of tabs.tabs) if (tab.search) requestSearch(tab);
+});
 listenAll("settings-changed", (event) => {
   const font = settings.font;
   // Turned off, the smart command line hands what it held to the shells (SCL-06).
@@ -1465,7 +1731,10 @@ listenAll("settings-changed", (event) => {
     for (const tab of tabs.tabs) if (editsCommandLine(tab) && !tab.commandLine.empty) handOff(tab, "");
   }
   settings = event.payload;
-  for (const tab of tabs.tabs) closeCompletion(tab);
+  for (const tab of tabs.tabs) {
+    closeCompletion(tab);
+    closeSearch(tab);
+  }
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
   if (fontChanged(font, settings.font)) applyFont();
   for (const tab of tabs.tabs) lineChanged(tab);
@@ -1489,9 +1758,10 @@ if (input.value) {
   flushInput();
 }
 
-// The tour comes after the splash screen (UI-07).
-if (init.tourPending) {
-  Promise.all([firstFrame, splash?.closed])
-    .then(() => openDialog(tourDialog))
-    .then(() => invoke("tour_mark_seen"));
-}
+// The tour comes after the splash screen (UI-07), then the offer to import the shell's history
+// (SCL-46).
+const welcomed = Promise.all([firstFrame, splash?.closed]);
+const toured = init.tourPending
+  ? welcomed.then(() => openDialog(tourDialog)).then(() => invoke("tour_mark_seen"))
+  : welcomed;
+toured.then(() => offerImport()).catch((error) => console.warn(error));

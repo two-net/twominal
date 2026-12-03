@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::platform::paths::shorten_home;
+
 /// Longest title we keep from a program, in characters.
 const MAX_TITLE_CHARS: usize = 256;
 
@@ -85,20 +87,6 @@ impl TitleState {
             window: join(dir.as_deref()),
             tab: join(short_dir),
         }
-    }
-}
-
-/// `/Users/me/src` → `~/src`, `/Users/me` → `~`; other paths are unchanged.
-fn shorten_home(path: &Path, home: &Path) -> String {
-    match path.strip_prefix(home) {
-        Ok(rest) if home != Path::new("/") => {
-            if rest.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", rest.display())
-            }
-        }
-        _ => path.display().to_string(),
     }
 }
 

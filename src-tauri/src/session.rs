@@ -381,6 +381,9 @@ pub struct SpawnOptions {
     pub integration: Option<Arc<Scripts>>,
     /// Told of the commands the smart command line runs, for the history.
     pub on_command: Option<CommandSink>,
+    /// A private tab's session: nothing typed in it is stored, by Twominal or by the shell
+    /// (SCL-45). `on_command` is never told.
+    pub private: bool,
 }
 
 /// The terminal's configuration. Programs may at most write the clipboard, never read it
@@ -434,12 +437,13 @@ impl Sessions {
             Launch::Program(program, args) => (Command::Program(program, args), None, false),
             Launch::LoginShell(custom) => {
                 let shell = platform::login_shell(custom.as_deref())?;
-                let setup = shell::setup(shell, options.integration.as_deref());
+                let setup = shell::setup(shell, options.integration.as_deref(), options.private);
                 (Command::Shell(setup.command), setup.integration, setup.off)
             }
             #[cfg(test)]
             Launch::Direct { shell, env } => {
-                let mut setup = shell::setup(shell, options.integration.as_deref());
+                let mut setup =
+                    shell::setup(shell, options.integration.as_deref(), options.private);
                 setup.command.env.extend(env);
                 (Command::Direct(setup.command), setup.integration, setup.off)
             }
@@ -505,7 +509,7 @@ impl Sessions {
             cwd: cwd.clone(),
             path_env: path_env.clone(),
             names: names.clone(),
-            on_command: options.on_command,
+            on_command: options.on_command.filter(|_| !options.private),
             child,
             startup: Some(Startup::new(Instant::now())),
             palette: options.palette,
@@ -1410,6 +1414,7 @@ pub async fn session_spawn(
     cell_height: f64,
     cwd: Option<String>,
     cwd_from: Option<u64>,
+    private: Option<bool>,
 ) -> Result<u64, String> {
     let appearance = settings.appearance();
     let settings = settings.get();
@@ -1438,6 +1443,7 @@ pub async fn session_spawn(
             .then(|| scripts.0.clone())
             .flatten(),
         on_command: Some(log.0.clone()),
+        private: private.unwrap_or(false),
     };
     let sink: Sink = Box::new(move |event| {
         let _ = on_event.send(event);
@@ -1662,6 +1668,7 @@ mod tests {
             dark: true,
             integration: None,
             on_command: None,
+            private: false,
         }
     }
 
@@ -2233,6 +2240,17 @@ mod tests {
     impl ShellSession {
         /// Starts `shell` in a new home holding `files`, with integration or without.
         fn start(shell: &str, name: &str, files: &[(&str, &str)], integrated: bool) -> Self {
+            Self::start_with(shell, name, files, integrated, false)
+        }
+
+        /// The same, in a private tab or not (SCL-45).
+        fn start_with(
+            shell: &str,
+            name: &str,
+            files: &[(&str, &str)],
+            integrated: bool,
+            private: bool,
+        ) -> Self {
             let base =
                 std::env::temp_dir().join(format!("twominal-scl-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
@@ -2265,6 +2283,7 @@ mod tests {
             options.on_command = Some(Arc::new(move |text, cwd| {
                 let _ = ran_tx.send((text.to_owned(), cwd));
             }));
+            options.private = private;
             let sessions = Sessions::default();
             let rx = spawn_with(&sessions, options);
             Self {
@@ -2642,6 +2661,41 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         bash.prompt_after(seq);
         assert_eq!(bash.read("handed"), "Xhanded");
         bash.exit();
+    }
+
+    /// Runs a command in a private tab's `shell` and leaves: neither Twominal nor the shell's
+    /// history file keeps it (SCL-45). The shell's `HISTFILE` reads `histfile` meanwhile. Returns
+    /// the history file as the shell left it.
+    fn private_session_keeps_nothing(
+        shell: &str,
+        files: &[(&str, &str)],
+        histfile: &str,
+    ) -> String {
+        let name = format!("{}-private", shell.rsplit('/').next().unwrap());
+        let mut session = ShellSession::start_with(shell, &name, files, true, true);
+        session.prompt_after(0);
+        session.run("printf '%s %s' \"${HISTFILE:-off}\" \"${TWOMINAL_PRIVATE-unset}\" > env");
+        assert_eq!(session.read("env"), format!("{histfile} unset"));
+        session.run("echo secret > out");
+        assert_eq!(session.read("out"), "secret\n");
+        assert_eq!(session.last_ran(), None, "Twominal stores nothing");
+        let home = session.home.clone();
+        session.exit();
+        std::fs::read_to_string(home.join("history")).unwrap_or_default()
+    }
+
+    #[test]
+    fn private_zsh_keeps_no_history() {
+        let history = private_session_keeps_nothing("/bin/zsh", &[(".zshrc", ZSHRC)], "off");
+        assert!(!history.contains("secret"), "{history:?}");
+    }
+
+    #[test]
+    fn private_bash_keeps_no_history() {
+        // An unset HISTFILE would send `history -a` to ~/.history, so it points nowhere instead.
+        let files = [(".bash_profile", BASH_PROFILE), ("history", "earlier\n")];
+        let history = private_session_keeps_nothing("/bin/bash", &files, "/dev/null");
+        assert_eq!(history, "earlier\n");
     }
 
     #[test]

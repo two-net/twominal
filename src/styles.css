@@ -323,6 +323,7 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
    the setting is off, or the font's ligatures would move the grid (FNT-04, FNT-06). */
 .terminal,
 .completion-menu,
+.history-search,
 .font-preview {
   font-family: var(--term-font);
   font-size: var(--term-font-size);
@@ -330,7 +331,7 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   font-feature-settings: var(--term-font-features);
 }
 
-:root[data-ligatures="off"] :is(.terminal, .completion-menu, .font-preview) {
+:root[data-ligatures="off"] :is(.terminal, .completion-menu, .history-search, .font-preview) {
   font-variant-ligatures: none;
 }
 
@@ -797,7 +798,8 @@ body.window-focused .cursor.blink {
    description, below the command line (UI-04). The page lays it out in cells: `--columns`
    columns, each `--column` cells wide and `--name` of them for the name, half a cell of padding
    on either side and a cell between columns. */
-.completion-menu {
+.completion-menu,
+.history-search {
   position: absolute;
   width: max-content;
   max-width: 100%;
@@ -843,6 +845,42 @@ body.window-focused .cursor.blink {
 
 .completion-description,
 .completion-note {
+  color: var(--muted);
+}
+
+/* History search (SCL-42): a command to a row, newest first, below the command line (UI-04),
+   with where and when it ran on the right. What matched the typed text is marked. The page lays
+   it out in cells: rows `--width` cells wide, with half a cell of padding on either side. */
+.history-search {
+  width: calc((var(--width) + 1) * var(--cell-w));
+}
+
+.history-item,
+.history-note {
+  display: flex;
+  justify-content: space-between;
+  gap: calc(2 * var(--cell-w));
+  padding: 0 calc(var(--cell-w) / 2);
+  white-space: pre;
+  overflow: hidden;
+}
+
+.history-item[aria-selected="true"] {
+  background: var(--selection);
+}
+
+.history-command {
+  overflow: hidden;
+}
+
+.history-match {
+  background: var(--match);
+  border-radius: 2px;
+}
+
+.history-meta,
+.history-note {
+  flex: none;
   color: var(--muted);
 }
 

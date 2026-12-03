@@ -59,8 +59,8 @@ test("keys edit, run, or hand the line to the shell", () => {
   // Everything else goes to the shell's own line editor, encoded as for the terminal.
   assert.deepEqual(action(key("d", { ctrl: true })), { handOff: "\x04" });
   assert.deepEqual(action(key("c", { ctrl: true })), { handOff: "\x03" });
-  assert.deepEqual(action(key("ArrowUp")), { handOff: "\x1b[A" });
-  assert.deepEqual(keyAction(key("ArrowUp"), { appCursor: true }, { empty: false }), { handOff: "\x1bOA" });
+  assert.deepEqual(action(key("ArrowUp", { shift: true })), { handOff: "\x1b[1;2A" });
+  assert.deepEqual(action(key("Escape")), { handOff: "\x1b" });
   assert.deepEqual(action(key("b", { alt: true, code: "KeyB" })), { handOff: "\x1bb" });
   assert.deepEqual(action(key("ArrowLeft", { alt: true })), { handOff: "\x1b[1;3D" });
   // Text arrives through the input element; ⌘ belongs to the menu.
@@ -75,6 +75,58 @@ test("Tab, ⌃I and ⇧Tab complete here rather than in the shell (SCL-30)", () 
   assert.deepEqual(action(key("Tab", { shift: true })), { complete: -1 });
   assert.deepEqual(action(key("Tab", { alt: true })), { handOff: "\x1b\t" });
   assert.equal(action(key("Tab", { cmd: true })), null);
+});
+
+test("↑, ↓, ⌃P, ⌃N and ⌃R go through the history here (SCL-41, SCL-42)", () => {
+  const action = (event, walking = false) => keyAction(event, { appCursor: true }, { empty: false, walking });
+  assert.deepEqual(action(key("ArrowUp")), { step: -1 });
+  assert.deepEqual(action(key("ArrowDown")), { step: 1 });
+  assert.deepEqual(action(key("p", { ctrl: true })), { step: -1 });
+  assert.deepEqual(action(key("n", { ctrl: true })), { step: 1 });
+  assert.deepEqual(action(key("r", { ctrl: true })), { search: true });
+  // Esc puts the line back while walking through the history, else goes to the shell.
+  assert.deepEqual(action(key("Escape"), true), { cancel: true });
+  assert.deepEqual(action(key("Escape")), { handOff: "\x1b" });
+  assert.equal(action(key("ArrowUp", { cmd: true })), null, "⌘↑ is the menu's");
+});
+
+test("up and down move between the lines of a command, keeping the column", () => {
+  const text = "for x in a b\ndo\n  echo $x\ndone";
+  assert.equal(edited(text, 9, "down"), "for x in a b\ndo|\n  echo $x\ndone");
+  assert.equal(edited(text, 9, "down", "down"), "for x in a b\ndo\n  |echo $x\ndone");
+  assert.equal(edited(text, 25, "up"), "for x in a b\ndo|\n  echo $x\ndone");
+  assert.equal(edited(text, 4, "up"), "for |x in a b\ndo\n  echo $x\ndone", "the first line stays");
+  assert.equal(edited(text, 31, "down"), "for x in a b\ndo\n  echo $x\ndone|", "the last line stays");
+  // Columns count cells: a wide character takes two.
+  assert.equal(edited("世界x\nabcde", 2, "down"), "世界x\nabcd|e");
+  assert.equal(edited("世界x\nabcde", 8, "up"), "世界|x\nabcde");
+  assert.equal(edited("世界x\nabcde", 9, "up"), "世界x|\nabcde", "past its end: the end");
+  assert.equal(edited("世界x\nabcde", 7, "up"), "世|界x\nabcde", "inside a wide character: on it");
+
+  const line = new CommandLine(text, 2);
+  assert.deepEqual([line.onFirstLine, line.onLastLine], [true, false]);
+  line.cursor = text.length;
+  assert.deepEqual([line.onFirstLine, line.onLastLine], [false, true]);
+  line.cursor = 13;
+  assert.deepEqual([line.onFirstLine, line.onLastLine], [false, false]);
+  assert.deepEqual([new CommandLine("ls").onFirstLine, new CommandLine("ls").onLastLine], [true, true]);
+});
+
+test("a match a history step found is marked while the text stays the same (SCL-41)", () => {
+  // AT-08: `main`, then ↑, shows `git checkout main` with `main` marked.
+  const line = new CommandLine("git checkout main");
+  line.mark([13, 17]);
+  const backgrounds = (line) => Array.from(line.styles, (style) => style?.bg ?? null);
+  assert.deepEqual(backgrounds(line), [...Array(13).fill(null), ...Array(4).fill("match")]);
+  assert.equal(cssColor(line.styles[13].bg), "var(--match)");
+  // Highlighting keeps the mark and colours on top of it.
+  line.highlight({ spans: [[0, 3, "command"], [13, 17, "string"]] }, line.text);
+  assert.deepEqual(line.styles[14], { fg: "syntax-string", bg: "match", flags: 0 });
+  line.insert("!");
+  assert.ok(backgrounds(line).every((bg) => bg !== "match"), "gone once the text changes");
+  line.mark([0, 3]);
+  line.clear();
+  assert.equal(line.marked, null);
 });
 
 test("a completion replaces the word and leaves the cursor after it (SCL-31)", () => {

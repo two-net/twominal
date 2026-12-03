@@ -57,6 +57,8 @@ pub struct Settings {
     /// The most rows of candidates the completion menu shows at once (SCL-36). Chosen in the
     /// settings file (#18).
     pub completion_menu_rows: usize,
+    /// How many commands the history keeps (SCL-47). Chosen in the settings file (#18).
+    pub history_size: usize,
 }
 
 impl Default for Settings {
@@ -80,6 +82,7 @@ impl Default for Settings {
             font: FontSettings::default(),
             smart_command_line: true,
             completion_menu_rows: 10,
+            history_size: 50_000,
         }
     }
 }
@@ -504,6 +507,7 @@ mod tests {
         assert_eq!(settings["smoothCursor"], false);
         assert_eq!(settings["smartCommandLine"], true);
         assert_eq!(settings["completionMenuRows"], 10);
+        assert_eq!(settings["historySize"], 50_000);
         let font = &settings["font"];
         assert_eq!(font["family"], "Cascadia Code");
         assert_eq!(font["size"], 13);

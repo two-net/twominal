@@ -83,13 +83,14 @@ export function runningMessage(programs, action) {
  * Asks the user to confirm. Resolves true for the confirm button; Esc and Cancel resolve false.
  *
  * @param {HTMLDialogElement} dialog
- * @param {{title: string, message: string, confirm: string}} text
+ * @param {{title: string, message: string, confirm: string, cancel?: string}} text
  */
-export function confirmDialog(dialog, { title, message, confirm }) {
+export function confirmDialog(dialog, { title, message, confirm, cancel = "Cancel" }) {
   if (dialog.open) return Promise.resolve(false);
   dialog.querySelector(".confirm-title").textContent = title;
   dialog.querySelector(".confirm-message").textContent = message;
   dialog.querySelector('button[value="confirm"]').textContent = confirm;
+  dialog.querySelector('button[value="cancel"]').textContent = cancel;
   dialog.returnValue = "";
   return openDialog(dialog).then(() => dialog.returnValue === "confirm");
 }

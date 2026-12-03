@@ -13,6 +13,9 @@ unset TWOMINAL_ZDOTDIR
 # Kept in the shell, never exported: programs, nested shells and remote hosts must not see it.
 typeset -g __twominal_token=${TWOMINAL_TOKEN-}
 unset TWOMINAL_TOKEN
+# A private tab: the integration turns the history file off once the startup files have run.
+typeset -g __twominal_private=${TWOMINAL_PRIVATE-}
+unset TWOMINAL_PRIVATE
 
 if [[ -f ${ZDOTDIR:-$HOME}/.zshenv ]]; then
   source ${ZDOTDIR:-$HOME}/.zshenv

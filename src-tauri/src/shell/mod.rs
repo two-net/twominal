@@ -98,8 +98,8 @@ pub struct Integration {
 }
 
 /// Sets up the shell at `path` as a login shell, with integration when `scripts` are given and
-/// it has an adapter.
-pub fn setup(path: PathBuf, scripts: Option<&Scripts>) -> Setup {
+/// it has an adapter. A `private` shell with integration keeps no history file (SCL-45).
+pub fn setup(path: PathBuf, scripts: Option<&Scripts>, private: bool) -> Setup {
     let kind = ShellKind::of(&path);
     let mut command = ShellCommand {
         path,
@@ -120,11 +120,55 @@ pub fn setup(path: PathBuf, scripts: Option<&Scripts>) -> Setup {
         }
         _ => None,
     };
+    if private && adapter.is_some() {
+        command.env.push(("TWOMINAL_PRIVATE".into(), "1".into()));
+    }
     Setup {
         command,
         integration: adapter.map(|adapter| Integration { adapter, token }),
         off: kind == ShellKind::Fish,
     }
+}
+
+/// A shell's own history file, with the commands in it, oldest first, each with when it ran, or 0
+/// where the file doesn't say: what Twominal offers to import (SCL-46).
+pub struct ShellHistory {
+    pub shell: &'static str,
+    pub path: PathBuf,
+    pub commands: Vec<(String, u64)>,
+}
+
+/// Reads the commands in a shell's history file, as `ShellHistory` holds them.
+type ParseHistory = fn(&[u8]) -> Vec<(String, u64)>;
+
+/// The history files zsh and bash keep unless told otherwise, with what they hold. zsh keeps
+/// its file in `zdotdir`, else in `home`. Files that are missing or hold no command are left out.
+///
+/// The file written longest ago comes first. Neither shell times its commands unless told to,
+/// so this order is what tells an old `.bash_history` from the shell in use today.
+pub fn histories(home: &Path, zdotdir: Option<&Path>) -> Vec<ShellHistory> {
+    let zdotdir = zdotdir.unwrap_or(home);
+    let files: [(&str, PathBuf, ParseHistory); 2] = [
+        ("zsh", zdotdir.join(".zsh_history"), zsh::parse_history),
+        ("bash", home.join(".bash_history"), bash::parse_history),
+    ];
+    let mut found: Vec<_> = files
+        .into_iter()
+        .filter_map(|(shell, path, parse)| {
+            let commands = parse(&fs::read(&path).ok()?);
+            let written = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+            (!commands.is_empty()).then_some((
+                written,
+                ShellHistory {
+                    shell,
+                    path,
+                    commands,
+                },
+            ))
+        })
+        .collect();
+    found.sort_by_key(|(written, _)| *written);
+    found.into_iter().map(|(_, history)| history).collect()
 }
 
 /// How to talk to one kind of shell's line editor.
@@ -226,7 +270,7 @@ mod tests {
         let scripts = Scripts {
             dir: PathBuf::from("/data/shell-integration"),
         };
-        let setup = setup(PathBuf::from("/bin/zsh"), Some(&scripts));
+        let setup = setup(PathBuf::from("/bin/zsh"), Some(&scripts), false);
         let integration = setup.integration.unwrap();
         assert_eq!(integration.adapter, Adapter::Zsh);
         assert_eq!(integration.token.len(), 32);
@@ -245,6 +289,7 @@ mod tests {
             Some("/data/shell-integration/zsh")
         );
         assert_eq!(env("TWOMINAL_TOKEN"), Some(integration.token));
+        assert_eq!(env("TWOMINAL_PRIVATE"), None);
         assert!(!setup.off);
     }
 
@@ -253,7 +298,7 @@ mod tests {
         let scripts = Scripts {
             dir: PathBuf::from("/data/shell-integration"),
         };
-        let setup = setup(PathBuf::from("/bin/bash"), Some(&scripts));
+        let setup = setup(PathBuf::from("/bin/bash"), Some(&scripts), false);
         assert_eq!(setup.integration.unwrap().adapter, Adapter::Bash);
         assert!(!setup.command.login);
         assert_eq!(
@@ -263,18 +308,83 @@ mod tests {
     }
 
     #[test]
+    fn private_shells_are_told_so_through_the_integration() {
+        let scripts = Scripts {
+            dir: PathBuf::from("/data"),
+        };
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let setup = setup(PathBuf::from(shell), Some(&scripts), true);
+            assert!(
+                setup
+                    .command
+                    .env
+                    .contains(&("TWOMINAL_PRIVATE".into(), "1".into())),
+                "{shell}"
+            );
+        }
+        let setup = setup(PathBuf::from("/bin/sh"), Some(&scripts), true);
+        assert!(setup.command.env.is_empty(), "nothing to read it");
+    }
+
+    #[test]
+    fn shell_history_files_are_found_in_home() {
+        let home = temp_dir("histories");
+        let zdotdir = home.join("zsh");
+        fs::create_dir_all(&zdotdir).unwrap();
+        assert!(histories(&home, None).is_empty());
+        fs::write(home.join(".bash_history"), "ls\nmake\n").unwrap();
+        fs::write(home.join(".zsh_history"), "").unwrap();
+        let found = histories(&home, None);
+        assert_eq!(found.len(), 1, "an empty file is left out");
+        assert_eq!(found[0].shell, "bash");
+        assert_eq!(found[0].path, home.join(".bash_history"));
+        assert_eq!(found[0].commands, [("ls".into(), 0), ("make".into(), 0)]);
+        // zsh's file is in its ZDOTDIR.
+        fs::write(zdotdir.join(".zsh_history"), ": 1:0;pwd\n").unwrap();
+        let found = histories(&home, Some(&zdotdir));
+        let zsh = found.iter().find(|file| file.shell == "zsh").unwrap();
+        assert_eq!(zsh.path, zdotdir.join(".zsh_history"));
+        assert_eq!(zsh.commands, [("pwd".into(), 1)]);
+    }
+
+    #[test]
+    fn shell_history_files_come_oldest_first() {
+        let home = temp_dir("histories-order");
+        fs::create_dir_all(&home).unwrap();
+        let written = |name: &str, secs: u64| {
+            let path = home.join(name);
+            fs::write(&path, "ls\n").unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        // Bash given up years ago for zsh: its commands come first, so zsh's count as newer.
+        written(".zsh_history", 1_700_000_000);
+        written(".bash_history", 1_500_000_000);
+        let shells =
+            |found: Vec<ShellHistory>| found.iter().map(|file| file.shell).collect::<Vec<_>>();
+        assert_eq!(shells(histories(&home, None)), ["bash", "zsh"]);
+        written(".bash_history", 1_800_000_000);
+        assert_eq!(shells(histories(&home, None)), ["zsh", "bash"]);
+    }
+
+    #[test]
     fn other_shells_start_plain() {
         let scripts = Scripts {
             dir: PathBuf::from("/data"),
         };
         for (shell, off) in [("/opt/homebrew/bin/fish", true), ("/bin/sh", false)] {
-            let setup = setup(PathBuf::from(shell), Some(&scripts));
+            let setup = setup(PathBuf::from(shell), Some(&scripts), false);
             assert!(setup.integration.is_none(), "{shell}");
             assert_eq!(setup.off, off, "{shell}");
             assert!(setup.command.login && setup.command.env.is_empty());
         }
         // Without scripts, e.g. with the smart command line turned off, nothing is added.
-        let setup = setup(PathBuf::from("/bin/zsh"), None);
+        let setup = setup(PathBuf::from("/bin/zsh"), None, true);
         assert!(setup.integration.is_none());
         assert!(setup.command.env.is_empty() && setup.command.args.is_empty());
     }

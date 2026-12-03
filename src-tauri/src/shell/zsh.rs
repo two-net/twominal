@@ -43,6 +43,46 @@ pub fn hand_off(before: &str, after: &str) -> Vec<u8> {
     format!("\x1b[5001~{before}{PASTE_END}{after}{PASTE_END}").into_bytes()
 }
 
+/// zsh's marker for a byte it stores changed: the byte that follows is the original XOR 32.
+const META: u8 = 0x83;
+
+/// The commands in a zsh history file, oldest first, each with when it started: the extended
+/// format (`: <start>:<elapsed>;<command>`) says, the plain one doesn't (0). zsh ends each line
+/// of a command but the last with a backslash. Bytes zsh stores "metafied" are restored first,
+/// and text that isn't UTF-8 is kept as well as it can be.
+pub fn parse_history(bytes: &[u8]) -> Vec<(String, u64)> {
+    let mut plain = Vec::with_capacity(bytes.len());
+    let mut bytes = bytes.iter();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            META => plain.extend(bytes.next().map(|next| next ^ 32)),
+            _ => plain.push(byte),
+        }
+    }
+    let text = String::from_utf8_lossy(&plain);
+    let mut lines = text.lines();
+    let mut commands = Vec::new();
+    while let Some(line) = lines.next() {
+        let mut command = line.to_owned();
+        while command.ends_with('\\') {
+            let Some(next) = lines.next() else { break };
+            command.pop();
+            command.push('\n');
+            command.push_str(next);
+        }
+        commands.push(extended(&command).unwrap_or((command, 0)));
+    }
+    commands
+}
+
+/// The command and its start time in a line of the extended history format.
+fn extended(line: &str) -> Option<(String, u64)> {
+    let (stamp, command) = line.strip_prefix(": ")?.split_once(';')?;
+    let (start, elapsed) = stamp.split_once(':')?;
+    elapsed.trim().parse::<u64>().ok()?;
+    Some((command.to_owned(), start.trim().parse().ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +119,26 @@ mod tests {
             hand_off("git ch", " main"),
             b"\x1b[5001~git ch\x1b[201~ main\x1b[201~"
         );
+    }
+
+    #[test]
+    fn history_files_are_read_in_both_formats() {
+        // `→` is 0xe2 0x86 0x92; zsh stores the last two metafied.
+        let mut file = b": 1700000000:0;git checkout main\n".to_vec();
+        file.extend(b": 1700000005:2;for x in a b\\\ndo echo $x\\\ndone\n");
+        file.extend(b": 1700000009:0;echo \xe2\x83\xa6\x83\xb2\n");
+        file.extend(b"ls -l\n");
+        file.extend(b": not a stamp;x\n");
+        assert_eq!(
+            parse_history(&file),
+            [
+                ("git checkout main".into(), 1_700_000_000),
+                ("for x in a b\ndo echo $x\ndone".into(), 1_700_000_005),
+                ("echo →".into(), 1_700_000_009),
+                ("ls -l".into(), 0),
+                (": not a stamp;x".into(), 0),
+            ]
+        );
+        assert!(parse_history(b"").is_empty());
     }
 }

@@ -1,5 +1,6 @@
-//! App state that is not a setting: whether the welcome tour was shown (UI-07), and the windows
-//! to reopen after a relaunch (TERM-18).
+//! App state that is not a setting: whether the welcome tour was shown (UI-07), whether
+//! importing the shell's history was offered (SCL-46), and the windows to reopen after a
+//! relaunch (TERM-18).
 
 use std::fs;
 use std::io;
@@ -19,6 +20,9 @@ pub const TOUR_VERSION: u32 = 1;
 #[serde(rename_all = "camelCase", default)]
 pub struct AppState {
     pub tour_version_seen: u32,
+    /// The user answered the offer to import their zsh and bash history, or there was nothing
+    /// to import.
+    pub history_import_offered: bool,
     /// The windows open when the app last quit, frontmost last.
     pub windows: Vec<SavedWindow>,
 }
@@ -48,6 +52,8 @@ pub struct StateStore {
     state: Mutex<AppState>,
     /// The tour is offered to one window per launch only.
     tour_offered: AtomicBool,
+    /// So is importing the shell's history.
+    import_offered: AtomicBool,
 }
 
 impl StateStore {
@@ -61,7 +67,22 @@ impl StateStore {
             path,
             state: Mutex::new(state),
             tour_offered: AtomicBool::new(false),
+            import_offered: AtomicBool::new(false),
         }
+    }
+
+    /// Whether this window should offer to import the shell's history: it was never answered,
+    /// and no other window of this launch has offered it.
+    pub fn take_import_offer(&self) -> bool {
+        !self.state.lock().unwrap().history_import_offered
+            && !self.import_offered.swap(true, Ordering::Relaxed)
+    }
+
+    /// The offer is answered, or there is nothing to offer: it isn't made again.
+    pub fn mark_import_offered(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.history_import_offered = true;
+        self.save(&state)
     }
 
     /// Whether this window should show the tour: it has not been seen, and no other window of
@@ -161,6 +182,21 @@ mod tests {
         let store = StateStore::load(path);
         assert!(store.saved_windows().is_empty());
         assert!(!store.take_tour_pending());
+        assert!(store.take_import_offer(), "never offered before");
+    }
+
+    #[test]
+    fn importing_history_is_offered_once_until_answered() {
+        let path = temp_path("import");
+        let store = StateStore::load(path.clone());
+        assert!(store.take_import_offer());
+        assert!(!store.take_import_offer(), "only one window per launch");
+        assert!(
+            StateStore::load(path.clone()).take_import_offer(),
+            "unanswered, it comes again at the next launch"
+        );
+        store.mark_import_offered().unwrap();
+        assert!(!StateStore::load(path).take_import_offer());
     }
 
     #[test]

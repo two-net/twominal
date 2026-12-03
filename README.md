@@ -53,7 +53,9 @@ The default terminal font is [Cascadia Code](https://github.com/microsoft/cascad
 | History (`history.jsonl`) and app state | `~/Library/Application Support/com.two.twominal/` |
 | Shell integration scripts | `~/Library/Application Support/com.two.twominal/shell-integration/` |
 
-All are readable by their owner only.
+All are readable by their owner only. Commands from a private tab (⇧⌘N) are kept in none of them, and private tabs don't reopen after a relaunch.
+
+On first launch, Twominal offers to import `~/.zsh_history` (or the one in `$ZDOTDIR`) and `~/.bash_history` into its history. It only reads them.
 
 ## Shell integration
 
@@ -63,6 +65,8 @@ The smart command line needs to know when zsh or bash waits at its prompt. Twomi
 - **bash** runs the script as its `--init-file`, which reads `/etc/profile` and the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile` itself, since a login shell would ignore it. bash therefore reports that it is not a login shell.
 
 The scripts mark prompts and commands with OSC 133 sequences that carry a per-session token, and bind two private keys through which the smart command line hands over a command. They also report the shell's `PATH` whenever it changes, so suggestions offer the commands the shell would find; the app's own `PATH` is no guide when it starts from Finder. Likewise they report the shell's aliases, functions and builtins, and whether `autocd` and interactive comments are on, so highlighting can tell a command the shell would run from an unknown one, and Tab can complete them. The names of the shell's variables come last, for completing `$NAME`. Completion's own functions, whose names start with `_`, are left out, and the list is cut at 64 KB. Other shells, fish included, start unchanged, as does every shell while the smart command line is turned off.
+
+In a private tab the shell also gets `TWOMINAL_PRIVATE`, which the script reads and unsets. Once the user's startup files have run, zsh unsets `HISTFILE` and bash sets it to `/dev/null`, so neither saves the tab's commands. An unset `HISTFILE` would send bash's `history -a` to `~/.history`.
 
 ## Recommended IDE Setup
 
