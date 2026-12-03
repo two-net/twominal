@@ -405,6 +405,14 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   animation-delay: var(--suggestion-age, 0ms);
 }
 
+/* An invisible or look-alike character on the command line (SCL-24), such as a no-break space,
+   a zero-width space or a curly quote: boxed in the error colour, so it can't pass for what it
+   imitates. Zero-width ones get a cell of their own for the box. */
+.invisible-char {
+  box-shadow: inset 0 0 0 1px var(--syntax-error);
+  border-radius: 2px;
+}
+
 /* The lines just beyond the view, shown only while it is scrolled by part of a line. */
 .row.edge {
   visibility: hidden;

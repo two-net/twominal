@@ -6,6 +6,8 @@
 //!
 //! Twominal's own `P;path=<PATH>` reports the shell's command search path whenever it changes,
 //! for the smart command line's suggestions (SCL-10). The app's own `PATH` is no guide to it.
+//! `N;names=<list>` likewise reports its aliases, functions, builtins and a few options, for
+//! highlighting (SCL-21).
 //!
 //! Each carries the session's token (`tw=<token>`), which only the session's own shell knows: it
 //! is never exported to programs. This filter, between the pseudo-terminal and the parser, takes
@@ -13,14 +15,20 @@
 //! from a remote host's shell or a file being printed, passes through untouched, so it can never
 //! make Twominal think its shell waits at a prompt (SCL-03).
 
+use super::names::ShellNames;
+
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 /// The start of every marker after ESC.
 const PREFIX: &[u8] = b"]133;";
 
 /// Bytes of a sequence that might still be a marker are held back until the rest arrives. Ours
-/// are short but for the one carrying `PATH`, so anything longer is let through at once.
+/// are short but for those carrying `PATH` or the shell's names, so anything longer is let
+/// through at once, unless it already shows the session's token.
 const MAX_HELD: usize = 4096;
+/// How much of a sequence that shows the token is held. The scripts cut the list of names at
+/// 64 KB.
+const MAX_HELD_OURS: usize = 128 * 1024;
 
 /// A mark the session's own shell made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +44,8 @@ pub enum Marker {
     CommandEnd { status: Option<i32> },
     /// The shell's `PATH` changed to this.
     Path(String),
+    /// The shell's aliases, functions, builtins or options changed to these.
+    Names(ShellNames),
 }
 
 /// Takes the markers that carry `token` out of a pseudo-terminal's output.
@@ -43,11 +53,15 @@ pub enum Marker {
 pub struct MarkerFilter {
     token: String,
     held: Vec<u8>,
+    /// How far into `held` the search for the end of the sequence got, so a long one is not
+    /// searched again from its start with every read.
+    searched: usize,
 }
 
 enum Scan {
-    /// The bytes end before it is clear what the sequence is.
-    Incomplete,
+    /// The bytes end before it is clear what the sequence is; the end was searched for up to
+    /// here.
+    Incomplete(usize),
     /// Not ours: let this many bytes through and look on from there.
     Other(usize),
     /// Ours: take this many bytes out.
@@ -59,6 +73,7 @@ impl MarkerFilter {
         Self {
             token: token.into(),
             held: Vec::new(),
+            searched: 0,
         }
     }
 
@@ -78,6 +93,8 @@ impl MarkerFilter {
             joined = std::mem::take(&mut self.held);
             &joined[..]
         };
+        // Held bytes start with the sequence searched before.
+        let mut searched = std::mem::take(&mut self.searched);
         let mut i = 0;
         while i < bytes.len() {
             let Some(esc) = bytes[i..].iter().position(|&b| b == ESC) else {
@@ -86,9 +103,10 @@ impl MarkerFilter {
             };
             out.extend_from_slice(&bytes[i..i + esc]);
             i += esc;
-            match self.scan(&bytes[i..]) {
-                Scan::Incomplete => {
+            match self.scan(&bytes[i..], std::mem::take(&mut searched)) {
+                Scan::Incomplete(searched) => {
                     self.held.extend_from_slice(&bytes[i..]);
+                    self.searched = searched;
                     return;
                 }
                 Scan::Other(len) => {
@@ -103,8 +121,9 @@ impl MarkerFilter {
         }
     }
 
-    /// Looks at the sequence starting at `bytes[0]`, an ESC.
-    fn scan(&self, bytes: &[u8]) -> Scan {
+    /// Looks at the sequence starting at `bytes[0]`, an ESC, whose end is known not to come
+    /// before `searched`.
+    fn scan(&self, bytes: &[u8], searched: usize) -> Scan {
         // ESC itself, then as much of the prefix as has arrived.
         let rest = &bytes[1..];
         let common = rest.len().min(PREFIX.len());
@@ -112,22 +131,25 @@ impl MarkerFilter {
             return Scan::Other(1);
         }
         if rest.len() < PREFIX.len() {
-            return Scan::Incomplete;
+            return Scan::Incomplete(0);
         }
         let body_start = 1 + PREFIX.len();
+        let too_long = |end: usize| {
+            end >= MAX_HELD_OURS || end >= MAX_HELD && !self.shows_token(&bytes[body_start..end])
+        };
         // The sequence ends with BEL or ST (ESC \).
-        let mut end = body_start;
+        let mut end = body_start.max(searched);
         let terminator = loop {
             match bytes.get(end) {
-                None if end >= MAX_HELD => return Scan::Other(1),
-                None => return Scan::Incomplete,
+                None if too_long(end) => return Scan::Other(1),
+                None => return Scan::Incomplete(end),
                 Some(&BEL) => break 1,
                 Some(&ESC) => match bytes.get(end + 1) {
-                    None => return Scan::Incomplete,
+                    None => return Scan::Incomplete(end),
                     Some(b'\\') => break 2,
                     Some(_) => return Scan::Other(1),
                 },
-                Some(_) if end >= MAX_HELD => return Scan::Other(1),
+                Some(_) if too_long(end) => return Scan::Other(1),
                 Some(_) => end += 1,
             }
         };
@@ -138,13 +160,39 @@ impl MarkerFilter {
     }
 }
 
+impl MarkerFilter {
+    /// Whether a sequence's body begins with a kind and the session's token, as ours do: it
+    /// may be a long one of ours.
+    fn shows_token(&self, body: &[u8]) -> bool {
+        let token = self.token.as_bytes();
+        !token.is_empty()
+            && body.len() > 2
+            && body[1] == b';'
+            && body[2..].starts_with(b"tw=")
+            && body[5..].starts_with(token)
+            && body.get(5 + token.len()) == Some(&b';')
+    }
+}
+
 /// Reads a marker's body, e.g. `D;0;tw=…` or `B;tw=…;pending=3`, if it carries `token`.
 fn parse(body: &[u8], token: &str) -> Option<Marker> {
     let body = std::str::from_utf8(body).ok()?;
-    // `path` comes last and takes the rest, since `PATH` may hold `;`.
-    let (body, path) = match body.split_once(";path=") {
-        Some((body, path)) => (body, Some(path)),
-        None => (body, None),
+    // `path` or `names` comes last and takes the rest, since `PATH` and names may hold `;`.
+    let last = [";path=", ";names="]
+        .into_iter()
+        .filter_map(|key| body.find(key).map(|at| (at, key)))
+        .min();
+    let (body, path, names) = match last {
+        Some((at, key)) => {
+            let value = &body[at + key.len()..];
+            let body = &body[..at];
+            if key == ";path=" {
+                (body, Some(value), None)
+            } else {
+                (body, None, Some(value))
+            }
+        }
+        None => (body, None, None),
     };
     let mut parts = body.split(';');
     let kind = parts.next()?;
@@ -168,6 +216,7 @@ fn parse(body: &[u8], token: &str) -> Option<Marker> {
         "C" => Marker::CommandStart,
         "D" => Marker::CommandEnd { status },
         "P" => Marker::Path(path?.to_owned()),
+        "N" => Marker::Names(ShellNames::parse(names?)),
         _ => return None,
     })
 }
@@ -266,6 +315,36 @@ mod tests {
             assert_eq!(out, foreign);
             assert!(markers.is_empty());
         }
+    }
+
+    #[test]
+    fn the_shells_names_are_reported_whole_however_long() {
+        let functions: String = (0..5_000).map(|n| format!("\nffunction_{n}")).collect();
+        let list = format!("oautocd\nall;x{functions}");
+        let bytes = format!("\x1b]133;N;tw=tok;names={list}\x07% ").into_bytes();
+        assert!(bytes.len() > 64 * 1024);
+        let mut filter = MarkerFilter::new("tok");
+        let chunks: Vec<&[u8]> = bytes.chunks(1024).collect();
+        let (out, markers) = run(&mut filter, &chunks);
+        assert!(out == b"% ", "{} bytes through", out.len());
+        let [Marker::Names(names)] = &markers[..] else {
+            panic!("{} markers", markers.len());
+        };
+        assert!(names.autocd && names.aliases.contains("ll;x"));
+        assert_eq!(names.functions.len(), 5_000);
+        assert!(!filter.holding());
+
+        // As long, but without the token, it is not held: it goes through as it came.
+        let foreign = format!("\x1b]133;N;tw=abc;names={list}\x07").into_bytes();
+        let chunks: Vec<&[u8]> = foreign.chunks(1024).collect();
+        let (out, markers) = run(&mut MarkerFilter::new("tok"), &chunks);
+        assert!(
+            out == foreign,
+            "{} of {} bytes through",
+            out.len(),
+            foreign.len()
+        );
+        assert!(markers.is_empty());
     }
 
     #[test]

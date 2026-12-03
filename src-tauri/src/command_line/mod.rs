@@ -1,9 +1,10 @@
 //! The smart command line's providers (§6) that need the file system, the history or the shell:
-//! for now, autosuggestions (SCL-10 – SCL-14). The editing itself happens in the page
-//! (`src/js/command-line.js`), which asks for a suggestion after each change and never waits on
-//! one (SCL-09).
+//! for now, autosuggestions (SCL-10 – SCL-14) and highlighting (SCL-20 – SCL-24, `highlight`).
+//! The editing itself happens in the page (`src/js/command-line.js`), which asks for a
+//! suggestion and the highlighting after each change and never waits on them (SCL-09).
 
 pub mod completion;
+pub mod highlight;
 pub mod history;
 
 use std::path::Path;
@@ -13,6 +14,9 @@ use tauri::State;
 
 use crate::platform;
 use crate::session::Sessions;
+use crate::shell::names::ShellNames;
+use crate::shell::words::Syntax;
+use crate::shell::Adapter;
 use completion::Commands;
 use history::{resolve, Entry, History};
 
@@ -38,6 +42,10 @@ pub async fn command_line_suggest(
     }
     let cwd = sessions.cwd(session);
     let path_env = sessions.shell_path(session);
+    let syntax = syntax(
+        sessions.adapter(session),
+        sessions.shell_names(session).as_deref(),
+    );
     let (history, commands) = (history.inner().clone(), commands.inner().clone());
     tauri::async_runtime::spawn_blocking(move || {
         let home = platform::home_dir();
@@ -45,6 +53,7 @@ pub async fn command_line_suggest(
             &history,
             &commands,
             &text,
+            &syntax,
             cwd.as_deref(),
             path_env.as_deref(),
             &home,
@@ -54,14 +63,25 @@ pub async fn command_line_suggest(
     .map_err(|err| err.to_string())
 }
 
+/// How a session's shell reads a line: as its adapter does, with the options it reported. A
+/// shell without integration has no smart command line; bash's syntax stands in.
+fn syntax(adapter: Option<Adapter>, names: Option<&ShellNames>) -> Syntax {
+    let mut syntax = Syntax::of(adapter.unwrap_or(Adapter::Bash));
+    if let Some(names) = names {
+        syntax.comments = names.comments;
+    }
+    syntax
+}
+
 /// The most likely whole command for `text` typed in `cwd` (SCL-10): a command from the history
 /// that starts with it, favoring those run in `cwd`, then the newest, and passing over those
-/// whose paths are gone (SCL-13). Failing that, `text` completed. A multi-line command is
-/// suggested whole (SCL-14).
+/// whose paths are gone (SCL-13). Failing that, `text` completed as `syntax` reads it. A
+/// multi-line command is suggested whole (SCL-14).
 pub fn suggest(
     history: &History,
     commands: &Commands,
     text: &str,
+    syntax: &Syntax,
     cwd: Option<&Path>,
     path_env: Option<&str>,
     home: &Path,
@@ -70,7 +90,15 @@ pub fn suggest(
     if !candidates.is_empty() {
         return Some(pick(candidates, cwd, home));
     }
-    completion::complete(text, cwd?, home, path_env, commands, COMPLETION_TIMEOUT)
+    completion::complete(
+        text,
+        syntax,
+        cwd?,
+        home,
+        path_env,
+        commands,
+        COMPLETION_TIMEOUT,
+    )
 }
 
 /// The first of `candidates` whose recorded paths all still exist from `cwd`, or else the first
@@ -121,7 +149,8 @@ mod tests {
         let history = History::open(dir.join("history.jsonl"));
         let commands = Commands::default();
         let here = Some(dir.as_path());
-        let suggest = |text: &str| suggest(&history, &commands, text, here, None, &dir);
+        let syntax = Syntax::default();
+        let suggest = |text: &str| suggest(&history, &commands, text, &syntax, here, None, &dir);
 
         history.record("git checkout main", None);
         history.record("cat kept.txt", Some(dir.clone()));

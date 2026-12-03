@@ -3,6 +3,9 @@
 //! are files and directories. When no history entry fits, the line is completed as Tab will
 //! complete it (SCL-31): with the one candidate, or with what all the candidates share. Tab
 //! completion itself is still to come (#11).
+//!
+//! The same cache of the commands on `PATH` tells highlighting which command names exist
+//! (SCL-21).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use super::history::resolve;
-use crate::platform::fs::{list_dir, list_dir_blocking, with_deadline, Kind};
-use crate::shell::words::words;
+use crate::platform::fs::{list_dir, list_dir_blocking, path_kind, with_deadline, Kind};
+use crate::shell::words::{lex, Syntax};
 
 /// Directories with more entries than this give no candidates, since the ones read might not
 /// be all that match.
@@ -42,13 +45,8 @@ impl Commands {
         let commands = self.clone();
         let (path_env, prefix) = (path_env.to_owned(), prefix.to_owned());
         with_deadline(timeout, move || {
-            let mut seen = HashSet::new();
             let mut found = BTreeSet::new();
-            for dir in std::env::split_paths(&path_env) {
-                // Relative entries depend on the shell's directory; they are left out.
-                if !dir.is_absolute() || !seen.insert(dir.clone()) {
-                    continue;
-                }
+            for dir in search_path(&path_env) {
                 let names = commands.names(&dir);
                 found.extend(
                     names
@@ -59,6 +57,19 @@ impl Commands {
             }
             found.into_iter().collect()
         })
+    }
+
+    /// Whether `name` is an executable in a directory of `path_env`, as the shell would find it.
+    /// A name the cache lacks is looked for in each directory too: a file system that ignores
+    /// case finds `LS`, and a directory too big to list holds more than the cache. It has no
+    /// time limit of its own: it is for work already running under one.
+    pub fn find(&self, path_env: &str, name: &str) -> bool {
+        let dirs = search_path(path_env);
+        dirs.iter()
+            .any(|dir| self.names(dir).iter().any(|known| known == name))
+            || dirs
+                .iter()
+                .any(|dir| path_kind(&dir.join(name)) == Some((Kind::File, true)))
     }
 
     /// The executables in `dir`, from the cache while `dir` is unchanged.
@@ -89,19 +100,32 @@ impl Commands {
     }
 }
 
-/// `line` with its last word completed, or `None`. That word must end the line and hold no
-/// quotes or expansions. A command name is looked up in `path_env`; anything else in the
-/// directory the word names, from `cwd`. Hidden files count only when the word's last part
-/// starts with a dot.
+/// The directories of `path_env` in order, each once. Relative entries depend on the shell's
+/// directory; they are left out.
+fn search_path(path_env: &str) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    std::env::split_paths(path_env)
+        .filter(|dir| dir.is_absolute() && seen.insert(dir.clone()))
+        .collect()
+}
+
+/// `line`, read as `syntax`, with its last word completed, or `None`. That word must end the
+/// line and hold no quotes or expansions. A command name is looked up in `path_env`; anything
+/// else in the directory the word names, from `cwd`. Hidden files count only when the word's
+/// last part starts with a dot.
 pub fn complete(
     line: &str,
+    syntax: &Syntax,
     cwd: &Path,
     home: &Path,
     path_env: Option<&str>,
     commands: &Commands,
     timeout: Duration,
 ) -> Option<String> {
-    let word = words(line).pop().filter(|word| word.end == line.len())?;
+    let word = lex(line, syntax)
+        .words
+        .pop()
+        .filter(|word| word.end == line.len())?;
     if word.quoted || word.expands || word.text.is_empty() {
         return None;
     }
@@ -208,7 +232,18 @@ mod tests {
         file(b.join("gitk"), 0o755);
         let path_env = format!("{}:{}:relative:{}", a.display(), b.display(), a.display());
         let commands = Commands::default();
-        let complete = |line: &str| complete(line, &dir, &dir, Some(&path_env), &commands, TIMEOUT);
+        let syntax = Syntax::default();
+        let complete = |line: &str| {
+            complete(
+                line,
+                &syntax,
+                &dir,
+                &dir,
+                Some(&path_env),
+                &commands,
+                TIMEOUT,
+            )
+        };
         assert_eq!(complete("gi").as_deref(), Some("git"));
         assert_eq!(complete("FOO=1 git-").as_deref(), Some("FOO=1 git-lfs"));
         assert_eq!(complete("ls | gitk"), None, "typed in full");
@@ -217,9 +252,13 @@ mod tests {
         // A directory that changes is read again.
         file(a.join("gitxyz"), 0o755);
         assert_eq!(complete("gitx").as_deref(), Some("gitxyz"));
+        // Highlighting asks for whole names (SCL-21).
+        assert!(commands.find(&path_env, "git") && commands.find(&path_env, "gitxyz"));
+        assert!(!commands.find(&path_env, "gitnotes") && !commands.find(&path_env, "gi"));
+        assert!(!commands.find(&path_env, "gitdir"), "a directory");
         // Without the shell's PATH, there are no commands to offer.
         assert_eq!(
-            super::complete("gi", &dir, &dir, None, &commands, TIMEOUT),
+            super::complete("gi", &syntax, &dir, &dir, None, &commands, TIMEOUT),
             None
         );
     }
@@ -232,7 +271,8 @@ mod tests {
             file(dir.join(name), 0o644);
         }
         let commands = Commands::default();
-        let complete = |line: &str| complete(line, &dir, &dir, None, &commands, TIMEOUT);
+        let syntax = Syntax::default();
+        let complete = |line: &str| complete(line, &syntax, &dir, &dir, None, &commands, TIMEOUT);
         assert_eq!(complete("cat sr").as_deref(), Some("cat src/"));
         assert_eq!(complete("cat src").as_deref(), Some("cat src/"));
         assert_eq!(complete("cat src/").as_deref(), Some("cat src/lib.rs"));

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CommandLine, cleanText, keyAction, layoutCommandLine } from "../../src/js/command-line.js";
-import { FLAG } from "../../src/js/terminal-view.js";
+import { CommandLine, cleanText, invisibleChars, keyAction, layoutCommandLine } from "../../src/js/command-line.js";
+import { FLAG, cssColor } from "../../src/js/terminal-view.js";
 
 const key = (name, mods = {}) => ({
   key: name,
@@ -199,4 +199,99 @@ test("the suggestion is laid out after the text, in runs of its own", () => {
   assert.equal(layoutCommandLine("for", 3, 5, 10, " x in a\ndo b\ndone", 1).rows.length, 1);
   // A mark never joins across into it.
   assert.deepEqual(layoutCommandLine("e", 1, 0, 80, "\u0301").rows, [[run(0, "e"), suggested(1, "\u0301")]]);
+});
+
+/** A line with `text` typed and highlighted as `highlight` says, for `forText` if not `text`. */
+function highlighted(text, highlight, forText = text, cursor = text.length) {
+  const line = new CommandLine(text, cursor);
+  line.highlight(highlight, forText);
+  return line;
+}
+
+/** The colour of each character of `line`, or "" for the default. */
+const colours = (line) => Array.from(line.text, (_, i) => line.styles[i]?.fg ?? "");
+
+test("the highlighting colours the line by token (SCL-20)", () => {
+  // AT-06: `gti` shows in the error colour.
+  const line = highlighted("gti status", { spans: [[0, 3, "unknown"]] });
+  const layout = layoutCommandLine(line.text, line.cursor, 2, 80, "", Infinity, line.styles);
+  assert.deepEqual(layout.rows, [[[2, "gti", "syntax-error", -2, 0, -1], run(5, " status")]]);
+
+  const styles = highlighted('ls -l "a" > x # c', {
+    spans: [
+      [0, 2, "command"],
+      [3, 5, "option"],
+      [6, 9, "string"],
+      [10, 11, "operator"],
+      [14, 17, "comment"],
+    ],
+  }).styles;
+  assert.deepEqual(
+    [0, 3, 6, 10, 14].map((i) => styles[i].fg),
+    ["syntax-command", "syntax-option", "syntax-string", "syntax-operator", "syntax-comment"],
+  );
+  // Errors are underlined too, so they don't rely on colour alone; paths are underlined (SCL-22).
+  const marked = highlighted("cat 'a file", { spans: [[4, 5, "error"]], paths: [[0, 3]] }).styles;
+  assert.equal(marked[4].fg, "syntax-error");
+  assert.equal(marked[4].flags, FLAG.CURLY_UNDERLINE);
+  assert.equal(marked[0].flags, FLAG.UNDERLINE);
+  assert.equal(cssColor("syntax-error"), "var(--syntax-error)");
+});
+
+test("the last highlighting carries over to text typed since", () => {
+  // Typed on at the end: a string grows, but an error and an unknown command don't.
+  const string = highlighted('echo "abc', { spans: [[0, 4, "keyword"], [5, 6, "error"], [6, 8, "string"]] }, 'echo "ab');
+  assert.deepEqual(colours(string).slice(5), ["syntax-error", "syntax-string", "syntax-string", "syntax-string"]);
+  const command = highlighted("git", { spans: [[0, 2, "unknown"]] }, "gi");
+  assert.deepEqual(colours(command), ["syntax-error", "syntax-error", ""]);
+  // Text after an edit moves with it; text an edit replaced loses its colour.
+  const moved = highlighted("x ls -l", { spans: [[0, 2, "command"], [3, 5, "option"]] }, "ls -l");
+  assert.deepEqual(colours(moved), ["", "", "syntax-command", "syntax-command", "", "syntax-option", "syntax-option"]);
+  const replaced = highlighted("ls -x", { spans: [[0, 2, "command"], [3, 5, "option"]], paths: [[3, 5]] }, "ls ab");
+  assert.deepEqual(colours(replaced), ["syntax-command", "syntax-command", "", "", ""]);
+  // Paths are known only for what was asked about.
+  const path = highlighted("cat READMEx", { paths: [[4, 10]] }, "cat README");
+  assert.equal(path.styles[10], undefined);
+  // A new prompt starts without any.
+  path.clear();
+  assert.equal(path.highlighting, null);
+});
+
+test("the bracket or quote by the cursor lights up with its partner (SCL-23)", () => {
+  const pairs = [[6, 7, 8, 9], [5, 6, 9, 10]];
+  const backgrounds = (line) => Array.from(line.text, (_, i) => (line.styles[i]?.bg === "match-focused" ? "^" : " ")).join("");
+  // On the `(`, or just after the closing `"`.
+  assert.equal(backgrounds(highlighted('echo "(a)"', { pairs }, 'echo "(a)"', 6)), "      ^ ^ ");
+  assert.equal(backgrounds(highlighted('echo "(a)"', { pairs }, 'echo "(a)"', 10)), '     ^   ^');
+  assert.equal(backgrounds(highlighted('echo "(a)"', { pairs }, 'echo "(a)"', 2)), "          ");
+  // Only while the highlighting is of the text as it stands.
+  assert.equal(backgrounds(highlighted('echo "(a)" ', { pairs }, 'echo "(a)"', 6)), "           ");
+});
+
+test("invisible and look-alike characters are marked (SCL-24)", () => {
+  assert.deepEqual(invisibleChars("ls\u00a0-l"), [[2, 1]]);
+  assert.deepEqual(invisibleChars("a\u200bb\ufeff \u2003"), [[1, 1], [3, 1], [5, 1]]);
+  assert.deepEqual(invisibleChars("echo \u201chi\u201d \u2013v"), [[5, 1], [8, 1], [10, 1]]);
+  // Joiners inside an emoji belong to it; text in other scripts is no look-alike.
+  assert.deepEqual(invisibleChars("👨‍👩‍👧 héllo 世界 ❤️"), []);
+  assert.deepEqual(invisibleChars("a\u200db"), [[1, 1]]);
+
+  // A zero-width one takes a cell of its own, so the mark shows; the cursor counts it.
+  const line = new CommandLine("a\u200bb");
+  const layout = layoutCommandLine(line.text, line.cursor, 0, 80, "", Infinity, line.styles);
+  assert.deepEqual(layout.rows, [[run(0, "a"), run(1, "\u200b", FLAG.INVISIBLE), run(2, "b")]]);
+  assert.deepEqual(layout.cursor, [0, 3]);
+  const nbsp = new CommandLine("ls\u00a0-l");
+  assert.deepEqual(layoutCommandLine(nbsp.text, 0, 0, 80, "", Infinity, nbsp.styles).rows, [
+    [run(0, "ls"), run(2, "\u00a0", FLAG.INVISIBLE), run(3, "-l")],
+  ]);
+
+  // ⌥Space types a plain space, not the no-break space macOS gives it, Option as Meta or not.
+  for (const optionAsMeta of [true, false]) {
+    for (const shift of [false, true]) {
+      const event = key(" ", { alt: true, shift, code: "Space" });
+      assert.deepEqual(keyAction(event, { optionAsMeta }, { empty: false }), { insert: " " });
+    }
+  }
+  assert.equal(keyAction(key(" ", { code: "Space" }), { optionAsMeta: true }, { empty: false }), null);
 });

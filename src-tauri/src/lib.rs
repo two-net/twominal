@@ -102,6 +102,7 @@ pub fn run() {
             services::open_external,
             services::shells_list,
             command_line::command_line_suggest,
+            command_line::highlight::command_line_highlight,
             session::session_spawn,
             session::session_input,
             session::session_command_line,

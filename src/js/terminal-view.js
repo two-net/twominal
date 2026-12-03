@@ -30,6 +30,8 @@ export const FLAG = {
   WIDE: 1 << 11,
   /** The smart command line's suggestion (SCL-10); the Terminal Core never sends it. */
   SUGGESTION: 1 << 16,
+  /** An invisible or look-alike character on the smart command line (SCL-24). */
+  INVISIBLE: 1 << 17,
 };
 const ANY_UNDERLINE =
   FLAG.UNDERLINE | FLAG.DOUBLE_UNDERLINE | FLAG.CURLY_UNDERLINE | FLAG.DOTTED_UNDERLINE | FLAG.DASHED_UNDERLINE;
@@ -45,8 +47,12 @@ export const MODE = {
 
 const CURSOR_SHAPES = ["block", "underline", "beam", "hollow"];
 
-/** CSS for a colour from a frame: theme variables for defaults and the 16 colours, else RGB. */
+/**
+ * CSS for a colour from a frame: theme variables for defaults and the 16 colours, else RGB. The
+ * smart command line also names theme colours, such as `"syntax-error"`.
+ */
 export function cssColor(color) {
+  if (typeof color === "string") return `var(--${color})`;
   if (color === FG) return "var(--term-fg)";
   if (color === BG) return "var(--term-bg)";
   if (color >= RGB) return "#" + (color & 0xffffff).toString(16).padStart(6, "0");
@@ -279,7 +285,10 @@ export class TerminalView {
     this.cursor = null;
     /** The frame's own cursor, where the shell's line begins while it waits at its prompt. */
     this.frameCursor = null;
-    /** The smart command line's `{text, cursor}` while it shows, and how it is laid out. */
+    /**
+     * The smart command line's `{text, cursor, suggestion, styles}` while it shows, and how it is
+     * laid out.
+     */
     this.commandLine = null;
     this.lineLayout = null;
     this.shift = 0;
@@ -333,11 +342,11 @@ export class TerminalView {
   }
 
   /**
-   * Shows the smart command line's text, cursor and suggestion over the shell's empty line, or
-   * takes it away with null. It is laid out again with every frame, from where the shell's
-   * cursor is then.
+   * Shows the smart command line's text, cursor, highlighting and suggestion over the shell's
+   * empty line, or takes it away with null. It is laid out again with every frame, from where
+   * the shell's cursor is then.
    *
-   * @param {{text: string, cursor: number, suggestion?: string, suggested?: string} | null} line
+   * @param {{text: string, cursor: number, suggestion?: string, suggested?: string, styles?: object[]} | null} line
    */
   setCommandLine(line) {
     const suggestion = line?.suggestion ?? "";
@@ -347,7 +356,7 @@ export class TerminalView {
       this.shownSuggestion = line.suggested;
       this.suggestionSince = performance.now();
     }
-    this.commandLine = line ? { text: line.text, cursor: line.cursor, suggestion } : null;
+    this.commandLine = line ? { text: line.text, cursor: line.cursor, suggestion, styles: line.styles ?? [] } : null;
     this.drawCommandLine();
     this.placeCursor(this.drawnCursor());
   }
@@ -370,7 +379,7 @@ export class TerminalView {
     }
     const [row, col] = anchor;
     const viewRows = this.rowElements.length - row;
-    const layout = layoutCommandLine(line.text, line.cursor, col, this.cols, line.suggestion, viewRows);
+    const layout = layoutCommandLine(line.text, line.cursor, col, this.cols, line.suggestion, viewRows, line.styles);
     this.lineLayout = { row, col, ...layout };
     // Like zsh, a right prompt shows until the text reaches it.
     const rightPrompt = firstContent(this.rowRuns[row], col);
@@ -806,6 +815,10 @@ export function drawRun(run, cell) {
     if (flags & FLAG.DIM) span.classList.add("d");
     if (flags & FLAG.WIDE) span.classList.add("wide");
     if (flags & FLAG.SUGGESTION) span.classList.add("suggestion");
+    if (flags & FLAG.INVISIBLE) {
+      span.classList.add("invisible-char");
+      span.style.width = `calc(${cells} * var(--cell-w))`;
+    }
 
     const lines = [];
     if (flags & ANY_UNDERLINE) lines.push("underline");

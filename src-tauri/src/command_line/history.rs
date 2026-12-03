@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::platform;
-use crate::shell::words::words;
+use crate::shell::words::{words, Role};
 
 /// How many commands the history keeps (Appendix C).
 pub const HISTORY_SIZE: usize = 50_000;
@@ -197,7 +197,8 @@ fn insert(entries: &mut Vec<Entry>, entry: Entry, capacity: usize) {
 fn existing_paths(cmd: &str, cwd: PathBuf, home: PathBuf) -> Vec<String> {
     let arguments: Vec<String> = words(cmd)
         .into_iter()
-        .filter(|word| !word.command && !word.expands && !word.text.starts_with('-'))
+        .filter(|word| matches!(word.role, Role::Argument | Role::Redirect))
+        .filter(|word| !word.expands && !word.text.starts_with('-'))
         .filter(|word| !word.text.is_empty() && !word.text.contains('\n'))
         .map(|word| word.text)
         .take(MAX_PATHS)

@@ -106,7 +106,7 @@ impl PromptTracker {
                 }
             }
             // Says nothing about the prompt.
-            Marker::Path(_) => {}
+            Marker::Path(_) | Marker::Names(_) => {}
         }
     }
 

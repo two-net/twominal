@@ -3,8 +3,9 @@
 # bash reads no startup file of its own then, so this one first reads the files a login shell
 # reads, since Twominal starts the user's shell as a login shell (SI-01). Then it marks where
 # prompts and commands begin and end (OSC 133, A-02), and reports PATH whenever it changes, for
-# suggestions (SCL-10). The smart command line types its commands into readline (SCL-04). The prompt looks as before (SCL-05): only an invisible mark goes at the
-# end of PS1.
+# suggestions (SCL-10), and its aliases, functions and builtins, for highlighting (SCL-21). The
+# smart command line types its commands into readline (SCL-04). The prompt looks as before
+# (SCL-05): only an invisible mark goes at the end of PS1.
 
 # Kept in the shell, never exported: programs, nested shells and remote hosts must not see it.
 __twominal_token=${TWOMINAL_TOKEN-}
@@ -26,6 +27,7 @@ if [ -n "$__twominal_token" ]; then
   __twominal_b='\[\033]133;B;tw='$__twominal_token'\007\]'
   __twominal_prompted=
   __twominal_path=
+  __twominal_names=
 
   __twominal_mark() {
     builtin printf '\033]133;%s;tw=%s\007' "$1" "$__twominal_token"
@@ -44,7 +46,33 @@ if [ -n "$__twominal_token" ]; then
       __twominal_path=$PATH
       builtin printf '\033]133;P;tw=%s;path=%s\007' "$__twominal_token" "$PATH"
     fi
+    __twominal_report_names
     return $ret
+  }
+
+  # Reports what bash runs besides the programs on PATH, whenever it changes: the options that
+  # change how a line reads, then aliases, functions and builtins, one per line after a letter
+  # for its kind. Completion's own functions, named `_…`, are left out, and the list is cut at
+  # 64 KB. bash 3.2 has no autocd.
+  __twominal_report_names() {
+    local names
+    names=$(
+      builtin shopt -q autocd 2>/dev/null && builtin echo oautocd
+      builtin shopt -q interactive_comments && builtin echo ointeractivecomments
+      builtin compgen -A alias -P a
+      builtin compgen -A function -X '_*' -P f
+      builtin compgen -A enabled -P b
+    )
+    # Lengths in bytes from here.
+    local LC_ALL=C
+    if [ ${#names} -gt 65536 ]; then
+      names=${names:0:65536}
+      names=${names%$'\n'*}$'\nt'
+    fi
+    if [ "$names" != "$__twominal_names" ]; then
+      __twominal_names=$names
+      builtin printf '\033]133;N;tw=%s;names=%s\007' "$__twominal_token" "$names"
+    fi
   }
 
   # Last among them, once the user's have set PS1.

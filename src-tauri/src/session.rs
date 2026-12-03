@@ -40,6 +40,7 @@ use tauri::{AppHandle, State, WebviewWindow};
 use crate::platform::{self, Command, PtySpec};
 use crate::settings::SettingsStore;
 use crate::shell::markers::{Marker, MarkerFilter};
+use crate::shell::names::ShellNames;
 use crate::shell::prompt::{PromptTracker, State as LineState};
 use crate::shell::{self, Adapter, Scripts};
 use crate::term_core::color_scheme::{self, SchemeFilter, SchemeRequest};
@@ -350,10 +351,17 @@ struct Session {
     cwd: Arc<Mutex<Option<PathBuf>>>,
     /// The shell's `PATH`, as its integration last reported it.
     path_env: Arc<Mutex<Option<String>>>,
+    /// The shell's aliases, functions, builtins and options, as its integration last reported
+    /// them.
+    names: SharedNames,
+    /// The shell's adapter, when it runs with integration.
+    adapter: Option<Adapter>,
     /// The first process on the terminal: `login`, or the program itself.
     child: i32,
     exited: Arc<AtomicBool>,
 }
+
+type SharedNames = Arc<Mutex<Option<Arc<ShellNames>>>>;
 
 /// What a new session runs and how big it starts.
 pub struct SpawnOptions {
@@ -468,6 +476,8 @@ impl Sessions {
 
         let cwd = Arc::new(Mutex::new(Some(options.cwd)));
         let path_env = Arc::new(Mutex::new(None));
+        let names = SharedNames::default();
+        let adapter = integration.as_ref().map(|integration| integration.adapter);
         let exited = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             rx,
@@ -494,13 +504,14 @@ impl Sessions {
             app_name: options.app_name,
             cwd: cwd.clone(),
             path_env: path_env.clone(),
+            names: names.clone(),
             on_command: options.on_command,
             child,
             startup: Some(Startup::new(Instant::now())),
             palette: options.palette,
             dark: options.dark,
             scheme_subscribed: false,
-            adapter: integration.map(|integration| integration.adapter),
+            adapter,
             tracker: PromptTracker::new(token.is_some(), off),
             published_line: None,
             confirm_by: None,
@@ -517,6 +528,8 @@ impl Sessions {
             master,
             cwd,
             path_env,
+            names,
+            adapter,
             child,
             exited,
         };
@@ -559,6 +572,19 @@ impl Sessions {
         let sessions = self.sessions.lock().unwrap();
         let path_env = sessions.get(&id)?.path_env.lock().unwrap().clone();
         path_env
+    }
+
+    /// The shell's aliases, functions, builtins and options, once its integration reported
+    /// them.
+    pub fn shell_names(&self, id: u64) -> Option<Arc<ShellNames>> {
+        let sessions = self.sessions.lock().unwrap();
+        let names = sessions.get(&id)?.names.lock().unwrap().clone();
+        names
+    }
+
+    /// The adapter of the session's shell, if it runs with integration.
+    pub fn adapter(&self, id: u64) -> Option<Adapter> {
+        self.sessions.lock().unwrap().get(&id)?.adapter
     }
 
     /// The name of the program running in the session, or `None` while the shell is idle at
@@ -696,6 +722,7 @@ struct Worker {
     app_name: String,
     cwd: Arc<Mutex<Option<PathBuf>>>,
     path_env: Arc<Mutex<Option<String>>>,
+    names: SharedNames,
     on_command: Option<CommandSink>,
     /// The first process on the terminal: `login`, or the program itself.
     child: i32,
@@ -923,6 +950,9 @@ impl Worker {
             },
             WorkerMsg::Marker(Marker::Path(path)) => {
                 *self.path_env.lock().unwrap() = Some(path);
+            }
+            WorkerMsg::Marker(Marker::Names(names)) => {
+                *self.names.lock().unwrap() = Some(Arc::new(names));
             }
             WorkerMsg::Marker(marker) => {
                 let mut tracker = self.tracker;
@@ -2346,6 +2376,11 @@ mod tests {
             self.sessions.shell_path(1).unwrap_or_default()
         }
 
+        /// The session's aliases, functions, builtins and options as the shell reported them.
+        fn names(&self) -> Arc<ShellNames> {
+            self.sessions.shell_names(1).expect("the shell's names")
+        }
+
         fn exit(self) {
             self.type_keys(b"exit\r");
             collect_until_exit(&self.rx);
@@ -2361,6 +2396,9 @@ HISTSIZE=100
 SAVEHIST=100
 setopt inc_append_history
 # Stands in for an autosuggestion plugin: a suggestion after any text on the line.
+alias ll='ls -l'
+mkcd() { mkdir -p $1 && cd $1 }
+setopt autocd
 __suggest() { POSTDISPLAY=${BUFFER:+ (suggestion)} }
 __unsuggest() { POSTDISPLAY= }
 autoload -Uz add-zle-hook-widget
@@ -2415,6 +2453,18 @@ add-zle-hook-widget line-finish __unsuggest
             "{}",
             zsh.shell_path()
         );
+        // Highlighting knows what zsh runs besides PATH (SCL-21), but not completion's own.
+        let names = zsh.names();
+        assert!(
+            names.aliases.contains("ll") && names.functions.contains("mkcd"),
+            "{names:?}"
+        );
+        assert!(names.builtins.contains("cd") && names.builtins.contains("["));
+        assert!(!names.functions.contains("__suggest"));
+        assert!(names.autocd && !names.comments && !names.truncated);
+        zsh.run("alias gs='git status'; setopt interactivecomments");
+        let names = zsh.names();
+        assert!(names.aliases.contains("gs") && names.comments);
 
         // The integration hands zsh back its own settings and keeps its token from programs.
         zsh.run(
@@ -2503,6 +2553,8 @@ PATH=$HOME/bin:$PATH
 HISTFILE=$HOME/history
 # Ends with `;`, as many do.
 PROMPT_COMMAND='history -a;'
+alias ll='ls -l'
+mkcd() { mkdir -p "$1" && cd "$1"; }
 "#;
 
     #[test]
@@ -2529,6 +2581,17 @@ PROMPT_COMMAND='history -a;'
             "{}",
             bash.shell_path()
         );
+        // Highlighting knows what bash runs besides PATH (SCL-21). bash 3.2 has no autocd, and
+        // asking for it leaves nothing on the screen.
+        let names = bash.names();
+        assert!(
+            names.aliases.contains("ll") && names.functions.contains("mkcd"),
+            "{names:?}"
+        );
+        assert!(names.builtins.contains("cd") && names.comments && !names.truncated);
+        assert!(!bash.text().contains("shopt"), "{}", bash.text());
+        bash.run("alias gs='git status'");
+        assert!(bash.names().aliases.contains("gs"));
         bash.run("printf one > lines\nprintf two >> lines");
         assert_eq!(bash.read("lines"), "onetwo");
         bash.run("true");

@@ -1,8 +1,9 @@
 # Twominal's shell integration for zsh, loaded from its .zshenv in interactive shells.
 #
 # It marks where prompts and commands begin and end (OSC 133, A-02), reports PATH whenever it
-# changes, for suggestions (SCL-10), and lets the smart command line hand zsh a command to run, or
-# a line to go on editing, exactly as shown (SCL-04). The prompt itself is never touched (SCL-05).
+# changes, for suggestions (SCL-10), and its aliases, functions and builtins, for highlighting
+# (SCL-21). It lets the smart command line hand zsh a command to run, or a line to go on editing,
+# exactly as shown (SCL-04). The prompt itself is never touched (SCL-05).
 # The hooks install at the first prompt, after the user's startup files.
 
 autoload -Uz is-at-least add-zsh-hook
@@ -13,7 +14,7 @@ if ! is-at-least 5.3; then
 fi
 
 typeset -gi __twominal_ran=0
-typeset -g __twominal_path=
+typeset -g __twominal_path= __twominal_names=
 
 # Writes marker $1, with the token and any further parameter $2.
 __twominal_mark() {
@@ -31,7 +32,31 @@ __twominal_precmd() {
     __twominal_path=$PATH
     __twominal_mark P "path=$PATH"
   fi
+  __twominal_report_names
   __twominal_bind
+}
+
+# Reports what zsh runs besides the programs on PATH, whenever it changes: the options that change
+# how a line reads, then aliases, functions, builtins and suffix aliases, one per line after a
+# letter for its kind. Completion's own functions, named `_…`, are left out, and the list is cut
+# at 64 KB.
+__twominal_report_names() {
+  local -a list
+  # Read before `emulate`, which resets them.
+  [[ -o autocd ]] && list+=(oautocd)
+  [[ -o interactivecomments ]] && list+=(ointeractivecomments)
+  emulate -L zsh
+  list+=(a${^${(k)aliases}} f${^${(k)functions:#_*}} b${^${(k)builtins}} s${^${(k)saliases}})
+  list=(${list:#*[[:cntrl:]]*})
+  # Lengths in bytes from here.
+  local LC_ALL=C names=${(pj:\n:)list}
+  if (( $#names > 65536 )); then
+    names=${names[1,65536]}
+    names=${names%$'\n'*}$'\nt'
+  fi
+  [[ $names == "$__twominal_names" ]] && return 0
+  __twominal_names=$names
+  __twominal_mark N "names=$names"
 }
 
 __twominal_preexec() {

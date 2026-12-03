@@ -166,6 +166,9 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
     commandLineOff: false,
     // Numbers the requests for suggestions, so only the latest one's answer shows (SCL-12).
     suggestions: 0,
+    // Numbers the requests for highlighting, and the one whose answer shows (SCL-20).
+    highlights: 0,
+    highlightShown: 0,
     // Where the shell starts, kept for Retry.
     where: { cwd, cwdFrom },
     // The shell waits for input; until then, typing is held in `pending` (SPL-04).
@@ -766,6 +769,7 @@ function showCommandLine(tab) {
 
 function commandLineKey(tab, action) {
   if (action.edit) editCommandLine(tab, (line) => line.edit(action.edit));
+  else if (action.insert) editCommandLine(tab, (line) => line.insert(action.insert));
   else if (action.run) runCommandLine(tab);
   else if (action.key) sendLine(tab, { type: "key", key: action.key });
   else if (action.pass) {
@@ -789,7 +793,10 @@ function editCommandLine(tab, change) {
   if (scroll.active) resetScroll();
   if (tab.view.offset > 0) invoke("session_scroll", { id: tab.session, delta: 0, toBottom: true });
   showCommandLine(tab);
-  if (tab.commandLine.text !== before) requestSuggestion(tab);
+  if (tab.commandLine.text !== before) {
+    requestSuggestion(tab);
+    requestHighlight(tab);
+  }
 }
 
 /**
@@ -810,6 +817,28 @@ function requestSuggestion(tab) {
       const current = request === tab.suggestions && tab.line.seq === seq && tab.commandLine.text === text;
       if (!current || !editsCommandLine(tab)) return;
       tab.commandLine.suggest(command);
+      showCommandLine(tab);
+    })
+    .catch((error) => console.warn(error));
+}
+
+/**
+ * Asks for the highlighting of the line as it now stands (SCL-20 – SCL-23). Meanwhile the last
+ * one is drawn moved onto the new text. Answers may come out of order: one older than the one
+ * shown is dropped, but one for text that has changed since is still the newest there is, and
+ * is drawn moved on too. Only answers about this prompt count.
+ */
+function requestHighlight(tab) {
+  const { text } = tab.commandLine;
+  const { seq } = tab.line;
+  const request = ++tab.highlights;
+  if (!text.trim()) return;
+  invoke("command_line_highlight", { session: tab.session, text })
+    .then((highlight) => {
+      const current = request > tab.highlightShown && tab.line.seq === seq;
+      if (!current || !editsCommandLine(tab) || tab.commandLine.empty) return;
+      tab.highlightShown = request;
+      tab.commandLine.highlight(highlight, text);
       showCommandLine(tab);
     })
     .catch((error) => console.warn(error));

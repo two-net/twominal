@@ -165,16 +165,10 @@ pub fn list_dir_blocking(dir: &Path, max_entries: usize) -> io::Result<Listing> 
     Ok(Listing { entries, truncated })
 }
 
-/// What `path` is, following links, or `None` if it does not exist or the file system did not
-/// answer within `timeout`.
-#[cfg_attr(not(test), allow(dead_code))] // Used by path highlighting (#10).
-pub fn path_kind(path: PathBuf, timeout: Duration) -> Option<Kind> {
-    with_deadline(timeout, move || {
-        path.try_exists()
-            .unwrap_or(false)
-            .then(|| describe(&path).0)
-    })
-    .flatten()
+/// What `path` is, following links, and whether it is an executable file, or `None` if it does
+/// not exist. It has no time limit of its own: it is for work already running under one.
+pub fn path_kind(path: &Path) -> Option<(Kind, bool)> {
+    path.try_exists().unwrap_or(false).then(|| describe(path))
 }
 
 fn describe(path: &Path) -> (Kind, bool) {
@@ -276,10 +270,12 @@ mod tests {
     fn path_kinds() {
         let dir = temp_dir("kinds");
         fs::write(dir.join("file"), b"").unwrap();
-        let timeout = Duration::from_secs(5);
-        assert_eq!(path_kind(dir.clone(), timeout), Some(Kind::Dir));
-        assert_eq!(path_kind(dir.join("file"), timeout), Some(Kind::File));
-        assert_eq!(path_kind(dir.join("nope"), timeout), None);
+        fs::write(dir.join("tool"), b"").unwrap();
+        fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(path_kind(&dir), Some((Kind::Dir, false)));
+        assert_eq!(path_kind(&dir.join("file")), Some((Kind::File, false)));
+        assert_eq!(path_kind(&dir.join("tool")), Some((Kind::File, true)));
+        assert_eq!(path_kind(&dir.join("nope")), None);
     }
 
     #[test]
