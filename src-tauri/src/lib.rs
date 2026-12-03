@@ -29,6 +29,7 @@ pub fn run() {
         .manage(SettingsStore::default())
         .manage(Windows::default())
         .manage(command_line::completion::Commands::default())
+        .manage(command_line::completion::ManPages::default())
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             app.manage(StateStore::load(data.join("state.json")));
@@ -102,6 +103,7 @@ pub fn run() {
             services::open_external,
             services::shells_list,
             command_line::command_line_suggest,
+            command_line::command_line_complete,
             command_line::highlight::command_line_highlight,
             session::session_spawn,
             session::session_input,

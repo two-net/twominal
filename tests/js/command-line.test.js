@@ -59,7 +59,6 @@ test("keys edit, run, or hand the line to the shell", () => {
   // Everything else goes to the shell's own line editor, encoded as for the terminal.
   assert.deepEqual(action(key("d", { ctrl: true })), { handOff: "\x04" });
   assert.deepEqual(action(key("c", { ctrl: true })), { handOff: "\x03" });
-  assert.deepEqual(action(key("Tab")), { handOff: "\t" });
   assert.deepEqual(action(key("ArrowUp")), { handOff: "\x1b[A" });
   assert.deepEqual(keyAction(key("ArrowUp"), { appCursor: true }, { empty: false }), { handOff: "\x1bOA" });
   assert.deepEqual(action(key("b", { alt: true, code: "KeyB" })), { handOff: "\x1bb" });
@@ -67,6 +66,24 @@ test("keys edit, run, or hand the line to the shell", () => {
   // Text arrives through the input element; ⌘ belongs to the menu.
   assert.equal(action(key("x")), null);
   assert.equal(action(key("v", { cmd: true })), null);
+});
+
+test("Tab, ⌃I and ⇧Tab complete here rather than in the shell (SCL-30)", () => {
+  const action = (event) => keyAction(event, { optionAsMeta: true }, { empty: false });
+  assert.deepEqual(action(key("Tab")), { complete: 1 });
+  assert.deepEqual(action(key("i", { ctrl: true })), { complete: 1 });
+  assert.deepEqual(action(key("Tab", { shift: true })), { complete: -1 });
+  assert.deepEqual(action(key("Tab", { alt: true })), { handOff: "\x1b\t" });
+  assert.equal(action(key("Tab", { cmd: true })), null);
+});
+
+test("a completion replaces the word and leaves the cursor after it (SCL-31)", () => {
+  const line = new CommandLine("cat sr more", 6);
+  line.replace(4, 6, "src/");
+  assert.deepEqual([line.before, line.after], ["cat src/", " more"]);
+  line.replace(4, 8, "'my file.txt' ");
+  assert.equal(line.text, "cat 'my file.txt'  more");
+  assert.equal(line.cursor, 18);
 });
 
 const run = (col, text, flags = 0) => [col, text, -1, -2, flags, -1];

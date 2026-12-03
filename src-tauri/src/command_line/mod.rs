@@ -1,7 +1,8 @@
 //! The smart command line's providers (§6) that need the file system, the history or the shell:
-//! for now, autosuggestions (SCL-10 – SCL-14) and highlighting (SCL-20 – SCL-24, `highlight`).
-//! The editing itself happens in the page (`src/js/command-line.js`), which asks for a
-//! suggestion and the highlighting after each change and never waits on them (SCL-09).
+//! for now, autosuggestions (SCL-10 – SCL-14), highlighting (SCL-20 – SCL-24, `highlight`) and
+//! Tab completion (SCL-30 – SCL-36, `completion`). The editing itself happens in the page
+//! (`src/js/command-line.js`), which asks for a suggestion and the highlighting after each
+//! change, and for completions on Tab, and never waits on them (SCL-09).
 
 pub mod completion;
 pub mod highlight;
@@ -17,7 +18,7 @@ use crate::session::Sessions;
 use crate::shell::names::ShellNames;
 use crate::shell::words::Syntax;
 use crate::shell::Adapter;
-use completion::Commands;
+use completion::{Commands, Completion, ManPages, Request, Sources};
 use history::{resolve, Entry, History};
 
 /// How many history entries are weighed for one suggestion.
@@ -42,25 +43,86 @@ pub async fn command_line_suggest(
     }
     let cwd = sessions.cwd(session);
     let path_env = sessions.shell_path(session);
-    let syntax = syntax(
-        sessions.adapter(session),
-        sessions.shell_names(session).as_deref(),
-    );
+    let names = sessions.shell_names(session);
+    let syntax = syntax(sessions.adapter(session), names.as_deref());
     let (history, commands) = (history.inner().clone(), commands.inner().clone());
     tauri::async_runtime::spawn_blocking(move || {
         let home = platform::home_dir();
-        suggest(
-            &history,
-            &commands,
-            &text,
-            &syntax,
-            cwd.as_deref(),
-            path_env.as_deref(),
-            &home,
-        )
+        let shell = Shell {
+            syntax: &syntax,
+            cwd: cwd.as_deref(),
+            home: &home,
+            path_env: path_env.as_deref(),
+            names: names.as_deref(),
+        };
+        suggest(&history, &commands, &text, &shell)
     })
     .await
     .map_err(|err| err.to_string())
+}
+
+/// The completion of the word before the cursor in `text` typed at the session's prompt
+/// (SCL-30 – SCL-36). `cursor` and the offsets returned count UTF-16 code units, as the page's
+/// strings do. `None` where there is nothing to complete.
+#[tauri::command]
+pub async fn command_line_complete(
+    sessions: State<'_, Sessions>,
+    commands: State<'_, Commands>,
+    man_pages: State<'_, ManPages>,
+    session: u64,
+    text: String,
+    cursor: usize,
+) -> Result<Option<Completion>, String> {
+    let cwd = sessions.cwd(session);
+    let path_env = sessions.shell_path(session);
+    let names = sessions.shell_names(session);
+    let syntax = syntax(sessions.adapter(session), names.as_deref());
+    let (commands, man_pages) = (commands.inner().clone(), man_pages.inner().clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = platform::home_dir();
+        let utf16 = utf16_offsets(&text);
+        let request = Request {
+            line: &text,
+            cursor: byte_offset(&text, &utf16, cursor),
+            syntax: &syntax,
+            cwd: cwd.as_deref()?,
+            home: &home,
+            path_env: path_env.as_deref(),
+            names: names.as_deref(),
+        };
+        let sources = Sources {
+            commands: &commands,
+            man_pages: &man_pages,
+        };
+        let mut completion = completion::complete(&request, &sources)?;
+        completion.start = utf16[completion.start];
+        completion.end = utf16[completion.end];
+        Some(completion)
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+/// For each byte of `line`, and its end, how many UTF-16 code units come before it. The bytes
+/// inside a character map to the character's end, so a range always covers whole characters.
+pub fn utf16_offsets(line: &str) -> Vec<usize> {
+    let mut offsets = vec![0; line.len() + 1];
+    let mut units = 0;
+    for (at, c) in line.char_indices() {
+        offsets[at] = units;
+        units += c.len_utf16();
+        offsets[at + 1..at + c.len_utf8()].fill(units);
+    }
+    offsets[line.len()] = units;
+    offsets
+}
+
+/// The byte of `line` at UTF-16 offset `units`, given its `utf16_offsets`: the start of the
+/// character there, or of the next one inside a character, or the end of the line.
+fn byte_offset(line: &str, utf16: &[usize], units: usize) -> usize {
+    (0..=line.len())
+        .find(|&at| line.is_char_boundary(at) && utf16[at] >= units)
+        .unwrap_or(line.len())
 }
 
 /// How a session's shell reads a line: as its adapter does, with the options it reported. A
@@ -73,29 +135,37 @@ fn syntax(adapter: Option<Adapter>, names: Option<&ShellNames>) -> Syntax {
     syntax
 }
 
-/// The most likely whole command for `text` typed in `cwd` (SCL-10): a command from the history
-/// that starts with it, favoring those run in `cwd`, then the newest, and passing over those
-/// whose paths are gone (SCL-13). Failing that, `text` completed as `syntax` reads it. A
-/// multi-line command is suggested whole (SCL-14).
+/// How the session's shell reads a line, where it runs, and what it would run.
+pub struct Shell<'a> {
+    pub syntax: &'a Syntax,
+    pub cwd: Option<&'a Path>,
+    pub home: &'a Path,
+    pub path_env: Option<&'a str>,
+    pub names: Option<&'a ShellNames>,
+}
+
+/// The most likely whole command for `text` typed in the shell's directory (SCL-10): a command
+/// from the history that starts with it, favoring those run in that directory, then the newest,
+/// and passing over those whose paths are gone (SCL-13). Failing that, `text` completed as Tab
+/// would complete it. A multi-line command is suggested whole (SCL-14).
 pub fn suggest(
     history: &History,
     commands: &Commands,
     text: &str,
-    syntax: &Syntax,
-    cwd: Option<&Path>,
-    path_env: Option<&str>,
-    home: &Path,
+    shell: &Shell,
 ) -> Option<String> {
+    let Shell { cwd, home, .. } = *shell;
     let candidates = history.candidates(text, cwd.and_then(Path::to_str), CANDIDATES);
     if !candidates.is_empty() {
         return Some(pick(candidates, cwd, home));
     }
-    completion::complete(
+    completion::complete_line(
         text,
-        syntax,
+        shell.syntax,
         cwd?,
         home,
-        path_env,
+        shell.path_env,
+        shell.names,
         commands,
         COMPLETION_TIMEOUT,
     )
@@ -148,9 +218,15 @@ mod tests {
         fs::write(dir.join("other.txt"), b"").unwrap();
         let history = History::open(dir.join("history.jsonl"));
         let commands = Commands::default();
-        let here = Some(dir.as_path());
         let syntax = Syntax::default();
-        let suggest = |text: &str| suggest(&history, &commands, text, &syntax, here, None, &dir);
+        let shell = Shell {
+            syntax: &syntax,
+            cwd: Some(&dir),
+            home: &dir,
+            path_env: None,
+            names: None,
+        };
+        let suggest = |text: &str| suggest(&history, &commands, text, &shell);
 
         history.record("git checkout main", None);
         history.record("cat kept.txt", Some(dir.clone()));
@@ -176,5 +252,22 @@ mod tests {
         // With no history to go on, the word is completed.
         assert_eq!(suggest("cat ot").as_deref(), Some("cat other.txt"));
         assert_eq!(suggest("echo nothing"), None);
+    }
+
+    #[test]
+    fn offsets_count_utf16_code_units_both_ways() {
+        let line = "é😀a";
+        let utf16 = utf16_offsets(line);
+        assert_eq!(utf16, [0, 1, 1, 3, 3, 3, 3, 4]);
+        assert_eq!(byte_offset(line, &utf16, 0), 0);
+        assert_eq!(byte_offset(line, &utf16, 1), 2);
+        assert_eq!(
+            byte_offset(line, &utf16, 2),
+            6,
+            "inside a character: the next one"
+        );
+        assert_eq!(byte_offset(line, &utf16, 3), 6);
+        assert_eq!(byte_offset(line, &utf16, 4), 7);
+        assert_eq!(byte_offset(line, &utf16, 9), 7);
     }
 }

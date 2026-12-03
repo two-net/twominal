@@ -202,7 +202,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         motion = motion.item(item);
     }
     let motion = motion.separator().item(&smooth_cursor).build()?;
-    let mut view = SubmenuBuilder::new(app, "View")
+    let view = SubmenuBuilder::new(app, "View")
         .item(&item("zoom-in")?)
         .item(&item("zoom-out")?)
         .item(&item("zoom-reset")?)
@@ -212,13 +212,8 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .item(&motion)
         .item(&always_show_tab_bar)
         .separator()
-        .fullscreen();
-    if cfg!(debug_assertions) {
-        view = view
-            .separator()
-            .text("show-test-overlay", "Show Test Overlay");
-    }
-    let view = view.build()?;
+        .fullscreen()
+        .build()?;
 
     let mut go_to_tab = SubmenuBuilder::new(app, "Go to Tab");
     for n in 1..=9 {

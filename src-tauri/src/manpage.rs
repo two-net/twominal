@@ -1,10 +1,10 @@
-//! Option descriptions from manual pages (SI-07), for the completion menu (SCL-33).
+//! Option descriptions from manual pages (SI-07), for the completion menu (SCL-33), and the
+//! one-line description of the command a page documents.
 //!
 //! Manual pages are roff in one of two macro packages: mdoc (BSD and macOS tools) and man (GNU
 //! tools and most others). This interprets just enough of both to list each option with the
 //! first sentence of its description, and skips everything else. The page source comes from
 //! `platform::manpages`.
-#![cfg_attr(not(test), allow(dead_code))] // Used by completion (#11).
 
 /// Wrap argument placeholders (italic text, mdoc `Ar`) while rendering, so option names can be
 /// told from their arguments. They never reach the output.
@@ -32,6 +32,66 @@ pub fn parse_options(source: &str) -> Vec<OptionDoc> {
     }
     parser.finish_item();
     parser.options
+}
+
+/// What the page's command is, in a line: mdoc's `.Nd`, or what follows the dash in the NAME
+/// section of a man page (`ls \- list directory contents`).
+pub fn parse_summary(source: &str) -> Option<String> {
+    let mut in_name = false;
+    let mut name_section = String::new();
+    let mut name = String::new();
+    for line in source.lines() {
+        let Some(request) = line.strip_prefix(['.', '\'']) else {
+            if in_name {
+                name_section.push(' ');
+                name_section.push_str(&render_text(line));
+            }
+            continue;
+        };
+        let request = request.trim_start();
+        let (macro_name, args) = request.split_once([' ', '\t']).unwrap_or((request, ""));
+        match macro_name {
+            "Nd" => return tidy(&render_mdoc(&split_args(args), &name)),
+            "Nm" if name.is_empty() => {
+                if let Some(first) = split_args(args).first() {
+                    name = render_text(first);
+                }
+            }
+            "SH" | "Sh" => {
+                if in_name {
+                    break;
+                }
+                let title: Vec<_> = split_args(args)
+                    .iter()
+                    .map(|arg| render_text(arg))
+                    .collect();
+                in_name = title.join(" ").trim().eq_ignore_ascii_case("NAME");
+            }
+            _ if in_name && is_font_macro(macro_name) => {
+                name_section.push(' ');
+                name_section.push_str(&render_font_macro(macro_name, &split_args(args)));
+            }
+            _ => {}
+        }
+    }
+    let (_, what) = [" - ", " – ", " — "]
+        .iter()
+        .find_map(|dash| name_section.split_once(dash))?;
+    tidy(what)
+}
+
+/// A summary, as the completion menu shows it: one sentence, starting with a capital as option
+/// descriptions do, or `None` if there is no text. A first word with a capital of its own, such
+/// as `macOS`, is left alone.
+fn tidy(text: &str) -> Option<String> {
+    let summary = summarize(text);
+    let first = summary.split_whitespace().next()?;
+    if !first.chars().all(|c| c.is_ascii_lowercase()) {
+        return Some(summary);
+    }
+    let mut chars = summary.chars();
+    let initial = chars.next()?.to_ascii_uppercase();
+    Some(format!("{initial}{}", chars.as_str()))
 }
 
 #[derive(Default)]
@@ -830,6 +890,27 @@ Example, not an option.
     }
 
     #[test]
+    fn summaries_say_what_the_command_is() {
+        assert_eq!(parse_summary(MDOC).as_deref(), Some("Show a demo"));
+        assert_eq!(parse_summary(MAN).as_deref(), Some("Show a demo"));
+        let docbook = ".TH \"GIT\\-COMMIT\" \"1\"\n.SH \"NAME\"\ngit-commit \\- Record changes to the repository\n.SH \"SYNOPSIS\"\n";
+        assert_eq!(
+            parse_summary(docbook).as_deref(),
+            Some("Record changes to the repository")
+        );
+        let xr = ".Sh NAME\n.Nm demo\n.Nd like\n.Xr ls 1\n";
+        assert_eq!(parse_summary(xr).as_deref(), Some("Like"));
+        let brand = ".Sh NAME\n.Nm demo\n.Nd macOS tool\n";
+        assert_eq!(parse_summary(brand).as_deref(), Some("macOS tool"));
+        assert_eq!(
+            parse_summary(".SH NAME\nno dash here\n.SH SYNOPSIS\n"),
+            None
+        );
+        assert_eq!(parse_summary(".Sh NAME\n.Nm demo\n.Nd\n"), None);
+        assert_eq!(parse_summary(""), None);
+    }
+
+    #[test]
     fn tags_yield_option_names_without_arguments() {
         let tag = |text: &str| flags_from_tag(&render_text(text));
         assert_eq!(tag(r"\-? or \-\-help"), ["-?", "--help"]);
@@ -891,6 +972,7 @@ Example, not an option.
                 eprintln!("skipped: no manual page for {command}");
                 continue;
             };
+            assert!(parse_summary(&source).is_some(), "{command}: no summary");
             let options = parse_options(&source);
             let found = options
                 .iter()

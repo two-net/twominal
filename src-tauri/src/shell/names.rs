@@ -1,6 +1,7 @@
-//! What a shell would run for a command name besides the programs on its `PATH`, and the options
-//! that change how it reads a line, as its integration reports them (SCL-21). The smart command
-//! line's highlighting tells a valid command from an unknown one with them.
+//! What a shell would run for a command name besides the programs on its `PATH`, the options that
+//! change how it reads a line, and its variables, as its integration reports them. The smart
+//! command line's highlighting tells a valid command from an unknown one with them (SCL-21), and
+//! completion offers them (SCL-30).
 
 use std::collections::HashSet;
 
@@ -13,6 +14,8 @@ pub struct ShellNames {
     pub builtins: HashSet<String>,
     /// zsh's suffix aliases: the extensions of files it opens when their name is run.
     pub suffix_aliases: HashSet<String>,
+    /// The names of its variables, for completion (SCL-30).
+    pub variables: HashSet<String>,
     /// A directory's name runs as `cd` to it.
     pub autocd: bool,
     /// `#` starts a comment at the prompt.
@@ -23,9 +26,10 @@ pub struct ShellNames {
 
 impl ShellNames {
     /// Reads the list the integration scripts send: one name per line after a letter for its
-    /// kind (`a` alias, `f` function, `b` builtin, `s` suffix alias), `o` and the name of an
-    /// option that is on, and `t` when the list was cut short. Unknown lines are skipped. Lines
-    /// may end with CR LF, as the terminal's output processing turns the newlines into.
+    /// kind (`a` alias, `f` function, `b` builtin, `s` suffix alias, `v` variable), `o` and the
+    /// name of an option that is on, and `t` when the list was cut short. Unknown lines are
+    /// skipped. Lines may end with CR LF, as the terminal's output processing turns the newlines
+    /// into.
     pub fn parse(list: &str) -> Self {
         let mut names = Self::default();
         for line in list.lines() {
@@ -37,6 +41,7 @@ impl ShellNames {
                 'f' => &mut names.functions,
                 'b' => &mut names.builtins,
                 's' => &mut names.suffix_aliases,
+                'v' => &mut names.variables,
                 'o' => {
                     match name {
                         "autocd" => names.autocd = true,
@@ -65,8 +70,10 @@ mod tests {
 
     #[test]
     fn the_list_is_read_by_kind() {
-        let names = ShellNames::parse("oautocd\r\nall\r\nfgit_branch\nb.\nb[\nstxt\nxodd\n\na\nt");
+        let names =
+            ShellNames::parse("oautocd\r\nall\r\nfgit_branch\nb.\nb[\nstxt\nvHOME\nxodd\n\na\nt");
         assert!(names.aliases.contains("ll") && names.aliases.len() == 1);
+        assert!(names.variables.contains("HOME") && names.variables.len() == 1);
         assert!(names.functions.contains("git_branch"));
         assert!(names.builtins.contains(".") && names.builtins.contains("["));
         assert!(names.suffix_aliases.contains("txt"));

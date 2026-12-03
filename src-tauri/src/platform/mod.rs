@@ -11,6 +11,7 @@ pub mod keyboard;
 pub mod manpages;
 pub mod open;
 pub mod paths;
+pub mod process;
 mod shell;
 
 pub use shell::{

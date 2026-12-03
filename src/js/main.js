@@ -9,6 +9,7 @@
 import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
 import { CommandLine, keyAction } from "./command-line.js";
+import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
 import {
   chooseShellDialog,
   confirmDialog,
@@ -131,6 +132,15 @@ const findBar = new FindBar({
   },
 });
 
+const completionView = new CompletionMenuView(document, {
+  pick: (index) => {
+    const tab = tabs.active;
+    if (!tab?.completion) return;
+    tab.completion.selected = index;
+    acceptCompletion(tab);
+  },
+});
+
 let resolveFirstFrame;
 const firstFrame = new Promise((resolve) => (resolveFirstFrame = resolve));
 
@@ -169,6 +179,10 @@ function openTab({ cwd = null, cwdFrom = null } = {}) {
     // Numbers the requests for highlighting, and the one whose answer shows (SCL-20).
     highlights: 0,
     highlightShown: 0,
+    // The completion menu while it is open, and the requests for completions, numbered so only
+    // the latest one's answer counts (SCL-30 – SCL-32).
+    completion: null,
+    completions: 0,
     // Where the shell starts, kept for Retry.
     where: { cwd, cwdFrom },
     // The shell waits for input; until then, typing is held in `pending` (SPL-04).
@@ -323,7 +337,10 @@ function onSessionEvent(tab, event) {
       break;
     case "commandLine": {
       // A new prompt starts with an empty line.
-      if (event.state === "prompt" && event.seq !== tab.line.seq) tab.commandLine.clear();
+      if (event.state === "prompt" && event.seq !== tab.line.seq) {
+        closeCompletion(tab);
+        tab.commandLine.clear();
+      }
       tab.line = { state: event.state, seq: event.seq };
       lineChanged(tab);
       break;
@@ -347,6 +364,7 @@ function onSessionEvent(tab, event) {
 function showActive(previous = null) {
   const tab = tabs.active;
   if (previous && previous !== tab) {
+    closeCompletion(previous);
     previous.view.hide();
     previous.view.setLink(null);
     if (previous.session) {
@@ -421,6 +439,8 @@ async function requestCloseTab(id) {
 function closeTab(id) {
   const wasActive = tabs.activeId === id;
   const previous = tabs.active;
+  const closing = tabs.get(id);
+  if (closing) closeCompletion(closing);
   const tab = tabs.close(id);
   if (!tab) return;
   tab.view.destroy();
@@ -486,6 +506,7 @@ function refit() {
   grid = next;
   resetScroll();
   tabs.tabs.forEach(resizeSession);
+  if (tabs.active?.completion) showCompletion(tabs.active);
   overlays.layout();
   placeInput();
 }
@@ -679,9 +700,19 @@ function onKeydown(event) {
     layout: keyboardLayout,
   };
   if (editsCommandLine(tab)) {
+    const menuAction = tab.completion && menuKeyAction(event);
+    if (menuAction) {
+      event.preventDefault();
+      completionKey(tab, menuAction);
+      return;
+    }
     const action = keyAction(event, mode, tab.commandLine);
     if (!action) return;
     event.preventDefault();
+    // Typing and deleting filter the menu (SCL-32); any other key closes it, then acts.
+    if (!action.complete && !action.insert && !["backspace", "delete"].includes(action.edit)) {
+      closeCompletion(tab);
+    }
     commandLineKey(tab, action);
     return;
   }
@@ -744,7 +775,8 @@ input.addEventListener("paste", (event) => {
 // The smart command line (§4.6). While a tab's shell waits at its prompt, keys edit the command
 // here, and ↩ hands it to the shell to run as shown (SCL-04). Everywhere else, keys go to the
 // program untouched (SCL-02). Keys the command line doesn't handle yet hand the line over to the
-// shell's own line editor, as does anything going wrong (REL-04).
+// shell's own line editor, as does anything going wrong (REL-04). Tab completes the word at
+// the cursor, opening a menu when there is a choice to make (SCL-30 – SCL-36).
 
 /** Whether the smart command line is on for `tab`, by the setting and the tab (SCL-06). */
 function commandLineOn(tab) {
@@ -770,6 +802,7 @@ function showCommandLine(tab) {
 function commandLineKey(tab, action) {
   if (action.edit) editCommandLine(tab, (line) => line.edit(action.edit));
   else if (action.insert) editCommandLine(tab, (line) => line.insert(action.insert));
+  else if (action.complete) complete(tab, action.complete);
   else if (action.run) runCommandLine(tab);
   else if (action.key) sendLine(tab, { type: "key", key: action.key });
   else if (action.pass) {
@@ -796,6 +829,7 @@ function editCommandLine(tab, change) {
   if (tab.commandLine.text !== before) {
     requestSuggestion(tab);
     requestHighlight(tab);
+    if (tab.completion) requestCompletion(tab, { filtering: true });
   }
 }
 
@@ -808,14 +842,15 @@ function requestSuggestion(tab) {
   const { text } = tab.commandLine;
   const { seq } = tab.line;
   const request = ++tab.suggestions;
-  if (!text.trim()) {
+  // The menu shows the choices instead, so no suggestion shows with it.
+  if (!text.trim() || tab.completion) {
     tab.commandLine.suggest(null);
     return;
   }
   invoke("command_line_suggest", { session: tab.session, text })
     .then((command) => {
       const current = request === tab.suggestions && tab.line.seq === seq && tab.commandLine.text === text;
-      if (!current || !editsCommandLine(tab)) return;
+      if (!current || !editsCommandLine(tab) || tab.completion) return;
       tab.commandLine.suggest(command);
       showCommandLine(tab);
     })
@@ -844,6 +879,102 @@ function requestHighlight(tab) {
     .catch((error) => console.warn(error));
 }
 
+/**
+ * Tab, or ⇧Tab: with the menu open, the next or previous candidate; else the word at the cursor
+ * completed (SCL-31).
+ */
+function complete(tab, delta) {
+  if (tab.completion) completionKey(tab, { move: delta });
+  else requestCompletion(tab);
+}
+
+/**
+ * Asks for the completions of the word at the cursor. On Tab, one candidate, or the start
+ * several share, goes into the line at once, and a choice opens the menu (SCL-31). While the
+ * menu is open, the answer for the word as it now stands filters it (SCL-32); a word that moved,
+ * as when a space ends it, closes the menu. An answer counts only if the line, the cursor and
+ * the prompt are still the ones asked about.
+ */
+function requestCompletion(tab, { filtering = false } = {}) {
+  const { text, cursor } = tab.commandLine;
+  const { seq } = tab.line;
+  const request = ++tab.completions;
+  invoke("command_line_complete", { session: tab.session, text, cursor })
+    .then((completion) => {
+      const line = tab.commandLine;
+      const current =
+        request === tab.completions && tab.line.seq === seq && line.text === text && line.cursor === cursor;
+      if (!current || !editsCommandLine(tab)) return;
+      if (filtering) {
+        if (!tab.completion) return;
+        if (completion?.start !== tab.completion.start) closeCompletion(tab);
+        else {
+          tab.completion.update(completion);
+          showCompletion(tab);
+        }
+      } else if (completion?.insert != null) {
+        editCommandLine(tab, (line) => line.replace(completion.start, completion.end, completion.insert));
+      } else if (completion?.candidates.length > 1) {
+        tab.completion = new CompletionMenu(completion);
+        tab.commandLine.suggest(null);
+        showCommandLine(tab);
+        showCompletion(tab);
+      } else if (!completion?.candidates.length) {
+        // Nothing to complete it with, as a shell would say.
+        ring(tab);
+      }
+    })
+    .catch((error) => console.warn(error));
+}
+
+/** A key the open menu takes: moving through it, taking the selected candidate, or closing. */
+function completionKey(tab, action) {
+  const menu = tab.completion;
+  if (action.accept) acceptCompletion(tab);
+  else if (action.close) closeCompletion(tab);
+  else {
+    if (action.move) menu.move(action.move);
+    else menu.moveRow(action.moveRow, menuLayout(menu).columns);
+    showCompletion(tab);
+  }
+}
+
+/** Puts the selected candidate in place of the word, closing the menu. */
+function acceptCompletion(tab) {
+  const chosen = tab.completion.chosen;
+  closeCompletion(tab);
+  if (!chosen) return;
+  const end = Math.max(chosen.start, tab.commandLine.cursor);
+  editCommandLine(tab, (line) => line.replace(chosen.start, end, chosen.text));
+}
+
+/** Closes the tab's menu, if open; the suggestion may show again. */
+function closeCompletion(tab) {
+  if (!tab.completion) return;
+  tab.completion = null;
+  tab.completions++;
+  if (completionView.owner === tab) {
+    completionView.owner = null;
+    overlays.hide("completion");
+  }
+  if (editsCommandLine(tab)) requestSuggestion(tab);
+}
+
+function menuLayout(menu) {
+  return layoutMenu(menu, { cols: grid.cols, maxRows: Math.max(1, settings.completionMenuRows ?? 10) });
+}
+
+/** Draws the active tab's menu below the command line (UI-04), keeping the selection in sight. */
+function showCompletion(tab) {
+  if (tab !== tabs.active || !tab.completion) return;
+  const layout = menuLayout(tab.completion);
+  tab.completion.top = layout.top;
+  completionView.owner = tab;
+  completionView.render(tab.completion, layout);
+  // One extra row covers the menu's padding and border.
+  overlays.show("completion", completionView.element, { anchor: "below", height: layout.height + 1 });
+}
+
 /** Hands the command to the shell to run. Keys typed from now on go to the shell. */
 function runCommandLine(tab) {
   const text = tab.commandLine.text;
@@ -869,6 +1000,7 @@ function sendLine(tab, action) {
 
 /** Brings the command line, the indicators and the menu in line with the tab. */
 function lineChanged(tab) {
+  if (!editsCommandLine(tab)) closeCompletion(tab);
   showCommandLine(tab);
   tab.indicators.scl = commandLineIndicator(tab);
   if (tab === tabs.active) {
@@ -1318,7 +1450,6 @@ const runAction = createActionRouter({
   "smart-command-line-tab": () => tabs.active && setTabCommandLine(tabs.active, tabs.active.commandLineOff),
   "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, init.keymap),
   "welcome-tour": () => openDialog(tourDialog),
-  "show-test-overlay": () => toggleTestOverlay(),
 });
 
 listenHere("menu-action", (event) => {
@@ -1334,41 +1465,11 @@ listenAll("settings-changed", (event) => {
     for (const tab of tabs.tabs) if (editsCommandLine(tab) && !tab.commandLine.empty) handOff(tab, "");
   }
   settings = event.payload;
+  for (const tab of tabs.tabs) closeCompletion(tab);
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
   if (fontChanged(font, settings.font)) applyFont();
   for (const tab of tabs.tabs) lineChanged(tab);
 });
-
-// A stand-in completion menu for checking overlay placement in debug builds (UI-04).
-const TEST_ITEMS = [
-  ["checkout", "Switch branches or restore files"],
-  ["cherry-pick", "Apply the changes of existing commits"],
-  ["clean", "Remove untracked files"],
-  ["clone", "Clone a repository into a new directory"],
-  ["commit", "Record changes to the repository"],
-  ["config", "Get and set repository or global options"],
-];
-
-function toggleTestOverlay() {
-  if (overlays.has("test")) {
-    overlays.hide("test");
-    return;
-  }
-  const list = document.createElement("ul");
-  list.className = "test-overlay";
-  for (const [name, description] of TEST_ITEMS) {
-    const item = document.createElement("li");
-    const label = document.createElement("span");
-    label.textContent = name;
-    const detail = document.createElement("span");
-    detail.className = "description";
-    detail.textContent = description;
-    item.append(label, detail);
-    list.append(item);
-  }
-  // One extra row covers the menu's padding and border.
-  overlays.show("test", list, { anchor: "below", height: TEST_ITEMS.length + 1 });
-}
 
 // Start: the tabs of this window from the last quit (TERM-18), or one tab (TERM-01).
 

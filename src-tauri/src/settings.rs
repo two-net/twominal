@@ -54,6 +54,9 @@ pub struct Settings {
     /// The smart command line edits commands at the prompt (SCL-06). Turned off, new shells
     /// start without integration and every tab is a plain terminal.
     pub smart_command_line: bool,
+    /// The most rows of candidates the completion menu shows at once (SCL-36). Chosen in the
+    /// settings file (#18).
+    pub completion_menu_rows: usize,
 }
 
 impl Default for Settings {
@@ -76,6 +79,7 @@ impl Default for Settings {
             colors: ColorOverrides::default(),
             font: FontSettings::default(),
             smart_command_line: true,
+            completion_menu_rows: 10,
         }
     }
 }
@@ -499,6 +503,7 @@ mod tests {
         assert_eq!(settings["animations"], "system");
         assert_eq!(settings["smoothCursor"], false);
         assert_eq!(settings["smartCommandLine"], true);
+        assert_eq!(settings["completionMenuRows"], 10);
         let font = &settings["font"];
         assert_eq!(font["family"], "Cascadia Code");
         assert_eq!(font["size"], 13);

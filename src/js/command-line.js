@@ -160,6 +160,15 @@ export class CommandLine {
     this.cursor += clean.length;
   }
 
+  /**
+   * Puts `text`, kept as it is, in place of `start` to `end` (a completion, SCL-31), and the
+   * cursor after it.
+   */
+  replace(start, end, text) {
+    this.text = this.text.slice(0, start) + text + this.text.slice(end);
+    this.cursor = start + text.length;
+  }
+
   /** Applies one of the edits `keyAction` names. → and End at the end take the suggestion. */
   edit(name) {
     const { text, cursor } = this;
@@ -294,6 +303,8 @@ function nextBoundary(text, index) {
  * - `{ run: true }`: run the command;
  * - `{ key }`: send a key that leaves the line alone, such as ⌃L clearing the screen;
  * - `{ pass }`: send a key while the line is empty, such as ⌃D ending the shell;
+ * - `{ complete }`: complete the word at the cursor (SCL-31), or with the menu open move through
+ *   it: 1 for Tab, -1 for ⇧Tab;
  * - `{ handOff }`: give the line to the shell's own line editor, then send these bytes;
  * - null: no key for the command line. Typed text arrives through the input element instead, and
  *   ⌘ shortcuts go to the menu.
@@ -315,12 +326,14 @@ export function keyAction(event, mode, line) {
     if (edit) return { edit };
     if (key === "Enter") return { run: true };
   }
+  if (key === "Tab" && !ctrl && !alt) return { complete: shift ? -1 : 1 };
   if (alt && !ctrl && !shift && key === "ArrowRight" && line.suggestion) return { edit: "acceptWord" };
   if (alt && !ctrl && event.code === "Space") return { insert: " " };
   if (ctrl && !alt && !cmd) {
     const letter = (/^Key([A-Z])$/.exec(event.code)?.[1] ?? key).toLowerCase();
     const edit = CONTROL_EDITS[letter];
     if (edit) return { edit };
+    if (letter === "i" && !shift) return { complete: 1 };
     if (letter === "l") return { key: "\x0c" };
     if (letter === "d" && empty) return { pass: "\x04" };
   }

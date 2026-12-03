@@ -952,7 +952,7 @@ impl Worker {
                 *self.path_env.lock().unwrap() = Some(path);
             }
             WorkerMsg::Marker(Marker::Names(names)) => {
-                *self.names.lock().unwrap() = Some(Arc::new(names));
+                *self.names.lock().unwrap() = Some(Arc::from(names));
             }
             WorkerMsg::Marker(marker) => {
                 let mut tracker = self.tracker;
@@ -2465,6 +2465,16 @@ add-zle-hook-widget line-finish __unsuggest
         zsh.run("alias gs='git status'; setopt interactivecomments");
         let names = zsh.names();
         assert!(names.aliases.contains("gs") && names.comments);
+        // Completion knows its variables (SCL-30): exported ones and the user's own, not zsh's
+        // tables or the integration's.
+        assert!(names.variables.contains("HOME") && names.variables.contains("PATH"));
+        assert!(!names.variables.contains("aliases") && !names.variables.contains("list"));
+        assert!(!names
+            .variables
+            .iter()
+            .any(|name| name.starts_with("__twominal")));
+        zsh.run("TW_NEW=1");
+        assert!(zsh.names().variables.contains("TW_NEW"));
 
         // The integration hands zsh back its own settings and keeps its token from programs.
         zsh.run(
@@ -2592,6 +2602,14 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         assert!(!bash.text().contains("shopt"), "{}", bash.text());
         bash.run("alias gs='git status'");
         assert!(bash.names().aliases.contains("gs"));
+        // And its variables, for completion (SCL-30).
+        bash.run("TW_NEW=1");
+        let names = bash.names();
+        assert!(names.variables.contains("HOME") && names.variables.contains("TW_NEW"));
+        assert!(!names
+            .variables
+            .iter()
+            .any(|name| name.starts_with("__twominal")));
         bash.run("printf one > lines\nprintf two >> lines");
         assert_eq!(bash.read("lines"), "onetwo");
         bash.run("true");

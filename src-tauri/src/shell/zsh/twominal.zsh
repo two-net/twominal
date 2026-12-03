@@ -1,8 +1,8 @@
 # Twominal's shell integration for zsh, loaded from its .zshenv in interactive shells.
 #
 # It marks where prompts and commands begin and end (OSC 133, A-02), reports PATH whenever it
-# changes, for suggestions (SCL-10), and its aliases, functions and builtins, for highlighting
-# (SCL-21). It lets the smart command line hand zsh a command to run, or a line to go on editing,
+# changes, for suggestions (SCL-10), its aliases, functions and builtins, for highlighting
+# (SCL-21), and the names of its variables, for completion (SCL-30). It lets the smart command line hand zsh a command to run, or a line to go on editing,
 # exactly as shown (SCL-04). The prompt itself is never touched (SCL-05).
 # The hooks install at the first prompt, after the user's startup files.
 
@@ -38,15 +38,21 @@ __twominal_precmd() {
 
 # Reports what zsh runs besides the programs on PATH, whenever it changes: the options that change
 # how a line reads, then aliases, functions, builtins and suffix aliases, one per line after a
-# letter for its kind. Completion's own functions, named `_…`, are left out, and the list is cut
-# at 64 KB.
+# letter for its kind. Completion's own functions, named `_…`, are left out. Last come the names
+# of variables, for completion (SCL-30): exported ones and the user's own, not zsh's internal
+# tables. The list is cut at 64 KB.
 __twominal_report_names() {
   local -a list
+  local name type
   # Read before `emulate`, which resets them.
   [[ -o autocd ]] && list+=(oautocd)
   [[ -o interactivecomments ]] && list+=(ointeractivecomments)
   emulate -L zsh
   list+=(a${^${(k)aliases}} f${^${(k)functions:#_*}} b${^${(k)builtins}} s${^${(k)saliases}})
+  for name type in "${(@kv)parameters}"; do
+    [[ $type == *(local|undefined|hide)* || $name == __twominal* ]] && continue
+    [[ $type == *export* || $type != *special* ]] && list+=(v$name)
+  done
   list=(${list:#*[[:cntrl:]]*})
   # Lengths in bytes from here.
   local LC_ALL=C names=${(pj:\n:)list}

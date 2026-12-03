@@ -45,7 +45,7 @@ pub enum Marker {
     /// The shell's `PATH` changed to this.
     Path(String),
     /// The shell's aliases, functions, builtins or options changed to these.
-    Names(ShellNames),
+    Names(Box<ShellNames>),
 }
 
 /// Takes the markers that carry `token` out of a pseudo-terminal's output.
@@ -216,7 +216,7 @@ fn parse(body: &[u8], token: &str) -> Option<Marker> {
         "C" => Marker::CommandStart,
         "D" => Marker::CommandEnd { status },
         "P" => Marker::Path(path?.to_owned()),
-        "N" => Marker::Names(ShellNames::parse(names?)),
+        "N" => Marker::Names(Box::new(ShellNames::parse(names?))),
         _ => return None,
     })
 }

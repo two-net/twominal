@@ -15,6 +15,7 @@ use tauri::State;
 
 use super::completion::Commands;
 use super::history::resolve;
+use super::utf16_offsets;
 use crate::platform::{
     self,
     fs::{path_kind, with_deadline, Kind},
@@ -166,20 +167,6 @@ fn style_of(kind: TokenKind) -> Style {
         TokenKind::Option => Style::Option,
         TokenKind::Error => Style::Error,
     }
-}
-
-/// For each byte of `line`, and its end, how many UTF-16 code units come before it. The bytes
-/// inside a character map to the character's end, so a range always covers whole characters.
-fn utf16_offsets(line: &str) -> Vec<usize> {
-    let mut offsets = vec![0; line.len() + 1];
-    let mut units = 0;
-    for (at, c) in line.char_indices() {
-        offsets[at] = units;
-        units += c.len_utf16();
-        offsets[at + 1..at + c.len_utf8()].fill(units);
-    }
-    offsets[line.len()] = units;
-    offsets
 }
 
 /// The commands' styles and the arguments that name existing paths, by index into the words.

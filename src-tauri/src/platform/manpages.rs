@@ -1,39 +1,34 @@
 //! Finding and reading installed manual pages (SI-07). Parsing them is `crate::manpage`'s job.
 //!
-//! Every step has a time limit, since `man` may search slow file systems (SCL-09).
-#![cfg_attr(not(test), allow(dead_code))] // Used by completion descriptions (#11).
+//! Every step has a time limit, since `man` may search slow file systems (SCL-09). `man -w`
+//! itself takes a tenth of a second on macOS, too slow to ask about every command in a
+//! completion menu, so callers can also find pages themselves: in the directories `manpath`
+//! names, by file name (`page_name`).
 
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::time::Duration;
+
+use super::process::output_with_timeout;
+
+/// Where pages are looked for when `manpath` gives no answer.
+const DEFAULT_SEARCH_PATH: &[&str] = &["/usr/share/man", "/usr/local/share/man"];
 
 /// The source of `command`'s manual page, or `None` if there is none or finding and reading it
 /// took longer than `timeout` per step.
 ///
 /// `path_env` should be the shell's `PATH`: `man` derives its search path from it, so this is how
 /// it finds pages installed with Homebrew and the like.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn source(command: &str, path_env: Option<&OsStr>, timeout: Duration) -> Option<String> {
     let page = locate(command, path_env, timeout)?;
-    let text = read(&page, timeout).ok()?;
-    match so_target(&text) {
-        // `.so man1/other.1` includes another page; follow it once.
-        Some(target) => {
-            let root = page.parent()?.parent()?;
-            let target = root.join(target);
-            let found = [target.clone(), with_gz(&target)]
-                .into_iter()
-                .find(|path| path.is_file())?;
-            read(&found, timeout).ok()
-        }
-        None => Some(text),
-    }
+    read_page(&page, timeout).map(|(_, text)| text)
 }
 
 /// Asks `man` where the page for `command` is.
-fn locate(command: &str, path_env: Option<&OsStr>, timeout: Duration) -> Option<PathBuf> {
+pub fn locate(command: &str, path_env: Option<&OsStr>, timeout: Duration) -> Option<PathBuf> {
     // Only plain command names: nothing `man` could take as an option or a path.
     let plain = !command.is_empty()
         && !command.starts_with(['-', '.'])
@@ -57,6 +52,55 @@ fn locate(command: &str, path_env: Option<&OsStr>, timeout: Duration) -> Option<
         .to_owned();
     let path = PathBuf::from(first);
     (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+/// The directories `man` searches, in order, as `manpath` derives them from `path_env`.
+pub fn search_path(path_env: Option<&OsStr>, timeout: Duration) -> Vec<PathBuf> {
+    let mut manpath = Command::new("/usr/bin/manpath");
+    if let Some(path) = path_env {
+        manpath.env("PATH", path);
+    }
+    let found: Vec<PathBuf> = output_with_timeout(manpath, timeout)
+        .ok()
+        .and_then(|out| String::from_utf8(out).ok())
+        .map(|out| {
+            std::env::split_paths(out.trim())
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    if found.is_empty() {
+        DEFAULT_SEARCH_PATH.iter().map(PathBuf::from).collect()
+    } else {
+        found
+    }
+}
+
+/// The name a page file in section `section` documents: `ls` for `ls.1`, `ls.1.gz` or
+/// `openssl.1ssl`, or `None` for a file of another section.
+pub fn page_name<'a>(file: &'a str, section: &str) -> Option<&'a str> {
+    let file = file.strip_suffix(".gz").unwrap_or(file);
+    let (name, suffix) = file.rsplit_once('.')?;
+    (!name.is_empty() && suffix.starts_with(section)).then_some(name)
+}
+
+/// Reads a page's roff source, following a `.so` stub that includes another page once. Returns
+/// the file the text came from, and the text.
+pub fn read_page(page: &Path, timeout: Duration) -> Option<(PathBuf, String)> {
+    let text = read(page, timeout).ok()?;
+    match so_target(&text) {
+        // `.so man1/other.1` includes another page; follow it once.
+        Some(target) => {
+            let root = page.parent()?.parent()?;
+            let target = root.join(target);
+            let found = [target.clone(), with_gz(&target)]
+                .into_iter()
+                .find(|path| path.is_file())?;
+            let text = read(&found, timeout).ok()?;
+            Some((found, text))
+        }
+        None => Some((page.to_owned(), text)),
+    }
 }
 
 /// Reads a page's roff source, decompressing `.gz` pages.
@@ -86,37 +130,6 @@ fn with_gz(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".gz");
     PathBuf::from(name)
-}
-
-/// Runs `command` and returns its standard output, killing it if it outlasts `timeout`.
-fn output_with_timeout(mut command: Command, timeout: Duration) -> io::Result<Vec<u8>> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    // Read on another thread so a large output cannot fill the pipe and stall the child.
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(out) => {
-            let status = child.wait()?;
-            if status.success() {
-                out
-            } else {
-                Err(io::Error::other(format!("exited with {status}")))
-            }
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(io::ErrorKind::TimedOut.into())
-        }
-    }
 }
 
 #[cfg(test)]
@@ -172,10 +185,29 @@ mod tests {
     }
 
     #[test]
-    fn slow_commands_are_killed() {
-        let mut sleep = Command::new("/bin/sleep");
-        sleep.arg("5");
-        let err = output_with_timeout(sleep, Duration::from_millis(50)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    fn page_files_name_their_page() {
+        assert_eq!(page_name("ls.1", "1"), Some("ls"));
+        assert_eq!(page_name("less.1.gz", "1"), Some("less"));
+        assert_eq!(page_name("openssl.1ssl", "1"), Some("openssl"));
+        assert_eq!(page_name("git-commit.1", "1"), Some("git-commit"));
+        assert_eq!(page_name("bootpd.8", "1"), None);
+        assert_eq!(page_name("README", "1"), None);
+        assert_eq!(page_name(".1", "1"), None);
+    }
+
+    #[test]
+    fn search_path_lists_directories() {
+        let dirs = search_path(None, TIMEOUT);
+        assert!(!dirs.is_empty() && dirs.iter().all(|dir| dir.is_absolute()));
+    }
+
+    #[test]
+    fn so_stubs_are_followed_to_the_page_they_include() {
+        let Some(cd) = locate("cd", None, TIMEOUT) else {
+            eprintln!("skipped: no manual page for cd on this system");
+            return;
+        };
+        let (file, text) = read_page(&cd, TIMEOUT).unwrap();
+        assert!(so_target(&text).is_none(), "{file:?}");
     }
 }

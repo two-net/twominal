@@ -322,7 +322,7 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
    the Font dialog's preview. The font joins ligatures within each run (FNT-03, FNT-07) unless
    the setting is off, or the font's ligatures would move the grid (FNT-04, FNT-06). */
 .terminal,
-.test-overlay,
+.completion-menu,
 .font-preview {
   font-family: var(--term-font);
   font-size: var(--term-font-size);
@@ -330,7 +330,7 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   font-feature-settings: var(--term-font-features);
 }
 
-:root[data-ligatures="off"] :is(.terminal, .test-overlay, .font-preview) {
+:root[data-ligatures="off"] :is(.terminal, .completion-menu, .font-preview) {
   font-variant-ligatures: none;
 }
 
@@ -793,32 +793,56 @@ body.window-focused .cursor.blink {
   font-weight: 600;
 }
 
-.test-overlay {
+/* The completion menu (SCL-32): candidates in columns of the terminal's cells, each with its
+   description, below the command line (UI-04). The page lays it out in cells: `--columns`
+   columns, each `--column` cells wide and `--name` of them for the name, half a cell of padding
+   on either side and a cell between columns. */
+.completion-menu {
   position: absolute;
-  min-width: 320px;
+  width: max-content;
   max-width: 100%;
-  margin: 0;
-  padding: 4px 0;
-  list-style: none;
+  padding: 3px 0;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--chrome);
+  color: var(--term-fg);
   box-shadow: 0 8px 24px var(--shadow);
+  overflow: hidden;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.completion-row {
+  display: grid;
+  grid-template-columns: repeat(var(--columns), calc((var(--column) + 1) * var(--cell-w)));
+  column-gap: var(--cell-w);
+}
+
+.completion-item,
+.completion-note {
+  display: flex;
+  gap: calc(2 * var(--cell-w));
+  padding: 0 calc(var(--cell-w) / 2);
+  white-space: pre;
   overflow: hidden;
 }
 
-.test-overlay li {
-  display: flex;
-  justify-content: space-between;
-  gap: 24px;
-  padding: 0 10px;
-}
-
-.test-overlay li:first-child {
+.completion-item[aria-selected="true"] {
   background: var(--selection);
 }
 
-.test-overlay .description {
+.completion-name {
+  flex: none;
+  width: calc(var(--name) * var(--cell-w));
+}
+
+.completion-item.kind-directory .completion-name {
+  font-weight: 600;
+}
+
+.completion-description,
+.completion-note {
   color: var(--muted);
 }
 
