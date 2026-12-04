@@ -7,7 +7,9 @@
 //! Twominal's own `P;path=<PATH>` reports the shell's command search path whenever it changes,
 //! for the smart command line's suggestions (SCL-10). The app's own `PATH` is no guide to it.
 //! `N;names=<list>` likewise reports its aliases, functions, builtins and a few options, for
-//! highlighting (SCL-21).
+//! highlighting (SCL-21). `E;editor=<command>` reports the editor its `VISUAL` or `EDITOR` names,
+//! for ⌥E (SI-08, SCL-63), and `R` that its line editor took back the line after a program ran
+//! at the prompt (SCL-63, SCL-64).
 //!
 //! Each carries the session's token (`tw=<token>`), which only the session's own shell knows: it
 //! is never exported to programs. This filter, between the pseudo-terminal and the parser, takes
@@ -46,6 +48,10 @@ pub enum Marker {
     Path(String),
     /// The shell's aliases, functions, builtins or options changed to these.
     Names(Box<ShellNames>),
+    /// The editor the shell's `VISUAL`, else its `EDITOR`, names changed to this.
+    Editor(String),
+    /// A program run at the prompt finished, and the line editor took back the line.
+    Resumed,
 }
 
 /// Takes the markers that carry `token` out of a pseudo-terminal's output.
@@ -177,22 +183,18 @@ impl MarkerFilter {
 /// Reads a marker's body, e.g. `D;0;tw=…` or `B;tw=…;pending=3`, if it carries `token`.
 fn parse(body: &[u8], token: &str) -> Option<Marker> {
     let body = std::str::from_utf8(body).ok()?;
-    // `path` or `names` comes last and takes the rest, since `PATH` and names may hold `;`.
-    let last = [";path=", ";names="]
+    // `path`, `names` or `editor` comes last and takes the rest, since each may hold `;`.
+    let last = [";path=", ";names=", ";editor="]
         .into_iter()
         .filter_map(|key| body.find(key).map(|at| (at, key)))
         .min();
-    let (body, path, names) = match last {
-        Some((at, key)) => {
-            let value = &body[at + key.len()..];
-            let body = &body[..at];
-            if key == ";path=" {
-                (body, Some(value), None)
-            } else {
-                (body, None, Some(value))
-            }
-        }
-        None => (body, None, None),
+    let (body, last) = match last {
+        Some((at, key)) => (&body[..at], Some((key, &body[at + key.len()..]))),
+        None => (body, None),
+    };
+    let value = |wanted: &str| {
+        last.filter(|(key, _)| *key == wanted)
+            .map(|(_, value)| value)
     };
     let mut parts = body.split(';');
     let kind = parts.next()?;
@@ -215,8 +217,10 @@ fn parse(body: &[u8], token: &str) -> Option<Marker> {
         "B" => Marker::InputStart { pending },
         "C" => Marker::CommandStart,
         "D" => Marker::CommandEnd { status },
-        "P" => Marker::Path(path?.to_owned()),
-        "N" => Marker::Names(Box::new(ShellNames::parse(names?))),
+        "P" => Marker::Path(value(";path=")?.to_owned()),
+        "N" => Marker::Names(Box::new(ShellNames::parse(value(";names=")?))),
+        "E" => Marker::Editor(value(";editor=")?.to_owned()),
+        "R" => Marker::Resumed,
         _ => return None,
     })
 }
@@ -345,6 +349,30 @@ mod tests {
             foreign.len()
         );
         assert!(markers.is_empty());
+    }
+
+    #[test]
+    fn the_shells_editor_and_its_line_taken_back_are_reported() {
+        let mut filter = MarkerFilter::new("tok");
+        let (out, markers) = run(
+            &mut filter,
+            &[b"\x1b]133;E;tw=tok;editor=code --wait;x\x07\x1b]133;E;tw=tok;editor=\x07% \x1b]133;R;tw=tok\x07"],
+        );
+        assert_eq!(out, b"% ");
+        assert_eq!(
+            markers,
+            [
+                Marker::Editor("code --wait;x".into()),
+                Marker::Editor(String::new()),
+                Marker::Resumed,
+            ]
+        );
+        // Not ours without the token; an editor marker needs its value.
+        for foreign in [&b"\x1b]133;R;tw=abc\x07"[..], b"\x1b]133;E;tw=tok\x07"] {
+            let (out, markers) = run(&mut MarkerFilter::new("tok"), &[foreign]);
+            assert_eq!(out, foreign);
+            assert!(markers.is_empty());
+        }
     }
 
     #[test]

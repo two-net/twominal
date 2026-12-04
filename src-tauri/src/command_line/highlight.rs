@@ -198,6 +198,8 @@ fn judge(line: &str, words: &[Word], context: &Context) -> Judged {
         paths: Vec::new(),
     };
     let names = context.names;
+    // A lone directory path with a `/` runs as `cd` to it (SCL-67), however the shell is set.
+    let alone = words.len() == 1 && line.trim() == &line[words[0].start..words[0].end];
     let mut lookups: Vec<(usize, Lookup)> = Vec::new();
     for (index, word) in words.iter().enumerate() {
         let text = word.text.as_str();
@@ -269,8 +271,10 @@ fn judge(line: &str, words: &[Word], context: &Context) -> Judged {
                     Lookup::Command { name, path } => {
                         let kind = path.as_deref().and_then(path_kind);
                         if name.contains('/') {
-                            path.as_ref()
-                                .map(|_| kind == Some((Kind::File, true)) || autocd && is_dir(kind))
+                            path.as_ref().map(|_| {
+                                kind == Some((Kind::File, true))
+                                    || (autocd || alone) && is_dir(kind)
+                            })
                         } else if path_env.as_deref().is_some_and(|p| commands.find(p, &name))
                             || autocd && is_dir(kind)
                         {
@@ -437,6 +441,11 @@ mod tests {
             Some(Style::Command)
         );
         assert_eq!(fixture.style_of("f() { :; }; f", "f"), Some(Style::Command));
+        // A lone directory path runs as `cd` to it (SCL-67); with more, only with `autocd`.
+        assert_eq!(fixture.style_of("src/", "src/"), Some(Style::Command));
+        assert_eq!(fixture.style_of(" ./src ", "./src"), Some(Style::Command));
+        assert_eq!(fixture.style_of("src/ x", "src/"), Some(Style::Unknown));
+        assert_eq!(fixture.style_of("nope/", "nope/"), Some(Style::Unknown));
         // Words the shell reads specially are never called unknown.
         for line in [
             "%1",

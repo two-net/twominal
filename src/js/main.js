@@ -9,7 +9,7 @@
 import { mayExpand } from "./abbreviations.js";
 import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
-import { CommandLine, keyAction } from "./command-line.js";
+import { CommandLine, indexAtCell, keyAction } from "./command-line.js";
 import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
 import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
 import {
@@ -34,6 +34,7 @@ import {
   zoomedFontSize,
 } from "./fonts.js";
 import { Indicators } from "./indicators.js";
+import { InfoPanelView, layoutPanel, listingPanel, notePanel } from "./info-panel.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
 import { encodeKey, holdInput, optionIsMeta } from "./keys.js";
 import { MOTION, motionLevel, watchVisibility } from "./motion.js";
@@ -154,6 +155,12 @@ const historyView = new HistorySearchView(document, {
   },
 });
 
+const infoView = new InfoPanelView(document, {
+  close: () => {
+    if (tabs.active) closeInfo(tabs.active);
+  },
+});
+
 let resolveFirstFrame;
 const firstFrame = new Promise((resolve) => (resolveFirstFrame = resolve));
 
@@ -204,6 +211,15 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
     walk: null,
     search: null,
     searches: 0,
+    // A note or listing under the line (SCL-64, SCL-65), and the requests for one, numbered so
+    // an answer shows only while nothing has happened since.
+    info: null,
+    infos: 0,
+    // ↩ waiting to hear whether the command ran or goes on to a new line (SCL-61), with the
+    // input that came meanwhile, held to act on after.
+    entering: null,
+    // What to do once a program run at the prompt, such as the editor, gives the line back.
+    resumed: null,
     // Where the shell starts, kept for Retry.
     where: { cwd, cwdFrom },
     // The shell waits for input; until then, typing is held in `pending` (SPL-04).
@@ -362,11 +378,19 @@ function onSessionEvent(tab, event) {
       if (event.state === "prompt" && event.seq !== tab.line.seq) {
         closeCompletion(tab);
         closeSearch(tab);
+        closeInfo(tab);
         tab.walk = null;
+        tab.resumed = null;
         tab.commandLine.clear();
       }
       tab.line = { state: event.state, seq: event.seq };
       lineChanged(tab);
+      // The same line, back from a program run beside it (SCL-63).
+      const resumed = tab.resumed;
+      if (resumed?.seq === tab.line.seq && editsCommandLine(tab)) {
+        tab.resumed = null;
+        resumed.then();
+      }
       break;
     }
     case "exited":
@@ -390,6 +414,7 @@ function showActive(previous = null) {
   if (previous && previous !== tab) {
     closeCompletion(previous);
     closeSearch(previous);
+    closeInfo(previous);
     previous.view.hide();
     previous.view.setLink(null);
     if (previous.session) {
@@ -539,6 +564,7 @@ function refit() {
   tabs.tabs.forEach(resizeSession);
   if (tabs.active?.completion) showCompletion(tabs.active);
   if (tabs.active?.search) showSearch(tabs.active);
+  if (tabs.active?.info) renderInfo(tabs.active);
   overlays.layout();
   placeInput();
 }
@@ -711,10 +737,13 @@ function placeInput() {
 
 /** Sends typing to the active tab's shell, or holds it until the shell is ready (SPL-04). */
 function send(data) {
-  const tab = tabs.active;
+  sendTo(tabs.active, data);
+}
+
+function sendTo(tab, data) {
   if (!tab || tab.exited || tab.failed || !data) return;
   // Typing returns the view to the bottom, on a whole line.
-  if (scroll.active) resetScroll();
+  if (tab === tabs.active && scroll.active) resetScroll();
   if (tab.ready && tab.session) invoke("session_input", { id: tab.session, data });
   else holdInput(tab.pending, { text: data });
 }
@@ -743,23 +772,34 @@ function onKeydown(event) {
     optionAsMeta,
     layout: keyboardLayout,
   };
+  // Any key but a modifier closes a note or listing under the line, then acts.
+  if (tab && !MODIFIER_KEYS.has(event.key)) closeInfo(tab);
+  const taken = tab?.entering ? holdKey(tab, event, mode) : keyDown(tab, event, mode);
+  if (taken) event.preventDefault();
+}
+
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn"]);
+
+/**
+ * What `key`, a keydown or what it held, does in `tab` with `mode`: edits the command line while
+ * it edits, else goes to the shell. Whether anything took it; a key nothing takes types text,
+ * through the input element.
+ */
+function keyDown(tab, key, mode) {
   if (editsCommandLine(tab)) {
-    const menuAction = tab.completion && menuKeyAction(event);
+    const menuAction = tab.completion && menuKeyAction(key);
     if (menuAction) {
-      event.preventDefault();
       completionKey(tab, menuAction);
-      return;
+      return true;
     }
-    const searchAction = tab.search && searchKeyAction(event);
+    const searchAction = tab.search && searchKeyAction(key);
     if (searchAction) {
-      event.preventDefault();
       searchKey(tab, searchAction);
-      return;
+      return true;
     }
     const line = tab.commandLine;
-    const action = keyAction(event, mode, { empty: line.empty, suggestion: line.suggestion, walking: walking(tab) });
-    if (!action) return;
-    event.preventDefault();
+    const action = keyAction(key, mode, { empty: line.empty, suggestion: line.suggestion, walking: walking(tab) });
+    if (!action) return false;
     // Typing and deleting filter the menu and history search (SCL-32, SCL-42); any other key
     // closes them, then acts.
     const filters = Boolean(action.insert) || ["backspace", "delete"].includes(action.edit);
@@ -768,12 +808,45 @@ function onKeydown(event) {
     // Any key but ↑, ↓ and Esc ends a walk through the history, keeping what it found (SCL-41).
     if (!action.step && !action.cancel) endWalk(tab);
     commandLineKey(tab, action);
-    return;
+    return true;
   }
-  const bytes = encodeKey(event, mode);
-  if (bytes === null) return;
-  event.preventDefault();
-  send(bytes);
+  const bytes = encodeKey(key, mode);
+  if (bytes === null) return false;
+  sendTo(tab, bytes);
+  return true;
+}
+
+/**
+ * Holds a key pressed while ↩ waits to hear what became of the command, to act on once it has
+ * (SCL-61). Whether the line or the shell takes such a key; one neither takes types its text
+ * through the input element, which holds it too.
+ */
+function holdKey(tab, event, mode) {
+  const line = tab.commandLine;
+  const context = { empty: line.empty, suggestion: line.suggestion, walking: false };
+  const taken = keyAction(event, mode, context) !== null || encodeKey(event, mode) !== null;
+  if (taken) {
+    const { key, code, ctrlKey, altKey, shiftKey, metaKey } = event;
+    tab.entering.held.push({ key: { key, code, ctrlKey, altKey, shiftKey, metaKey }, mode });
+  }
+  return taken;
+}
+
+/** Acts on what came while ↩ waited, in order, as if it came now. */
+function replay(tab, held) {
+  for (const [i, item] of held.entries()) {
+    // A ↩ among it waits in turn, and holds the rest.
+    if (tab.entering) {
+      tab.entering.held.push(...held.slice(i));
+      return;
+    }
+    if ("paste" in item) pasteText(tab, item.paste);
+    else if ("text" in item) typeText(tab, item.text);
+    else if (!keyDown(tab, item.key, item.mode)) {
+      // A key the line took as text, such as Space, goes to the shell as that text.
+      typeText(tab, keyAction(item.key, item.mode, { empty: true })?.insert);
+    }
+  }
 }
 
 input.addEventListener("keyup", (event) => {
@@ -809,36 +882,48 @@ function cancelComposition() {
 function flushInput() {
   const text = input.value;
   input.value = "";
-  const tab = tabs.active;
-  if (text && editsCommandLine(tab)) {
+  typeText(tabs.active, text);
+}
+
+/** Text typed in `tab`: into its command line while it edits, else to the shell. */
+function typeText(tab, text) {
+  if (!tab || !text) return;
+  if (tab.entering) holdInput(tab.entering.held, { text });
+  else if (editsCommandLine(tab)) {
     endWalk(tab);
     editCommandLine(tab, (line) => line.insert(text));
-  } else send(text);
+  } else sendTo(tab, text);
 }
 
 input.addEventListener("paste", (event) => {
   event.preventDefault();
   splash?.dismiss();
-  const text = event.clipboardData?.getData("text/plain");
-  const tab = tabs.active;
+  pasteText(tabs.active, event.clipboardData?.getData("text/plain"));
+});
+
+function pasteText(tab, text) {
   if (!text || !tab || tab.exited || tab.failed) return;
+  closeInfo(tab);
   // At the prompt, a paste lands in the command line to be looked over, never run (SEC-04). It
   // expands no abbreviation, and undo takes it back whole.
-  if (editsCommandLine(tab)) {
+  if (tab.entering) tab.entering.held.push({ paste: text });
+  else if (editsCommandLine(tab)) {
     endWalk(tab);
     editCommandLine(tab, (line) => line.insert(text, { paste: true }));
   } else if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
   else holdInput(tab.pending, { paste: text });
-});
+}
 
 // The smart command line (§4.6). While a tab's shell waits at its prompt, keys edit the command
 // here, and ↩ hands it to the shell to run as shown (SCL-04). Everywhere else, keys go to the
-// program untouched (SCL-02). Keys the command line doesn't handle yet hand the line over to the
-// shell's own line editor, as does anything going wrong (REL-04). Tab completes the word at
-// the cursor, opening a menu when there is a choice to make (SCL-30 – SCL-36). ↑, ↓ and ⌃R go
-// through the history (SCL-41, SCL-42). Space, or a completion that ends a word, expands the
-// abbreviation before it, and ↩ the one at the cursor (SCL-50). Keys typed before the shell is
-// ready go to its own line editor as they are, and expand nothing.
+// program untouched (SCL-02). Keys the command line doesn't handle hand the line over to the
+// shell's own line editor, as does anything going wrong (REL-04). It edits as line editors do,
+// with a click placing the cursor (SCL-60), and ↩ on an unfinished command starts a new line of
+// it (SCL-61). Tab completes the word at the cursor, opening a menu when there is a choice to
+// make (SCL-30 – SCL-36). ↑, ↓ and ⌃R go through the history (SCL-41, SCL-42). Space, ⌥↩, or a
+// completion that ends a word, expands the abbreviation before it, and ↩ the one at the cursor
+// (SCL-50). Keys typed before the shell is ready go to its own line editor as they are, and
+// expand nothing.
 
 /** Whether the smart command line is on for `tab`, by the setting and the tab (SCL-06). */
 function commandLineOn(tab) {
@@ -862,8 +947,11 @@ function showCommandLine(tab) {
 }
 
 function commandLineKey(tab, action) {
-  if (action.edit) editCommandLine(tab, (line) => line.edit(action.edit));
-  else if (action.insert) {
+  if (action.edit) {
+    editCommandLine(tab, (line) => line.edit(action.edit));
+    // ⌥↩ ends the word before it, as Space does.
+    if (action.edit === "newline") expandBefore(tab, tab.commandLine.cursor - 1);
+  } else if (action.insert) {
     editCommandLine(tab, (line) => line.insert(action.insert));
     // Typed into history search, the line is the query: nothing expands there.
     if (action.expand && !tab.search) expandBefore(tab, tab.commandLine.cursor - 1);
@@ -876,10 +964,16 @@ function commandLineKey(tab, action) {
   else if (action.key) sendLine(tab, { type: "key", key: action.key });
   else if (action.pass) {
     tab.line = { ...tab.line, state: "native" };
-    send(action.pass);
+    sendTo(tab, action.pass);
     lineChanged(tab);
   }
   else if (action.handOff) handOff(tab, action.handOff);
+  else if (action.sudo) toggleSudo(tab);
+  else if (action.editor) editInEditor(tab);
+  else if (action.manual) openManual(tab);
+  else if (action.describe) describeCommand(tab);
+  else if (action.list) listDirectory(tab);
+  else if (action.dir) stepDirectory(tab, action.dir);
 }
 
 function editCommandLine(tab, change) {
@@ -1286,21 +1380,42 @@ function expandBefore(tab, end) {
 }
 
 /**
- * Hands the command to the shell to run, with the abbreviation at the cursor expanded on the way,
- * and any a Space asked about whose answer hasn't come (SCL-50, SCL-51). The shell shows the
- * command in full as it runs it, and the history keeps it so. Keys typed from now on go to the
- * shell, after it: like typing, the command isn't waited for.
+ * ↩: hands the command to the shell to run, with the abbreviation at the cursor expanded on the
+ * way, and any a Space asked about whose answer hasn't come (SCL-50, SCL-51), unless `expand` is
+ * false. The shell shows the command in full as it runs it, and the history keeps it so. An
+ * unfinished command, which the shell would ask to go on with, starts a new line of it instead
+ * (SCL-61). Only the shell's syntax can tell, so the backend says, at once; keys typed meanwhile
+ * are held, and act after, going to the shell when the command ran.
  */
-function runCommandLine(tab) {
+function runCommandLine(tab, { expand = true } = {}) {
   const line = tab.commandLine;
   const { text } = line;
-  const expand = [line.cursor, ...line.pendingEnds];
-  tab.walk = null;
-  line.clear();
-  tab.line = { ...tab.line, state: "busy" };
+  const { seq } = tab.line;
+  const ends = expand ? [line.cursor, ...line.pendingEnds] : [];
+  const entering = { held: [] };
+  tab.entering = entering;
   if (scroll.active) resetScroll();
-  invoke("command_line_run", { session: tab.session, text, expand }).catch((error) => console.warn(error));
-  lineChanged(tab);
+  invoke("command_line_run", { session: tab.session, text, expand: ends })
+    .then((entered) => {
+      if (tab.entering !== entering) return;
+      tab.entering = null;
+      if (entered === "newline") {
+        if (tab.line.seq === seq && editsCommandLine(tab)) commandLineKey(tab, { edit: "newline" });
+      } else if (tab.line.seq === seq) {
+        tab.walk = null;
+        line.clear();
+        if (tab.line.state === "prompt") tab.line = { ...tab.line, state: "busy" };
+        lineChanged(tab);
+      }
+      replay(tab, entering.held);
+    })
+    .catch((error) => {
+      console.warn("The command didn’t reach the shell; its own line editor takes it.", error);
+      if (tab.entering !== entering) return;
+      tab.entering = null;
+      if (tab.line.seq === seq && editsCommandLine(tab)) handOff(tab, "\r");
+      replay(tab, entering.held);
+    });
 }
 
 /**
@@ -1309,7 +1424,7 @@ function runCommandLine(tab) {
  * undo is one for the whole page, and could bring back keys typed through the input element.
  */
 function undo(tab, redo = false) {
-  if (document.querySelector("dialog[open]") || findBar.hasFocus() || !editsCommandLine(tab)) return;
+  if (document.querySelector("dialog[open]") || findBar.hasFocus() || !editsCommandLine(tab) || tab.entering) return;
   closeCompletion(tab);
   endWalk(tab);
   editCommandLine(tab, (line) => (redo ? line.redo() : line.undo()));
@@ -1330,11 +1445,170 @@ function sendLine(tab, action) {
   invoke("session_command_line", { id: tab.session, action }).catch((error) => console.warn(error));
 }
 
+// Shortcuts beside the line (SCL-62 – SCL-66). ⌥S puts `sudo` before the command. ⌥E and ⌥H run
+// the editor and `man` at the shell's prompt, in the terminal, after which the shell gives the
+// same line back. ⌥W and ⌥L show what they find under the line, which stays as it is. ⌥← and ⌥→
+// on an empty line go back and forth through the directories the prompt was in. An answer counts
+// only at the same prompt, and only while nothing has happened since.
+
+/** A request that counts while `tab` is at the same prompt and nothing has happened since. */
+function asking(tab) {
+  const request = ++tab.infos;
+  const { seq } = tab.line;
+  return () => request === tab.infos && tab.line.seq === seq && editsCommandLine(tab);
+}
+
+/** ⌥S: `sudo` before the command, or taken away; on an empty line, before the last one run. */
+function toggleSudo(tab) {
+  if (!tab.commandLine.empty) {
+    editCommandLine(tab, (line) => line.toggleSudo());
+    return;
+  }
+  const current = asking(tab);
+  invoke("command_line_history_step", { query: "", before: null })
+    .then((step) => {
+      if (!current() || !tab.commandLine.empty) return;
+      if (step) editCommandLine(tab, (line) => line.toggleSudo(step.cmd));
+      else ring(tab);
+    })
+    .catch((error) => console.warn(error));
+}
+
+/**
+ * ⌥E: the command in the editor the shell's `VISUAL` or `EDITOR` names, run at its prompt. What
+ * the editor leaves takes the line's place, as a step undo takes back, and doesn't run (SCL-63).
+ */
+function editInEditor(tab) {
+  const { seq } = tab.line;
+  invoke("command_line_edit", { session: tab.session, text: tab.commandLine.text })
+    .then((edited) => {
+      if (edited == null) return;
+      whenBack(tab, seq, () => {
+        if (edited !== tab.commandLine.text) editCommandLine(tab, (line) => line.replace(0, line.text.length, edited));
+      });
+    })
+    .catch((error) => whenBack(tab, seq, () => showInfo(tab, notePanel("The editor didn’t run:", String(error)))));
+}
+
+/** Runs `then` once `tab` edits its line at prompt `seq` again: now, or when a program run beside it ends. */
+function whenBack(tab, seq, then) {
+  if (tab.line.seq !== seq) return;
+  if (editsCommandLine(tab)) then();
+  else tab.resumed = { seq, then };
+}
+
+/** ⌥H or F1: the manual page of the command at the cursor, shown by `man` (SCL-64). */
+function openManual(tab) {
+  const current = asking(tab);
+  const { text, cursor } = tab.commandLine;
+  invoke("command_line_manual", { session: tab.session, text, cursor })
+    .then((manual) => {
+      if (!current()) return;
+      if (manual.type === "notFound") showInfo(tab, notePanel(manual.name, "has no manual page"));
+      else if (manual.type === "noCommand") ring(tab);
+    })
+    .catch((error) => console.warn(error));
+}
+
+/** ⌥W: what the command at the cursor is, in a line under it (SCL-64). */
+function describeCommand(tab) {
+  const current = asking(tab);
+  const { text, cursor } = tab.commandLine;
+  invoke("command_line_describe", { session: tab.session, text, cursor })
+    .then((found) => {
+      if (!current()) return;
+      if (found) showInfo(tab, notePanel(found.name, found.description ?? "has no description"));
+      else ring(tab);
+    })
+    .catch((error) => console.warn(error));
+}
+
+/** ⌥L: what the directory at the cursor holds, or the shell's own, under the line (SCL-65). */
+function listDirectory(tab) {
+  const current = asking(tab);
+  const { text, cursor } = tab.commandLine;
+  invoke("command_line_list", { session: tab.session, text, cursor })
+    .then((listing) => {
+      if (current()) showInfo(tab, listingPanel(listing));
+    })
+    .catch((error) => {
+      if (current()) showInfo(tab, notePanel(String(error)));
+    });
+}
+
+/**
+ * ⌥← (-1) or ⌥→ (1) on an empty line: `cd` to the directory before or after this one among those
+ * the prompt was in, shown on the line and run as typed (SCL-66).
+ */
+function stepDirectory(tab, delta) {
+  const current = asking(tab);
+  invoke("command_line_directory", { session: tab.session, back: delta < 0 })
+    .then((command) => {
+      if (!current() || !tab.commandLine.empty) return;
+      if (!command) {
+        ring(tab);
+        return;
+      }
+      editCommandLine(tab, (line) => line.insert(command));
+      runCommandLine(tab, { expand: false });
+    })
+    .catch((error) => console.warn(error));
+}
+
+/** Shows `panel` under the tab's line (UI-04), where the menu and history search go. */
+function showInfo(tab, panel) {
+  closeCompletion(tab);
+  closeSearch(tab);
+  tab.info = panel;
+  renderInfo(tab);
+}
+
+function renderInfo(tab) {
+  if (tab !== tabs.active || !tab.info) return;
+  const maxRows = Math.max(1, settings.completionMenuRows ?? 10);
+  const layout = layoutPanel(tab.info, { cols: grid.cols, maxRows });
+  infoView.owner = tab;
+  infoView.render(layout);
+  // One extra row covers the panel's padding and border.
+  overlays.show("info", infoView.element, { anchor: "below", height: layout.height + 1 });
+}
+
+/** Closes the tab's note or listing, if open; an answer still to come won't show. */
+function closeInfo(tab) {
+  tab.infos++;
+  if (!tab.info) return;
+  tab.info = null;
+  if (infoView.owner === tab) {
+    infoView.owner = null;
+    overlays.hide("info");
+  }
+}
+
+/**
+ * A click on the command line's rows puts its cursor at the nearest place between characters
+ * (SCL-60), as a move: before the text, at its start; past it, or on a row of the suggestion
+ * only, at its end. Whether it did; elsewhere, a click selects.
+ */
+function placeCursor(tab, at) {
+  const layout = tab.view.lineLayout;
+  if (!editsCommandLine(tab) || tab.entering || !layout || tab.view.offset > 0) return false;
+  const rows = Math.max(layout.height, layout.rows.length);
+  if (at.row < layout.row || at.row >= layout.row + rows) return false;
+  const index = indexAtCell(tab.commandLine.text, layout.col, tab.view.cols, at.row - layout.row, at.col, at.right);
+  closeCompletion(tab);
+  closeSearch(tab);
+  endWalk(tab);
+  invoke("session_select_clear", { id: tab.session }).catch((error) => console.warn(error));
+  editCommandLine(tab, (line) => line.moveTo(index));
+  return true;
+}
+
 /** Brings the command line, the indicators and the menu in line with the tab. */
 function lineChanged(tab) {
   if (!editsCommandLine(tab)) {
     closeCompletion(tab);
     closeSearch(tab);
+    closeInfo(tab);
     tab.walk = null;
   }
   showCommandLine(tab);
@@ -1457,6 +1731,7 @@ area.addEventListener("mousedown", (event) => {
   if (!tab?.session) return;
   event.preventDefault();
   input.focus();
+  closeInfo(tab);
   const at = cellFromPoint(event.clientX, event.clientY);
 
   if (event.metaKey) {
@@ -1472,6 +1747,7 @@ area.addEventListener("mousedown", (event) => {
     return;
   }
   if (event.button !== 0) return;
+  if (event.detail === 1 && !event.shiftKey && !event.altKey && placeCursor(tab, at)) return;
   const id = tab.session;
   if (event.shiftKey && !tracking && event.detail === 1) {
     invoke("session_select_extend", { id, row: at.row, col: at.col, right: at.right });

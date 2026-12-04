@@ -34,6 +34,16 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// The app's own directory for temporary files in `temp`, `twominal-<pid>`, readable by the user
+/// only (SEC-02): for the command line ⌥E edits (SCL-63), and the programs bash runs at its
+/// prompt.
+pub fn private_temp_dir(temp: &Path) -> io::Result<PathBuf> {
+    let dir = temp.join(format!("twominal-{}", std::process::id()));
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
 /// Runs `work` on its own thread and gives up waiting after `timeout`. A thread stuck on a slow
 /// file system is left to finish on its own; while too many are stuck, lookups fail at once
 /// rather than start more (SCL-09).

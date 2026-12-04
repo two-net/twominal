@@ -49,6 +49,19 @@ test("the shortcuts sheet groups bound shortcuts and collapses default tab numbe
   ]);
 });
 
+test("the command line's own keys are listed with their keys as written", () => {
+  const [group] = sheetGroups([
+    binding("yank", "Yank", "Smart command line", "⌃Y"),
+    binding("undo", "Undo", "Smart command line", "⌘Z"),
+    binding("delete-word", "Delete Previous Word", "Smart command line", "⌃W or ⌥⌫"),
+  ]);
+  assert.deepEqual(group.rows, [
+    { label: "Yank", keys: "⌃Y" },
+    { label: "Undo", keys: "⌘Z" },
+    { label: "Delete Previous Word", keys: "⌃W or ⌥⌫" },
+  ]);
+});
+
 test("rebound tab numbers are listed one by one", () => {
   const [group] = sheetGroups(selectTabs((n) => `⌃${n}`));
   assert.equal(group.rows.length, 9);

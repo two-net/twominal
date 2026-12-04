@@ -42,6 +42,9 @@ pub struct PromptTracker {
     /// Typing reached the terminal while a program read it line by line, without ending the
     /// line: the shell may find it waiting at its next prompt.
     typeahead: bool,
+    /// A program runs at the prompt for the smart command line, which takes back the same line
+    /// when the shell says it finished (SCL-63, SCL-64).
+    paused: bool,
 }
 
 impl PromptTracker {
@@ -61,6 +64,7 @@ impl PromptTracker {
             confirmed: false,
             fresh: false,
             typeahead: false,
+            paused: false,
         }
     }
 
@@ -82,6 +86,7 @@ impl PromptTracker {
         match marker {
             Marker::PromptStart => {
                 self.fresh = true;
+                self.paused = false;
                 if matches!(self.state, State::Starting | State::Unavailable) {
                     self.state = State::Busy;
                 }
@@ -105,8 +110,20 @@ impl PromptTracker {
                     self.state = State::Busy;
                 }
             }
+            // The same prompt, and the same line, once more; or, with text typed ahead, the
+            // shell's own line.
+            Marker::Resumed => {
+                if std::mem::take(&mut self.paused) && self.state == State::Busy {
+                    let typed_ahead = std::mem::take(&mut self.typeahead);
+                    self.state = if typed_ahead || !shell_in_front() {
+                        State::Native
+                    } else {
+                        State::Prompt
+                    };
+                }
+            }
             // Says nothing about the prompt.
-            Marker::Path(_) | Marker::Names(_) => {}
+            Marker::Path(_) | Marker::Names(_) | Marker::Editor(_) => {}
         }
     }
 
@@ -134,6 +151,15 @@ impl PromptTracker {
     pub fn submitted(&mut self) {
         if self.state == State::Prompt {
             self.state = State::Busy;
+        }
+    }
+
+    /// The smart command line had the shell run a program at the prompt, after which it takes
+    /// back the same line (SCL-63, SCL-64).
+    pub fn program_started(&mut self) {
+        if self.state == State::Prompt {
+            self.state = State::Busy;
+            self.paused = true;
         }
     }
 
@@ -285,6 +311,46 @@ mod tests {
             prompt(&mut tracker, 0);
             assert_eq!(tracker.state(), State::Prompt, "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_program_run_at_the_prompt_gives_back_the_same_line() {
+        let mut tracker = at_prompt();
+        tracker.program_started();
+        assert_eq!(tracker.state(), State::Busy, "keys go to the program");
+        tracker.foreground(false);
+        tracker.input(b":wq\r", || false);
+        tracker.marker(B, front);
+        assert_eq!(
+            tracker.state(),
+            State::Busy,
+            "a redrawn prompt isn't the line back yet"
+        );
+        tracker.marker(Marker::Resumed, front);
+        assert_eq!((tracker.state(), tracker.seq()), (State::Prompt, 1));
+
+        // Typed ahead as the program ended, the line is the shell's.
+        let mut tracker = at_prompt();
+        tracker.program_started();
+        tracker.input(b"ls", || true);
+        tracker.marker(Marker::Resumed, front);
+        assert_eq!(tracker.state(), State::Native);
+
+        // Only a program the smart command line started is followed by its line; a new prompt
+        // ends the wait.
+        let mut tracker = at_prompt();
+        tracker.marker(Marker::Resumed, front);
+        assert_eq!(tracker.state(), State::Prompt);
+        tracker.submitted();
+        tracker.marker(Marker::Resumed, front);
+        assert_eq!(tracker.state(), State::Busy);
+        let mut tracker = at_prompt();
+        tracker.program_started();
+        tracker.marker(Marker::PromptStart, front);
+        tracker.marker(Marker::Resumed, front);
+        assert_eq!(tracker.state(), State::Busy);
+        tracker.marker(B, front);
+        assert_eq!((tracker.state(), tracker.seq()), (State::Prompt, 2));
     }
 
     #[test]

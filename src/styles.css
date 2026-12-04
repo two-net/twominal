@@ -324,6 +324,7 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
 .terminal,
 .completion-menu,
 .history-search,
+.info-panel,
 .font-preview {
   font-family: var(--term-font);
   font-size: var(--term-font-size);
@@ -331,7 +332,7 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   font-feature-settings: var(--term-font-features);
 }
 
-:root[data-ligatures="off"] :is(.terminal, .completion-menu, .history-search, .font-preview) {
+:root[data-ligatures="off"] :is(.terminal, .completion-menu, .history-search, .info-panel, .font-preview) {
   font-variant-ligatures: none;
 }
 
@@ -799,7 +800,8 @@ body.window-focused .cursor.blink {
    columns, each `--column` cells wide and `--name` of them for the name, half a cell of padding
    on either side and a cell between columns. */
 .completion-menu,
-.history-search {
+.history-search,
+.info-panel {
   position: absolute;
   width: max-content;
   max-width: 100%;
@@ -845,6 +847,24 @@ body.window-focused .cursor.blink {
 
 .completion-description,
 .completion-note {
+  color: var(--muted);
+}
+
+/* Notes and listings under the command line (SCL-64, SCL-65): a line of text, or a directory's
+   name over its entries, laid out in columns as the completion menu's candidates are. */
+.info-line {
+  display: flex;
+  gap: calc(2 * var(--cell-w));
+  padding: 0 calc(var(--cell-w) / 2);
+  white-space: pre;
+  overflow: hidden;
+}
+
+.info-panel > .info-line:first-child .info-name {
+  font-weight: 600;
+}
+
+.info-text {
   color: var(--muted);
 }
 

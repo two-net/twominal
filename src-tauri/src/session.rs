@@ -37,6 +37,8 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State, WebviewWindow};
 
+use crate::directories::DirHistory;
+use crate::editor::{editor_line, EditBuffer};
 use crate::platform::{self, Command, PtySpec};
 use crate::settings::SettingsStore;
 use crate::shell::markers::{Marker, MarkerFilter};
@@ -60,6 +62,8 @@ const IDLE_POLL: Duration = Duration::from_secs(1);
 const RECOUNT_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a command waits for the worker to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long looking at a directory ⌥← or ⌥→ might go to may take (SCL-66).
+const DIRECTORY_TIMEOUT: Duration = Duration::from_millis(200);
 /// How often a starting session checks whether its shell waits at the prompt.
 const READY_POLL: Duration = Duration::from_millis(25);
 /// A shell without a line editor counts as ready once it holds the terminal and has printed
@@ -191,7 +195,30 @@ enum WorkerMsg {
         action: LineAction,
         reply: Option<Sender<Result<(), String>>>,
     },
+    /// The smart command line has the shell run a program at its prompt (SCL-63, SCL-64).
+    Program {
+        program: Program,
+        reply: Sender<Result<(), String>>,
+    },
+    /// ⌥← or ⌥→ on an empty line: the directory to go to (SCL-66).
+    DirectoryStep {
+        back: bool,
+        reply: Sender<Option<PathBuf>>,
+    },
     Close,
+}
+
+/// A program the smart command line has the shell run at its prompt, with the terminal, after
+/// which it takes back its line as it was (SCL-63, SCL-64).
+pub enum Program {
+    /// A command Twominal made, such as `man ls`.
+    Run(String),
+    /// The user's editor on `text`. The edited text comes on `done` once the editor exits; the
+    /// sender goes unused if the shell's prompt or the shell itself goes first.
+    Edit {
+        text: String,
+        done: Sender<io::Result<String>>,
+    },
 }
 
 /// Forwards terminal events to the worker. alacritty sends some of them while holding the
@@ -473,6 +500,9 @@ impl Sessions {
         let token = integration
             .as_ref()
             .map(|integration| integration.token.clone());
+        let program_file = integration
+            .as_ref()
+            .and_then(|integration| integration.program_file.clone());
         let pty = FilteredPty::new(pty, tx.clone(), token.as_deref())?;
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let pty_tx = event_loop.channel();
@@ -517,6 +547,10 @@ impl Sessions {
             scheme_subscribed: false,
             adapter,
             tracker: PromptTracker::new(token.is_some(), off),
+            editor: None,
+            program_file,
+            editing: None,
+            directories: DirHistory::default(),
             published_line: None,
             confirm_by: None,
             shell_group: None,
@@ -561,6 +595,18 @@ impl Sessions {
                 reply: None,
             },
         )
+    }
+
+    /// Has the shell run `program` at its prompt, then take back the smart command line's line as
+    /// it was (SCL-63, SCL-64). A shell no longer waiting at its prompt runs nothing.
+    pub fn program(&self, id: u64, program: Program) -> Result<(), String> {
+        self.request(id, |reply| WorkerMsg::Program { program, reply })?
+    }
+
+    /// Moves through the directories the session's prompts were in, back or forth, and returns
+    /// the one to go to; `None` when there is none (SCL-66).
+    pub fn directory_step(&self, id: u64, back: bool) -> Result<Option<PathBuf>, String> {
+        self.request(id, |reply| WorkerMsg::DirectoryStep { back, reply })
     }
 
     /// Sends a message that carries a reply channel and waits for the worker's answer.
@@ -753,6 +799,15 @@ struct Worker {
     adapter: Option<Adapter>,
     /// Whether the shell waits at its prompt for the smart command line (SCL-02).
     tracker: PromptTracker,
+    /// The editor the shell's `VISUAL`, else its `EDITOR`, names, as it last reported (SI-08).
+    editor: Option<String>,
+    /// Where bash finds a program to run at its prompt.
+    program_file: Option<PathBuf>,
+    /// The command line in the user's editor, and where its text goes once the editor exits
+    /// (SCL-63).
+    editing: Option<(EditBuffer, Sender<io::Result<String>>)>,
+    /// The directories the shell's prompts were in (SCL-66).
+    directories: DirHistory,
     /// What the tab was last told of the tracker.
     published_line: Option<(LineState, u32)>,
     /// When to stop waiting for a marker from a shell started with integration.
@@ -970,10 +1025,21 @@ impl Worker {
             WorkerMsg::Marker(Marker::Names(names)) => {
                 *self.names.lock().unwrap() = Some(Arc::from(names));
             }
+            WorkerMsg::Marker(Marker::Editor(editor)) => self.editor = Some(editor),
             WorkerMsg::Marker(marker) => {
+                let seq = self.tracker.seq();
+                match marker {
+                    Marker::Resumed => self.program_finished(),
+                    // A program at the prompt never draws a new one.
+                    Marker::PromptStart => self.editing = None,
+                    _ => {}
+                }
                 let mut tracker = self.tracker;
                 tracker.marker(marker, || self.shell_in_front());
                 self.tracker = tracker;
+                if self.tracker.seq() != seq {
+                    self.prompted();
+                }
                 self.dirty = true;
             }
             WorkerMsg::CommandLine { action, reply } => {
@@ -990,8 +1056,22 @@ impl Worker {
                     }
                 }
             }
+            WorkerMsg::Program { program, reply } => {
+                let _ = reply.send(self.program(program));
+            }
+            WorkerMsg::DirectoryStep { back, reply } => {
+                // A directory on a slow file system counts as gone rather than hold up the
+                // terminal (SCL-09).
+                let found = self.directories.step(back, |dir| {
+                    let dir = dir.to_owned();
+                    platform::fs::with_deadline(DIRECTORY_TIMEOUT, move || dir.is_dir())
+                        .unwrap_or(false)
+                });
+                let _ = reply.send(found);
+            }
             WorkerMsg::Close => {
                 let _ = self.pty.send(Msg::Shutdown);
+                self.program_finished();
                 self.running = false;
             }
         }
@@ -1055,6 +1135,7 @@ impl Worker {
                 self.exited.store(true, Ordering::Relaxed);
                 self.startup = None;
                 self.tracker.exited();
+                self.editing = None;
                 (self.sink)(SessionEvent::Exited {
                     code: self.exit_code,
                 });
@@ -1097,6 +1178,53 @@ impl Worker {
     fn shell_in_front(&mut self) -> bool {
         let front = platform::foreground_pgid(self.master.as_raw_fd());
         front.is_some() && front == self.shell_group()
+    }
+
+    /// Has the shell run `program` at its prompt, while it waits there for the smart command
+    /// line (SCL-63, SCL-64). Keys go to the program until the shell reports its line back.
+    fn program(&mut self, program: Program) -> Result<(), String> {
+        let Some(adapter) = self.adapter else {
+            return Err("The shell runs without integration.".into());
+        };
+        if self.tracker.state() != LineState::Prompt {
+            return Err("The shell isn’t waiting at its prompt.".into());
+        }
+        let (command, editing) = match program {
+            Program::Run(command) => (command, None),
+            Program::Edit { text, done } => {
+                let buffer =
+                    EditBuffer::create(&text, Some(adapter.name())).map_err(|e| e.to_string())?;
+                let command = editor_line(self.editor.as_deref(), buffer.path());
+                (command, Some((buffer, done)))
+            }
+        };
+        let bytes = adapter
+            .program(&command, self.program_file.as_deref())
+            .map_err(|e| e.to_string())?;
+        self.write(bytes);
+        self.tracker.program_started();
+        self.editing = editing;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// The program run at the prompt finished: the edited command line, if it was the editor,
+    /// goes back to the page, and bash's copy of the command is removed.
+    fn program_finished(&mut self) {
+        if let Some((buffer, done)) = self.editing.take() {
+            let _ = done.send(buffer.finish());
+        }
+        if let Some(file) = &self.program_file {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// A new prompt for the smart command line: the directory it is in joins those visited
+    /// (SCL-66).
+    fn prompted(&mut self) {
+        if let Some(cwd) = self.shell_group().and_then(platform::process_cwd) {
+            self.directories.visit(cwd);
+        }
     }
 
     /// Hands the shell what the smart command line finished, while it waits at its prompt.
@@ -2667,6 +2795,81 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         bash.prompt_after(seq);
         assert_eq!(bash.read("handed"), "Xhanded");
         bash.exit();
+    }
+
+    /// Runs programs at `shell`'s prompt as ⌥H and ⌥E do (SCL-63, SCL-64): each has the terminal
+    /// and its keys, then the shell gives back the same line, at the same prompt. The editor is
+    /// the one the shell's `VISUAL` names, and what it leaves comes back. The directories the
+    /// prompt was in can be gone back through (SCL-66).
+    fn programs_run_beside_the_line(shell: &str, files: &[(&str, &str)]) {
+        let name = format!("{}-program", shell.rsplit('/').next().unwrap());
+        let edit = "#!/bin/sh\ncp \"$1\" \"$HOME/seen\"\nprintf 'echo edited' > \"$1\"\n";
+        let files: Vec<(&str, &str)> = files.iter().copied().chain([("edit", edit)]).collect();
+        let mut session = ShellSession::start(shell, &name, &files, true);
+        session.prompt_after(0);
+        session.run("chmod +x edit; export VISUAL=\"$HOME/edit\" EDITOR=nowhere; mkdir sub");
+        session.last_ran();
+        let seq = session.line.1;
+        // A quick program may be done before the line was ever seen to go: what it did shows it
+        // ran, then the same line is back, and stays.
+        let back = |session: &mut ShellSession, what: &str, ran: &dyn Fn(&ShellSession) -> bool| {
+            session.until(what, |s| ran(s));
+            session.until("the line back", |s| s.line == (LineState::Prompt, seq));
+            session.wait(Duration::from_millis(200));
+            assert_eq!(session.line, (LineState::Prompt, seq), "{}", session.text());
+        };
+
+        // The keys typed meanwhile are the program's.
+        let read = "read -r typed; printf %s \"$typed\" > typed";
+        session
+            .sessions
+            .program(1, Program::Run(read.into()))
+            .unwrap();
+        session.type_keys(b"to the program\r");
+        back(&mut session, "the program to read", &|s| {
+            s.read("typed") == "to the program"
+        });
+
+        let (done, edited) = mpsc::channel();
+        let text = "echo one\necho 'two'".to_owned();
+        session
+            .sessions
+            .program(1, Program::Edit { text, done })
+            .unwrap();
+        back(&mut session, "the editor", &|s| !s.read("seen").is_empty());
+        let edited = edited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited, "echo edited");
+        assert_eq!(session.read("seen").trim_end(), "echo one\necho 'two'");
+        assert_eq!(session.last_ran(), None, "nothing went into the history");
+
+        // Back through the directories, and forth.
+        let home = session.home.canonicalize().unwrap();
+        session.run("cd sub");
+        assert_eq!(
+            session.sessions.directory_step(1, true),
+            Ok(Some(home.clone()))
+        );
+        session.run("cd ..");
+        assert_eq!(
+            session.sessions.directory_step(1, false),
+            Ok(Some(home.join("sub")))
+        );
+        assert_eq!(session.sessions.directory_step(1, false), Ok(None));
+        session.exit();
+    }
+
+    #[test]
+    fn zsh_runs_programs_beside_the_line() {
+        programs_run_beside_the_line("/bin/zsh", &[(".zshrc", ZSHRC)]);
+    }
+
+    #[test]
+    fn bash_runs_programs_beside_the_line() {
+        let files = [(".bash_profile", BASH_PROFILE), ("history", "earlier\n")];
+        programs_run_beside_the_line("/bin/bash", &files);
     }
 
     /// Runs a command in a private tab's `shell` and leaves: neither Twominal nor the shell's

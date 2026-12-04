@@ -5,8 +5,10 @@
 //! files (C-05). The script reports where prompts and commands begin and end (`markers`), from
 //! which the session tells whether the shell waits at its prompt (`prompt`). The adapter also
 //! says how to hand the shell a finished command, or the line to go on editing, so that the
-//! shell's own history, aliases, functions and job control keep working (SCL-04). The script
-//! also lists the shell's aliases, functions and builtins (`names`), for highlighting (SCL-21).
+//! shell's own history, aliases, functions and job control keep working (SCL-04), and how to have
+//! it run a program at the prompt, such as the user's editor or `man`, then take back the line as
+//! it was (SCL-63, SCL-64). The script also lists the shell's aliases, functions and builtins
+//! (`names`), for highlighting (SCL-21).
 //! zsh and bash read a line much alike, so they share one lexer (`words`), told which of them
 //! it reads for.
 //!
@@ -95,6 +97,9 @@ pub struct Integration {
     pub adapter: Adapter,
     /// Marks the shell's own markers; only the shell knows it.
     pub token: String,
+    /// Where the session leaves a program for the shell to run at its prompt, for a shell that
+    /// can't read one from its keys (bash). In the app's private temporary directory.
+    pub program_file: Option<PathBuf>,
 }
 
 /// Sets up the shell at `path` as a login shell, with integration when `scripts` are given and
@@ -108,6 +113,7 @@ pub fn setup(path: PathBuf, scripts: Option<&Scripts>, private: bool) -> Setup {
         env: Vec::new(),
     };
     let token = platform::random_token();
+    let mut program_file = None;
     let adapter = match (kind, scripts) {
         (ShellKind::Zsh, Some(scripts)) => {
             let user_zdotdir = std::env::var("ZDOTDIR").ok().filter(|dir| !dir.is_empty());
@@ -115,7 +121,11 @@ pub fn setup(path: PathBuf, scripts: Option<&Scripts>, private: bool) -> Setup {
             Some(Adapter::Zsh)
         }
         (ShellKind::Bash, Some(scripts)) => {
-            bash::launch(&mut command, &scripts.dir, &token);
+            // Named by a token of its own: the session's is never shown to programs.
+            program_file = platform::fs::private_temp_dir(&std::env::temp_dir())
+                .ok()
+                .map(|dir| dir.join(format!("program-{}.bash", platform::random_token())));
+            bash::launch(&mut command, &scripts.dir, &token, program_file.as_deref());
             Some(Adapter::Bash)
         }
         _ => None,
@@ -125,7 +135,11 @@ pub fn setup(path: PathBuf, scripts: Option<&Scripts>, private: bool) -> Setup {
     }
     Setup {
         command,
-        integration: adapter.map(|adapter| Integration { adapter, token }),
+        integration: adapter.map(|adapter| Integration {
+            adapter,
+            token,
+            program_file,
+        }),
         off: kind == ShellKind::Fish,
     }
 }
@@ -197,6 +211,39 @@ impl Adapter {
             Self::Bash => bash::hand_off(&before, &after),
         }
     }
+
+    /// The bytes that make the shell run `command` at its prompt with the terminal, such as the
+    /// user's editor or `man` (SCL-63, SCL-64). The shell then draws its prompt again, empty,
+    /// and reports `Marker::Resumed`. bash reads the command from `file`, written here first.
+    pub fn program(self, command: &str, file: Option<&Path>) -> io::Result<Vec<u8>> {
+        let command = clean(command);
+        match self {
+            Self::Zsh => Ok(zsh::program(&command)),
+            Self::Bash => {
+                let file = file.ok_or_else(|| io::Error::other("bash has no program file"))?;
+                platform::fs::write_private_atomic(file, command.as_bytes())?;
+                Ok(bash::program())
+            }
+        }
+    }
+
+    /// The name editors know the shell's code by, for the file ⌥E edits.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zsh => "zsh",
+            Self::Bash => "bash",
+        }
+    }
+}
+
+/// `word` quoted for zsh and bash alike, so it reaches a program as it is: words of only plain
+/// characters as they are, others in single quotes.
+pub fn quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 /// `text` without control characters other than tab and newline. They could end a hand-over
@@ -227,6 +274,35 @@ mod tests {
         );
         assert_eq!(ShellKind::of(Path::new("/bin/sh")), ShellKind::Other);
         assert_eq!(ShellKind::of(Path::new("/bin/zshell")), ShellKind::Other);
+    }
+
+    #[test]
+    fn words_are_quoted_for_either_shell() {
+        assert_eq!(quote("git-commit"), "git-commit");
+        assert_eq!(quote("/tmp/x/command-1.zsh"), "/tmp/x/command-1.zsh");
+        assert_eq!(quote("my file"), "'my file'");
+        assert_eq!(quote("it's"), "'it'\\''s'");
+        assert_eq!(quote(""), "''");
+        assert_eq!(quote("$HOME;`x`"), "'$HOME;`x`'");
+    }
+
+    #[test]
+    fn programs_go_to_zsh_with_their_key_and_to_bash_through_its_file() {
+        assert_eq!(
+            Adapter::Zsh.program("man ls", None).unwrap(),
+            b"\x1b[5002~man ls\x1b[201~"
+        );
+        let file = temp_dir("program").join("program.bash");
+        assert_eq!(
+            Adapter::Bash.program("man\x1b ls", Some(&file)).unwrap(),
+            b"\x1b[5002~"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "man ls");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(Adapter::Bash.program("man ls", None).is_err());
     }
 
     #[test]

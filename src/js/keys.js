@@ -78,10 +78,22 @@ export function encodeKey(event, mode = {}) {
     if (control !== null) return withMeta(control);
   }
   if (meta) {
-    const base = mode.layout?.[code]?.[shift ? 1 : 0] ?? usChar(code, shift);
+    const base = metaChar(event, mode);
     if (base !== null) return "\x1b" + base;
   }
   return null;
+}
+
+/**
+ * What the key of an Option-as-Meta press types on the user's layout, or null: the character Meta
+ * goes with, rather than the special one Option itself would type (TERM-12).
+ *
+ * @param {{code: string, shiftKey: boolean}} event
+ * @param {{layout?: Record<string, [string, string]>}} mode
+ */
+export function metaChar(event, mode = {}) {
+  const { code, shiftKey: shift } = event;
+  return mode.layout?.[code]?.[shift ? 1 : 0] ?? usChar(code, shift);
 }
 
 function controlChar(key, code) {

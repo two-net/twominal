@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CommandLine, cleanText, invisibleChars, keyAction, layoutCommandLine } from "../../src/js/command-line.js";
+import {
+  CommandLine,
+  cleanText,
+  indexAtCell,
+  invisibleChars,
+  keyAction,
+  layoutCommandLine,
+} from "../../src/js/command-line.js";
 import { FLAG, cssColor } from "../../src/js/terminal-view.js";
 
 const key = (name, mods = {}) => ({
@@ -61,8 +68,8 @@ test("keys edit, run, or hand the line to the shell", () => {
   assert.deepEqual(action(key("c", { ctrl: true })), { handOff: "\x03" });
   assert.deepEqual(action(key("ArrowUp", { shift: true })), { handOff: "\x1b[1;2A" });
   assert.deepEqual(action(key("Escape")), { handOff: "\x1b" });
-  assert.deepEqual(action(key("b", { alt: true, code: "KeyB" })), { handOff: "\x1bb" });
-  assert.deepEqual(action(key("ArrowLeft", { alt: true })), { handOff: "\x1b[1;3D" });
+  assert.deepEqual(action(key("x", { alt: true, code: "KeyX" })), { handOff: "\x1bx" });
+  assert.deepEqual(action(key("ArrowLeft", { alt: true, shift: true })), { handOff: "\x1b[1;4D" });
   // Text arrives through the input element; ⌘ belongs to the menu.
   assert.equal(action(key("x")), null);
   assert.equal(action(key("v", { cmd: true })), null);
@@ -236,13 +243,13 @@ test("⌥→ takes the suggestion a word at a time", () => {
   root.edit("acceptWord");
   assert.equal(root.text, "cd /");
 
-  // ⌥→ is the key, Option as Meta or not; with nothing suggested it goes to the shell as ever.
+  // ⌥→ is the key, Option as Meta or not; with nothing suggested it moves a word (SCL-60).
   const event = key("ArrowRight", { alt: true });
   for (const optionAsMeta of [true, false]) {
     assert.deepEqual(keyAction(event, { optionAsMeta }, suggesting("git ch", "git checkout")), {
       edit: "acceptWord",
     });
-    assert.deepEqual(keyAction(event, { optionAsMeta }, suggesting("git ch", null)), { handOff: "\x1b[1;3C" });
+    assert.deepEqual(keyAction(event, { optionAsMeta }, suggesting("git ch", null)), { edit: "wordRight" });
   }
 });
 
@@ -514,4 +521,207 @@ test("undo takes back a suggestion taken, a completion and a walk through the hi
   line.undo();
   type(line, "c");
   assert.equal(line.redo(), false);
+});
+
+test("⌥← and ⌥→ move a word at a time, a path a directory at a time (SCL-60)", () => {
+  const text = "cp /usr/local/bin  ~/src";
+  const lefts = [];
+  const line = new CommandLine(text);
+  while (line.cursor > 0) {
+    line.edit("wordLeft");
+    lefts.push(line.cursor);
+  }
+  assert.deepEqual(lefts, [21, 19, 14, 8, 4, 3, 0]);
+  const rights = [];
+  while (line.cursor < text.length) {
+    line.edit("wordRight");
+    rights.push(line.cursor);
+  }
+  assert.deepEqual(rights, [2, 4, 8, 14, 17, 21, 24]);
+  // Line breaks count as blanks.
+  assert.equal(edited("ls |\n  grep x", 10, "wordLeft"), "ls |\n  |grep x");
+  assert.equal(edited("ls |\n  grep x", 4, "wordRight"), "ls |\n  grep| x");
+});
+
+test("⌃W and ⌥⌫ kill the word before the cursor, ⌃U and ⌃K to the ends of its line (SCL-60)", () => {
+  assert.equal(edited("ls /usr/local/bin", 17, "killWordBack"), "ls /usr/local/|");
+  assert.equal(edited("git commit  ", 12, "killWordBack"), "git |");
+  assert.equal(edited("echo a b", 5, "killLineStart"), "|a b");
+  assert.equal(edited("echo a b", 6, "killLineEnd"), "echo a|");
+  // In a command of several lines they keep to the cursor's, and at its end take the break.
+  assert.equal(edited("for x\ndo y\ndone", 9, "killLineStart"), "for x\n|y\ndone");
+  assert.equal(edited("for x\ndo y\ndone", 9, "killLineEnd"), "for x\ndo |\ndone");
+  assert.equal(edited("for x\ndo y\ndone", 6, "killLineStart"), "for x|do y\ndone");
+  assert.equal(edited("for x\ndo y\ndone", 5, "killLineEnd"), "for x|do y\ndone");
+  // Nothing to kill, nothing happens.
+  assert.equal(edited("ls", 0, "killWordBack", "killLineStart"), "|ls");
+  assert.equal(edited("ls", 2, "killLineEnd"), "ls|");
+});
+
+test("⌃Y yanks the latest kill; kills one after another join (SCL-60)", () => {
+  const line = new CommandLine("git commit -m wip", 10);
+  line.edit("killWordBack");
+  line.edit("killWordBack");
+  assert.deepEqual([line.text, line.cursor], [" -m wip", 0]);
+  line.edit("end");
+  line.edit("yank");
+  assert.equal(line.text, " -m wipgit commit", "both words, in the order they stood");
+  // Forward kills join after, and anything in between starts a new kill.
+  const forward = new CommandLine("a b c", 0);
+  forward.edit("killLineEnd");
+  forward.edit("yank");
+  forward.edit("home");
+  forward.edit("killLineEnd");
+  forward.insert("x");
+  forward.edit("home");
+  forward.edit("killLineEnd");
+  forward.edit("yank");
+  assert.equal(forward.text, "x");
+  assert.deepEqual(forward.kills, ["a b c", "a b c", "x"]);
+  // The ring outlives the prompt; with nothing in it, ⌃Y does nothing.
+  forward.clear();
+  forward.edit("yank");
+  assert.equal(forward.text, "x");
+  const empty = new CommandLine("ls", 2);
+  empty.edit("yank");
+  assert.equal(empty.text, "ls");
+});
+
+test("each kill and yank is an undo step of its own (SCL-60)", () => {
+  const line = new CommandLine();
+  type(line, "make test now");
+  line.edit("killWordBack");
+  line.edit("killWordBack");
+  line.edit("yank");
+  const undone = [];
+  while (line.undo()) undone.push(line.text);
+  assert.deepEqual(undone, ["make ", "make test ", "make test now", "make test", "make", ""]);
+});
+
+test("⌥↩ starts a new line at the cursor, whichever way Option is set (SCL-61)", () => {
+  assert.equal(edited("ls | grep x", 5, "newline"), "ls | \n|grep x");
+  for (const optionAsMeta of [true, false]) {
+    const action = (event) => keyAction(event, { optionAsMeta }, { empty: false });
+    assert.deepEqual(action(key("Enter", { alt: true })), { edit: "newline" });
+    assert.deepEqual(action(key("Backspace", { alt: true })), { edit: "killWordBack" });
+  }
+  const line = new CommandLine();
+  type(line, "for x");
+  line.edit("newline");
+  type(line, "do y");
+  line.undo();
+  assert.equal(line.text, "for x\ndo", "the break starts a step like a blank");
+});
+
+test("⌥S puts sudo before the command, or takes it away (SCL-62)", () => {
+  const toggled = (text, cursor, previous) => {
+    const line = new CommandLine(text, cursor);
+    line.toggleSudo(previous);
+    return line.text.slice(0, line.cursor) + "|" + line.text.slice(line.cursor);
+  };
+  assert.equal(toggled("apt install x", 4), "sudo apt |install x");
+  assert.equal(toggled("sudo apt install x", 9), "apt |install x");
+  assert.equal(toggled("  sudo  ls", 10), "  ls|");
+  assert.equal(toggled("sudo ls", 2), "|ls");
+  assert.equal(toggled("sudo", 4), "|");
+  assert.equal(toggled("sudoedit x", 0), "sudo |sudoedit x", "the cursor stays on its character");
+  // On an empty line, the last command takes its place.
+  assert.equal(toggled("", 0, "make install"), "sudo make install|");
+  assert.equal(toggled("", 0, "sudo make install"), "make install|");
+  assert.equal(toggled("", 0, ""), "|");
+  // One step back.
+  const line = new CommandLine("ls");
+  line.toggleSudo();
+  line.undo();
+  assert.equal(line.text, "ls");
+});
+
+test("⌃W, ⌃U, ⌃K and ⌃Y edit here rather than in the shell (SCL-60)", () => {
+  const action = (event) => keyAction(event, { optionAsMeta: true }, { empty: false });
+  assert.deepEqual(action(key("w", { ctrl: true })), { edit: "killWordBack" });
+  assert.deepEqual(action(key("u", { ctrl: true })), { edit: "killLineStart" });
+  assert.deepEqual(action(key("k", { ctrl: true })), { edit: "killLineEnd" });
+  assert.deepEqual(action(key("y", { ctrl: true })), { edit: "yank" });
+});
+
+test("⌥← and ⌥→ move by word, or on an empty line through the directories (SCL-60, SCL-66)", () => {
+  for (const optionAsMeta of [true, false]) {
+    const action = (event, empty) => keyAction(event, { optionAsMeta }, { empty });
+    assert.deepEqual(action(key("ArrowLeft", { alt: true }), false), { edit: "wordLeft" });
+    assert.deepEqual(action(key("ArrowRight", { alt: true }), false), { edit: "wordRight" });
+    assert.deepEqual(action(key("ArrowLeft", { alt: true }), true), { dir: -1 });
+    assert.deepEqual(action(key("ArrowRight", { alt: true }), true), { dir: 1 });
+  }
+});
+
+test("the ⌥ letters act with Option as Meta, by the letter on the user's layout", () => {
+  const meta = { optionAsMeta: true };
+  // With Meta, the key gives the character Option would type: ⌥S is ß.
+  const option = (letter, code = `Key${letter.toUpperCase()}`) => key("ß", { alt: true, code });
+  assert.deepEqual(keyAction(option("s"), meta, { empty: false }), { sudo: true });
+  assert.deepEqual(keyAction(option("e"), meta, { empty: false }), { editor: true });
+  assert.deepEqual(keyAction(option("h"), meta, { empty: false }), { manual: true });
+  assert.deepEqual(keyAction(option("w"), meta, { empty: false }), { describe: true });
+  assert.deepEqual(keyAction(option("l"), meta, { empty: false }), { list: true });
+  assert.deepEqual(keyAction(option("b"), meta, { empty: false }), { edit: "wordLeft" });
+  assert.deepEqual(keyAction(option("f"), meta, { empty: false }), { edit: "wordRight" });
+  assert.deepEqual(keyAction(option("f"), meta, suggesting("git ch", "git checkout")), { edit: "acceptWord" });
+  // On Dvorak, the key where QWERTY has S types O; Dvorak's S is where QWERTY has ;.
+  const dvorak = { optionAsMeta: true, layout: { KeyS: ["o", "O"], Semicolon: ["s", "S"] } };
+  assert.deepEqual(keyAction(option("s", "Semicolon"), dvorak, { empty: false }), { sudo: true });
+  assert.deepEqual(keyAction(option("s", "KeyS"), dvorak, { empty: false }), { handOff: "\x1bo" });
+  // With Option typing characters, the letter is typed (it arrives through the input element).
+  assert.equal(keyAction(option("s"), { optionAsMeta: false }, { empty: false }), null);
+  // F1 opens the manual page either way.
+  assert.deepEqual(keyAction(key("F1"), { optionAsMeta: false }, { empty: false }), { manual: true });
+});
+
+test("a click puts the cursor at the place between characters nearest it (SCL-60)", () => {
+  // `ls -la` from column 2: a click on the left half of `-` goes before it, the right half after.
+  assert.equal(indexAtCell("ls -la", 2, 80, 0, 5), 3);
+  assert.equal(indexAtCell("ls -la", 2, 80, 0, 5, true), 4);
+  // Left of the text, or on the prompt: the start; past its end, or below it: the end.
+  assert.equal(indexAtCell("ls -la", 2, 80, 0, 0), 0);
+  assert.equal(indexAtCell("ls -la", 2, 80, 0, 40), 6);
+  assert.equal(indexAtCell("ls -la", 2, 80, 3, 0), 6);
+  assert.equal(indexAtCell("ls -la", 2, 80, -1, 9), 0);
+  // Wrapped rows, rows after a newline, wide characters and tabs, as the layout has them.
+  assert.equal(indexAtCell("abcdefgh", 5, 10, 1, 1), 6);
+  assert.equal(indexAtCell("abcde", 5, 10, 0, 9, true), 5, "the end of a full row");
+  assert.equal(indexAtCell("for x\n  do\ndone", 4, 80, 1, 2), 8);
+  assert.equal(indexAtCell("for x\n  do\ndone", 4, 80, 1, 30), 10, "past a line's end: before its break");
+  assert.equal(indexAtCell("a世b", 0, 80, 0, 2, true), 2, "the right half of a wide character: after it");
+  assert.equal(indexAtCell("a世b", 0, 80, 0, 1), 1);
+  assert.equal(indexAtCell("abcd世", 5, 10, 1, 0), 4, "a wide character moved down");
+  assert.equal(indexAtCell("a\tb", 2, 80, 0, 8, true), 3);
+  assert.equal(indexAtCell("éx", 0, 80, 0, 0, true), 2, "whole characters as the user sees them");
+});
+
+test("every place a click finds is where the layout draws the cursor", () => {
+  for (const [text, col, cols] of [
+    ["git checkout main", 7, 12],
+    ["a世界b\n\tc d", 3, 6],
+    ["x​y z", 0, 80],
+    ["abcd世ef", 5, 10],
+  ]) {
+    for (let cursor = 0; cursor <= text.length; cursor++) {
+      if (cursor > 0 && cursor < text.length && /[\udc00-\udfff]/.test(text[cursor])) continue;
+      const styles = new CommandLine(text).styles;
+      const [row, column] = layoutCommandLine(text, cursor, col, cols, "", Infinity, styles).cursor;
+      assert.equal(indexAtCell(text, col, cols, row, column), cursor, `${JSON.stringify(text)} at ${cursor}`);
+    }
+  }
+});
+
+test("a click moves the cursor without taking the suggestion, ending the step typed", () => {
+  const line = new CommandLine();
+  type(line, "git ch");
+  line.suggest("git checkout");
+  line.moveTo(2);
+  assert.deepEqual([line.text, line.cursor, line.suggestion], ["git ch", 2, ""]);
+  line.moveTo(99);
+  assert.equal(line.cursor, 6);
+  type(line, "x");
+  line.undo();
+  assert.equal(line.text, "git ch");
 });

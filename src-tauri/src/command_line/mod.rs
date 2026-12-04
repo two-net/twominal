@@ -5,12 +5,15 @@
 //! (`src/js/command-line.js`), which asks for a suggestion and the highlighting after each change,
 //! for completions on Tab, for history on ↑, ↓ and ⌃R, and for an abbreviation's expansion on
 //! Space, and never waits on them (SCL-09). ↩ runs the command through here, so the abbreviation
-//! it ends with expands on the way to the shell.
+//! it ends with expands on the way to the shell, an unfinished command gets a new line instead
+//! (SCL-61), and a lone directory becomes `cd` to it (SCL-67). The shortcuts that run a program
+//! beside the line or look something up for it are in `shortcuts` (SCL-63 – SCL-66).
 
 pub mod abbreviations;
 pub mod completion;
 pub mod highlight;
 pub mod history;
+pub mod shortcuts;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,16 +22,19 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::platform;
+use crate::platform::fs::{path_kind, with_deadline, Kind};
 use crate::platform::paths::shorten_home;
 use crate::session::{LineAction, Sessions};
 use crate::settings::{Abbreviation, SettingsStore};
 use crate::shell::names::ShellNames;
-use crate::shell::words::Syntax;
+use crate::shell::words::{self, Role, Syntax};
 use crate::shell::{self, Adapter, ShellHistory};
 use crate::state::StateStore;
 use completion::{Commands, Completion, ManPages, Request, Sources};
 use history::{resolve, Entry, History, Step};
 
+/// How long checking whether a lone path on ↩ is a directory may take (SCL-09, SCL-67).
+const CD_TIMEOUT: Duration = Duration::from_millis(100);
 /// How many history entries are weighed for one suggestion.
 const CANDIDATES: usize = 16;
 /// How long checking that their paths still exist may take (SCL-09). Together with completing,
@@ -163,33 +169,83 @@ fn expansion(
     })
 }
 
-/// Runs `text`, finished at the session's prompt (SCL-04), with the abbreviations that end at
-/// `expand` expanded first: the cursor's word on ↩, and those a Space asked about whose answer
-/// hadn't come (SCL-50, SCL-51). Offsets count UTF-16 code units; one that no longer marks the
-/// end of a word is passed over, and the command still runs. The shell shows the command it gets
-/// in full on its prompt line, then runs it, and the history holds it in full.
+/// What ↩ did with the line.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Entered {
+    /// The shell got the command to run.
+    Ran,
+    /// The command is unfinished, so ↩ starts a new line of it instead, and nothing ran (SCL-61).
+    Newline,
+}
+
+/// ↩ on `text` at the session's prompt. With the abbreviations that end at `expand` expanded
+/// first (the cursor's word, and those a Space asked about whose answer hadn't come; SCL-50,
+/// SCL-51), an unfinished command, such as one with a quote still open or ending in a pipe, runs
+/// nothing: the page starts a new line of it (SCL-61). Otherwise the shell runs it as shown
+/// (SCL-04), a lone directory path with a `/` in it as `cd` to it (SCL-67). The shell shows the
+/// command it gets in full on its prompt line, then runs it, and the history holds it in full.
+/// Offsets count UTF-16 code units; one that no longer marks the end of a word is passed over.
 ///
-/// Like typing, it isn't waited for, and it is a plain command rather than an async one, so it
-/// stays in order with the keys typed after it.
+/// The page holds back the keys typed after ↩ until this answers, then sends them on, so they
+/// stay in order after the command.
 #[tauri::command]
-pub fn command_line_run(
+pub async fn command_line_run(
     sessions: State<'_, Sessions>,
     settings: State<'_, SettingsStore>,
     session: u64,
     text: String,
     expand: Vec<usize>,
-) -> Result<(), String> {
+) -> Result<Entered, String> {
     let abbreviations = settings.abbreviations();
+    let syntax = syntax(
+        sessions.adapter(session),
+        sessions.shell_names(session).as_deref(),
+    );
     let text = if abbreviations.is_empty() || expand.is_empty() {
         text
     } else {
-        let syntax = syntax(
-            sessions.adapter(session),
-            sessions.shell_names(session).as_deref(),
-        );
         expanded(&text, &expand, &syntax, &abbreviations)
     };
-    sessions.command_line(session, LineAction::Run { text })
+    if words::incomplete(&text, &syntax) {
+        return Ok(Entered::Newline);
+    }
+    let cwd = sessions.cwd(session);
+    let text = tauri::async_runtime::spawn_blocking(move || {
+        let is_dir = |path: PathBuf| {
+            with_deadline(CD_TIMEOUT, move || path_kind(&path))
+                .is_some_and(|kind| matches!(kind, Some((Kind::Dir, _))))
+        };
+        with_cd(text, &syntax, cwd.as_deref(), &platform::home_dir(), is_dir)
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    sessions.command_line(session, LineAction::Run { text })?;
+    Ok(Entered::Ran)
+}
+
+/// `text` as the shell is to run it: a lone directory path with a `/` in it, such as `../src/`,
+/// becomes `cd` to it (SCL-67), shown so as the shell runs it (SCL-04). `is_dir` says whether a
+/// path in `cwd` is a directory.
+fn with_cd(
+    text: String,
+    syntax: &Syntax,
+    cwd: Option<&Path>,
+    home: &Path,
+    is_dir: impl FnOnce(PathBuf) -> bool,
+) -> String {
+    let lexed = words::lex(&text, syntax);
+    let [word] = &lexed.words[..] else {
+        return text;
+    };
+    let alone = text.trim() == &text[word.start..word.end];
+    let path = word.role == Role::Command && alone && !word.expands && word.text.contains('/');
+    match cwd {
+        Some(cwd) if path && is_dir(resolve(&word.text, cwd, home)) => {
+            format!("{}cd {}", &text[..word.start], &text[word.start..])
+        }
+        _ => text,
+    }
 }
 
 fn expanded(text: &str, ends: &[usize], syntax: &Syntax, abbreviations: &[Abbreviation]) -> String {
@@ -525,6 +581,42 @@ mod tests {
         let found = search_history(&history, "", 10, &dir);
         let dirs: Vec<Option<&str>> = found.items.iter().map(|item| item.dir.as_deref()).collect();
         assert_eq!(dirs, [None, Some("/tmp"), Some("~/src")]);
+    }
+
+    #[test]
+    fn a_lone_directory_path_runs_as_cd_to_it() {
+        let dir = temp_dir("cd");
+        fs::create_dir_all(dir.join("src/app")).unwrap();
+        fs::write(dir.join("src/run.sh"), b"").unwrap();
+        let syntax = Syntax::of(Adapter::Zsh);
+        let home = dir.join("src");
+        let run = |text: &str| {
+            with_cd(text.to_owned(), &syntax, Some(&dir), &home, |path| {
+                path.is_dir()
+            })
+        };
+        assert_eq!(run("src/"), "cd src/");
+        assert_eq!(run("./src/app"), "cd ./src/app");
+        assert_eq!(run("~/app/"), "cd ~/app/");
+        assert_eq!(run("/"), "cd /");
+        assert_eq!(
+            run(" src/"),
+            " cd src/",
+            "a command kept from the history stays so"
+        );
+        // Not a directory alone, or without a `/`: as typed.
+        assert_eq!(run("src"), "src");
+        assert_eq!(run("src/run.sh"), "src/run.sh");
+        assert_eq!(run("src/nope/"), "src/nope/");
+        assert_eq!(run("src/ &"), "src/ &");
+        assert_eq!(run("ls src/"), "ls src/");
+        assert_eq!(run("$HOME/"), "$HOME/");
+        assert_eq!(run("'src/'"), "cd 'src/'", "quoted, as the shell reads it");
+        assert_eq!(
+            with_cd("src/".into(), &syntax, None, &home, |_| true),
+            "src/",
+            "nowhere to look"
+        );
     }
 
     #[test]

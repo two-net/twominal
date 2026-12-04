@@ -1,4 +1,5 @@
 mod command_line;
+mod directories;
 mod editor;
 mod keymap;
 mod manpage;
@@ -121,6 +122,11 @@ pub fn run() {
             command_line::command_line_complete,
             command_line::command_line_expand,
             command_line::command_line_run,
+            command_line::shortcuts::command_line_edit,
+            command_line::shortcuts::command_line_manual,
+            command_line::shortcuts::command_line_describe,
+            command_line::shortcuts::command_line_list,
+            command_line::shortcuts::command_line_directory,
             command_line::highlight::command_line_highlight,
             command_line::command_line_history_step,
             command_line::command_line_history_search,

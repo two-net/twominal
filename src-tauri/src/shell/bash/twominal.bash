@@ -4,16 +4,19 @@
 # reads, since Twominal starts the user's shell as a login shell (SI-01). Then it marks where
 # prompts and commands begin and end (OSC 133, A-02), and reports PATH whenever it changes, for
 # suggestions (SCL-10), its aliases, functions and builtins, for highlighting (SCL-21), and the
-# names of its variables, for completion (SCL-30). The
-# smart command line types its commands into readline (SCL-04). The prompt looks as before
-# (SCL-05): only an invisible mark goes at the end of PS1. In a private tab, bash keeps no
-# history file (SCL-45).
+# names of its variables, for completion (SCL-30), and the editor `VISUAL` or `EDITOR` names
+# (SI-08). The smart command line types its commands into readline (SCL-04), and has bash run a
+# program at the prompt, such as that editor or `man`, from a file it names at launch (SCL-63,
+# SCL-64). The prompt looks as before (SCL-05): only an invisible mark goes at the end of PS1. In
+# a private tab, bash keeps no history file (SCL-45).
 
 # Kept in the shell, never exported: programs, nested shells and remote hosts must not see it.
 __twominal_token=${TWOMINAL_TOKEN-}
 unset TWOMINAL_TOKEN
 __twominal_private=${TWOMINAL_PRIVATE-}
 unset TWOMINAL_PRIVATE
+__twominal_program_file=${TWOMINAL_PROGRAM-}
+unset TWOMINAL_PROGRAM
 
 if [ -r /etc/profile ]; then
   . /etc/profile
@@ -37,6 +40,7 @@ if [ -n "$__twominal_token" ]; then
   __twominal_prompted=
   __twominal_path=
   __twominal_names=
+  __twominal_editor=
 
   __twominal_mark() {
     builtin printf '\033]133;%s;tw=%s\007' "$1" "$__twominal_token"
@@ -54,6 +58,10 @@ if [ -n "$__twominal_token" ]; then
     if [ "$PATH" != "$__twominal_path" ]; then
       __twominal_path=$PATH
       builtin printf '\033]133;P;tw=%s;path=%s\007' "$__twominal_token" "$PATH"
+    fi
+    if [ "${VISUAL:-${EDITOR-}}" != "$__twominal_editor" ]; then
+      __twominal_editor=${VISUAL:-${EDITOR-}}
+      builtin printf '\033]133;E;tw=%s;editor=%s\007' "$__twominal_token" "$__twominal_editor"
     fi
     __twominal_report_names
     return $ret
@@ -103,6 +111,32 @@ if [ -n "$__twominal_token" ]; then
       PROMPT_COMMAND=$'__twominal_before\n'${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__twominal_after
       ;;
   esac
+
+  # ESC [ 5002 ~: runs the command the session left in its program file at the prompt, with the
+  # terminal, such as the user's editor or `man` (SCL-63, SCL-64), then marks R: readline draws
+  # the prompt again, its line empty, and the smart command line takes back its own.
+  __twominal_program() {
+    # readline keeps the terminal as it edits; the program has it as a command run here would.
+    local __twominal_tty
+    __twominal_tty=$(command stty -g 2>/dev/null)
+    command stty icanon echo icrnl 2>/dev/null
+    if [ -n "$__twominal_program_file" ] && [ -r "$__twominal_program_file" ]; then
+      . "$__twominal_program_file"
+    fi
+    [ -n "$__twominal_tty" ] && command stty "$__twominal_tty" 2>/dev/null
+    __twominal_mark R
+  }
+  for __twominal_keymap in emacs vi-insert vi-command; do
+    if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+      builtin bind -m "$__twominal_keymap" -x '"\e[5002~": __twominal_program'
+    else
+      # bash 3.2 finds the command of a key of one or two bytes only: the key types ⌃X ⌃^,
+      # which no default binding uses, and that runs it.
+      builtin bind -m "$__twominal_keymap" -x '"\C-x\C-^": __twominal_program'
+      builtin bind -m "$__twominal_keymap" '"\e[5002~": "\C-x\C-^"'
+    fi
+  done
+  unset __twominal_keymap
 
   # bash 4.4 and later print PS0 as a command starts.
   if [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; then

@@ -128,6 +128,20 @@ pub struct Lexed {
 
 /// Reads `line` as `syntax` says.
 pub fn lex(line: &str, syntax: &Syntax) -> Lexed {
+    read(line, syntax).out
+}
+
+/// Whether the shell would ask for more of `line` rather than run it or reject it, so ↩ should
+/// start a new line instead (SCL-61): it ends inside a quote, a bracket, a substitution, a
+/// heredoc or a block such as `if … fi`, after a pipe, `&&` or `||`, or after a backslash. A
+/// line the shell rejects is not incomplete, whatever it ends in: ↩ runs it, and the shell says
+/// what is wrong.
+pub fn incomplete(line: &str, syntax: &Syntax) -> bool {
+    let lexer = read(line, syntax);
+    lexer.unended && !lexer.rejected
+}
+
+fn read<'a>(line: &'a str, syntax: &Syntax) -> Lexer<'a> {
     let mut lexer = Lexer {
         line,
         bytes: line.as_bytes(),
@@ -136,9 +150,11 @@ pub fn lex(line: &str, syntax: &Syntax) -> Lexed {
         out: Lexed::default(),
         heredocs: Vec::new(),
         backquotes: 0,
+        unended: false,
+        rejected: false,
     };
     lexer.list(End::Top);
-    lexer.out
+    lexer
 }
 
 /// The words of `line`, read as bash reads it.
@@ -232,6 +248,43 @@ struct State {
     /// After `coproc`: its next word may be its name.
     coproc: bool,
     redirect: Option<Redirect>,
+    /// The blocks open, innermost last.
+    blocks: Vec<Open>,
+    /// A pipe, `&&` or `||` waits for its command: blank lines and comments go on waiting.
+    waiting: bool,
+}
+
+/// A block that a keyword opens and another closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    /// `if` … `fi`.
+    If,
+    /// `while`, `until`, `for`, `select`, zsh's `repeat` … `done`.
+    Loop,
+    /// `case` … `in` … `esac`.
+    Case,
+    /// zsh's `foreach` … `end`.
+    Foreach,
+}
+
+/// An open block, and how far it got.
+#[derive(Clone, Copy, Debug)]
+struct Open {
+    block: Block,
+    /// Its body began: `then` or `do` came, so only its closing keyword ends it.
+    body: bool,
+    /// Its head is words rather than commands, as `for`'s, `select`'s and `repeat`'s: a command
+    /// where `do` should be is zsh's short form, which the command alone ends.
+    words: bool,
+}
+
+impl Open {
+    /// Whether the shell still waits for the block to close. Before its body, zsh may yet read
+    /// `if`, `while` and `until` in a short form (`if [[ -f x ]] print yes`), so only a head of
+    /// words counts there.
+    fn waits(&self, zsh: bool) -> bool {
+        self.body || !zsh || self.words
+    }
 }
 
 impl State {
@@ -245,7 +298,25 @@ impl State {
             groups: Vec::new(),
             coproc: false,
             redirect: None,
+            blocks: Vec::new(),
+            waiting: false,
         }
+    }
+
+    fn open(&mut self, block: Block, body: bool, words: bool) {
+        self.blocks.push(Open { block, body, words });
+    }
+
+    /// `then`, `do` or a `case`'s `in`: the innermost block's body begins, if it is `block`.
+    fn begin_body(&mut self, block: Block) {
+        if let Some(open) = self.blocks.last_mut().filter(|open| open.block == block) {
+            open.body = true;
+        }
+    }
+
+    /// Whether a block still waits for its closing keyword.
+    fn blocks_wait(&self, zsh: bool) -> bool {
+        self.blocks.iter().any(|open| open.waits(zsh))
     }
 
     /// A command comes next. `need` says whether one must come before a separator.
@@ -291,6 +362,10 @@ struct Lexer<'a> {
     heredocs: Vec<(String, bool)>,
     /// Backquote substitutions open around here.
     backquotes: usize,
+    /// The line ends with something open, for which the shell would ask for more (SCL-61).
+    unended: bool,
+    /// The line holds something the shell rejects.
+    rejected: bool,
 }
 
 /// Whether `c` ends an unquoted word.
@@ -322,6 +397,23 @@ impl Lexer<'_> {
 
     fn pair(&mut self, open: (usize, usize), close: (usize, usize)) {
         self.out.pairs.push(Pair { open, close });
+    }
+
+    /// Marks what the shell rejects.
+    fn reject(&mut self, start: usize, end: usize) {
+        self.token(start, end, TokenKind::Error);
+        self.rejected = true;
+    }
+
+    /// Marks the opening of a quote or bracket left open. Where the line ends, the shell asks
+    /// for more; before the backquote that closes what holds it, it is an error.
+    fn left_open(&mut self, start: usize, end: usize) {
+        self.token(start, end, TokenKind::Error);
+        if self.pos >= self.line.len() {
+            self.unended = true;
+        } else {
+            self.rejected = true;
+        }
     }
 
     /// Adds the character at the cursor to `text`, and moves past it.
@@ -365,16 +457,20 @@ impl Lexer<'_> {
             self.blanks();
             let at = self.pos;
             let Some(c) = self.peek() else {
-                self.unclosed(&st);
+                self.unclosed(&st, true);
                 return None;
             };
             if matches!(st.expect, Expect::Pattern { .. }) && self.pattern(&mut st) {
                 continue;
             }
+            // Anything but a blank line or a comment gives a waiting pipe its command, or
+            // shows it never comes.
+            let waiting = std::mem::take(&mut st.waiting);
             match c {
                 b'\n' => {
                     self.pos += 1;
                     self.newline(&mut st);
+                    st.waiting = waiting;
                 }
                 b'#' if self.syntax.comments => {
                     let stop = self.line[at..]
@@ -382,25 +478,29 @@ impl Lexer<'_> {
                         .map_or(self.line.len(), |n| at + n);
                     self.token(at, stop, TokenKind::Comment);
                     self.pos = stop;
+                    st.waiting = waiting;
                 }
                 b')' if end == End::Paren => {
+                    st.waiting = waiting;
                     self.pos += 1;
-                    self.unclosed(&st);
+                    self.unclosed(&st, false);
                     return Some(at);
                 }
                 b')' => {
                     self.pos += 1;
-                    self.token(at, at + 1, TokenKind::Error);
+                    self.reject(at, at + 1);
                     st.closed(false);
                 }
                 b'`' if end == End::Backquote => {
+                    st.waiting = waiting;
                     self.pos += 1;
-                    self.unclosed(&st);
+                    self.unclosed(&st, false);
                     return Some(at);
                 }
                 // The end of a backquote substitution this list is inside.
                 b'`' if self.closes_backquote() => {
-                    self.unclosed(&st);
+                    st.waiting = waiting;
+                    self.unclosed(&st, false);
                     return None;
                 }
                 b';' | b'|' => self.separator(&mut st),
@@ -414,10 +514,19 @@ impl Lexer<'_> {
         }
     }
 
-    /// Marks the groups still open at the end of a list.
-    fn unclosed(&mut self, st: &State) {
+    /// Marks the groups still open at the end of a list. With them, a block not yet closed, a
+    /// pipe waiting for its command, or a heredoc waiting for its text make the shell ask for
+    /// more when the line `ended` there; when a `)` or backquote ended the list, they are
+    /// errors.
+    fn unclosed(&mut self, st: &State, ended: bool) {
         for &open in &st.groups {
             self.token(open, open + 1, TokenKind::Error);
+        }
+        let open = !st.groups.is_empty() || st.waiting || st.blocks_wait(self.syntax.zsh());
+        if ended {
+            self.unended |= open || !self.heredocs.is_empty();
+        } else {
+            self.rejected |= open;
         }
     }
 
@@ -438,6 +547,7 @@ impl Lexer<'_> {
                 if self.pos >= self.line.len() {
                     // Unfinished, the text runs to the end; the shell asks for more.
                     self.token(start, self.pos, TokenKind::String);
+                    self.unended = true;
                     return;
                 }
                 let line_end = self.line[self.pos..]
@@ -487,20 +597,21 @@ impl Lexer<'_> {
                     open: None,
                 };
             } else {
-                self.token(at, self.pos, TokenKind::Error);
+                self.reject(at, self.pos);
                 st.command(true);
             }
             return;
         }
         // zsh lets an empty command end with `;`; bash does not.
         let error = st.need_command && (op != ";" || !zsh);
-        let kind = if error {
-            TokenKind::Error
+        if error {
+            self.reject(at, self.pos);
         } else {
-            TokenKind::Operator
-        };
-        self.token(at, self.pos, kind);
+            self.token(at, self.pos, TokenKind::Operator);
+        }
         st.command(true);
+        // What comes after these is a command the line cannot end without.
+        st.waiting = !error && matches!(op, "|" | "|&" | "&&" | "||");
     }
 
     /// A redirection's operator; the word after it is its target.
@@ -647,6 +758,7 @@ impl Lexer<'_> {
                 self.out.words[index].command = false;
                 self.token(start, end, TokenKind::Keyword);
                 st.cases += 1;
+                st.begin_body(Block::Case);
                 st.expect = Expect::Pattern {
                     started: false,
                     open: None,
@@ -680,6 +792,7 @@ impl Lexer<'_> {
             self.keyword(st, index, raw);
             return;
         }
+        self.after_head(st);
         if let Some((name_end, _)) = assignment(raw) {
             self.set_role(index, Role::Assignment);
             self.token(start, start + name_end, TokenKind::Variable);
@@ -723,6 +836,23 @@ impl Lexer<'_> {
         let (start, end, _) = self.word_at(index);
         self.set_role(index, Role::Keyword);
         self.token(start, end, TokenKind::Keyword);
+        let zsh = self.syntax.zsh();
+        match word {
+            // These go on or end a block, or a group.
+            "do" | "then" | "elif" | "else" | "fi" | "done" | "esac" | "end" | "}" | "always" => {}
+            // A group straight after a block's head is its body, as in `for x in a; { … }`, or
+            // zsh's `if [[ … ]] { … }`; the group closes it.
+            "{" => {
+                if st
+                    .blocks
+                    .last()
+                    .is_some_and(|open| !open.body && (open.words || zsh))
+                {
+                    st.blocks.pop();
+                }
+            }
+            _ => self.after_head(st),
+        }
         match word {
             "{" => {
                 st.command(true);
@@ -733,11 +863,31 @@ impl Lexer<'_> {
                 self.test(start);
                 st.closed(false);
             }
+            "if" | "while" | "until" => {
+                let block = if word == "if" { Block::If } else { Block::Loop };
+                st.open(block, false, false);
+                st.command(true);
+            }
+            "then" => {
+                st.begin_body(Block::If);
+                st.command(true);
+            }
+            "do" => {
+                st.begin_body(Block::Loop);
+                st.command(true);
+            }
             "case" => {
+                st.open(Block::Case, false, false);
                 st.expect = Expect::CaseWord;
                 st.need_command = false;
             }
             "for" | "select" | "foreach" => {
+                // `foreach` has no other form: only `end` closes it.
+                if word == "foreach" {
+                    st.open(Block::Foreach, true, true);
+                } else {
+                    st.open(Block::Loop, false, true);
+                }
                 st.expect = Expect::LoopNames;
                 st.need_command = false;
             }
@@ -746,6 +896,7 @@ impl Lexer<'_> {
                 st.need_command = false;
             }
             "repeat" => {
+                st.open(Block::Loop, false, true);
                 st.expect = Expect::RepeatCount;
                 st.need_command = false;
             }
@@ -764,17 +915,55 @@ impl Lexer<'_> {
                 if word == "esac" {
                     st.cases = st.cases.saturating_sub(1);
                 }
+                let block = match word {
+                    "fi" => Block::If,
+                    "done" => Block::Loop,
+                    "esac" => Block::Case,
+                    _ => Block::Foreach,
+                };
+                self.close_block(st, block);
                 st.closed(false);
             }
             _ => st.command(true),
         }
     }
 
+    /// A command where a block's head of words ended: in zsh the short form's body, which ends
+    /// the block with it (`for x (a b) print $x`); bash wants `do`.
+    fn after_head(&mut self, st: &mut State) {
+        if st
+            .blocks
+            .last()
+            .is_some_and(|open| open.words && !open.body)
+        {
+            if self.syntax.zsh() {
+                st.blocks.pop();
+            } else {
+                self.rejected = true;
+            }
+        }
+    }
+
+    /// A keyword that closes `block`: the innermost one open must be such a block, its body
+    /// begun. In zsh, blocks never past their head are short forms that ended on their own.
+    fn close_block(&mut self, st: &mut State, block: Block) {
+        let zsh = self.syntax.zsh();
+        while let Some(open) = st.blocks.pop() {
+            if open.block == block && open.body {
+                return;
+            }
+            if !zsh || open.body {
+                break;
+            }
+        }
+        self.rejected = true;
+    }
+
     /// A `}` at `at` closes the innermost group; with none open, both shells reject it.
     fn close_group(&mut self, st: &mut State, at: usize) {
         match st.groups.pop() {
             Some(open) => self.pair((open, open + 1), (at, at + 1)),
-            None => self.token(at, at + 1, TokenKind::Error),
+            None => self.reject(at, at + 1),
         }
         st.closed(true);
     }
@@ -842,6 +1031,7 @@ impl Lexer<'_> {
         }
         match st.expect {
             Expect::Command | Expect::Precommand { .. } => {
+                self.after_head(st);
                 if self.at(1) == Some(b'(') && self.arithmetic(at, 2, b'(', b')', true) {
                     st.closed(false);
                     return;
@@ -853,7 +1043,7 @@ impl Lexer<'_> {
                         self.token(close, close + 1, TokenKind::Operator);
                         self.pair((at, at + 1), (close, close + 1));
                     }
-                    None => self.token(at, at + 1, TokenKind::Error),
+                    None => self.left_open(at, at + 1),
                 }
                 st.closed(false);
             }
@@ -873,11 +1063,11 @@ impl Lexer<'_> {
                     }
                     match self.peek() {
                         None => {
-                            self.token(at, at + 1, TokenKind::Error);
+                            self.left_open(at, at + 1);
                             break;
                         }
                         _ if self.closes_backquote() => {
-                            self.token(at, at + 1, TokenKind::Error);
+                            self.left_open(at, at + 1);
                             break;
                         }
                         Some(b')') => {
@@ -924,9 +1114,9 @@ impl Lexer<'_> {
                 true
             }
             Err(Unended::Line) => {
-                self.token(at, inside, TokenKind::Error);
                 self.parameters(inside, self.line.len());
                 self.pos = self.line.len();
+                self.left_open(at, inside);
                 true
             }
             Err(Unended::Mismatch) => false,
@@ -996,11 +1186,11 @@ impl Lexer<'_> {
             let at = self.pos;
             match self.peek() {
                 None => {
-                    self.token(open, open + 2, TokenKind::Error);
+                    self.left_open(open, open + 2);
                     return;
                 }
                 _ if self.closes_backquote() => {
-                    self.token(open, open + 2, TokenKind::Error);
+                    self.left_open(open, open + 2);
                     return;
                 }
                 Some(b'\\') if self.at(1) == Some(b'\n') => self.pos += 2,
@@ -1168,7 +1358,8 @@ impl Lexer<'_> {
                     match self.peek() {
                         Some(b'\n') => self.pos += 1,
                         Some(_) => self.take_char(&mut text),
-                        None => {}
+                        // A backslash at the end joins the next line on: the shell asks for it.
+                        None => self.unended = true,
                     }
                 }
                 b'\'' => {
@@ -1253,7 +1444,7 @@ impl Lexer<'_> {
             }
         }
         self.token(at, self.pos, TokenKind::String);
-        self.token(at, open_end, TokenKind::Error);
+        self.left_open(at, open_end);
     }
 
     /// `"…"` from `at`, its opening ending at `open_end` (`$"…"` has two characters), with the
@@ -1292,7 +1483,7 @@ impl Lexer<'_> {
             }
         }
         self.token(at, self.pos, TokenKind::String);
-        self.token(at, open_end, TokenKind::Error);
+        self.left_open(at, open_end);
     }
 
     /// What starts with `$`: a parameter, a substitution, arithmetic, or a quote.
@@ -1364,7 +1555,7 @@ impl Lexer<'_> {
                 self.token(close, close + 1, TokenKind::Operator);
                 self.pair((at, at + open_len), (close, close + 1));
             }
-            None => self.token(at, at + open_len, TokenKind::Error),
+            None => self.left_open(at, at + open_len),
         }
     }
 
@@ -1380,7 +1571,7 @@ impl Lexer<'_> {
                 self.token(close, close + 1, TokenKind::Operator);
                 self.pair((at, at + 1), (close, close + 1));
             }
-            None => self.token(at, at + 1, TokenKind::Error),
+            None => self.left_open(at, at + 1),
         }
     }
 
@@ -1415,7 +1606,7 @@ impl Lexer<'_> {
             }
         }
         self.token(at, self.pos, TokenKind::Variable);
-        self.token(at, at + 2, TokenKind::Error);
+        self.left_open(at, at + 2);
     }
 
     /// The elements of an array assigned with `NAME=(…)`, whose `(` is at `at`.
@@ -1428,11 +1619,11 @@ impl Lexer<'_> {
             }
             match self.peek() {
                 None => {
-                    self.token(at, at + 1, TokenKind::Error);
+                    self.left_open(at, at + 1);
                     return;
                 }
                 _ if self.closes_backquote() => {
-                    self.token(at, at + 1, TokenKind::Error);
+                    self.left_open(at, at + 1);
                     return;
                 }
                 Some(b')') => {
@@ -1451,7 +1642,7 @@ impl Lexer<'_> {
                 }
                 // `;`, `&`, `|`, `<` and `>` have no place in an array.
                 Some(c) if ends_word(c) => {
-                    self.token(self.pos, self.pos + 1, TokenKind::Error);
+                    self.reject(self.pos, self.pos + 1);
                     self.pos += 1;
                 }
                 Some(_) => {
@@ -1883,6 +2074,114 @@ mod tests {
         assert_eq!(errors("echo a}", zsh()), ["}"]);
         assert!(errors("echo } a}", bash()).is_empty());
         assert_eq!(errors("{ echo a}", bash()), ["{"]);
+    }
+
+    #[test]
+    fn incomplete_lines_are_what_the_shells_continue() {
+        for syntax in [bash(), zsh()] {
+            for line in [
+                "echo 'abc",
+                "echo \"abc",
+                "echo `ls",
+                "echo $(ls",
+                "echo ${x",
+                "(ls",
+                "cat <(ls",
+                "a=(1 2",
+                "x=$((1+2",
+                "((x = 1",
+                "[[ -f x",
+                "{ echo hi",
+                "ls |",
+                "ls |&",
+                "ls &&",
+                "ls ||\n",
+                "ls |\n\n",
+                "echo \\",
+                "cat <<EOF",
+                "cat <<EOF; ls",
+                "cat <<EOF\nnever ends",
+                "cat <<-EOF\n\tx",
+                "case x in",
+                "case x in a) ls;;",
+                "if x; then",
+                "if x; then y; else",
+                "if x; then y; elif z; then",
+                "while true; do",
+                "until x; do y",
+                "for i in 1 2; do echo $i",
+                "select x in a b; do",
+                "for x in a; do if y; then z; fi",
+                "if x; then\n  for i in 1; do :; done",
+                "echo $(if x; then",
+                "for i in 1 2",
+            ] {
+                assert!(incomplete(line, &syntax), "{line:?} in {syntax:?}");
+            }
+            for line in [
+                "",
+                "  \n",
+                "ls",
+                "ls;",
+                "ls &",
+                "echo \\\\",
+                "echo '\\'",
+                "echo \"a\"",
+                "ls \\\n",
+                "ls \\\n-l",
+                "ls |\ngrep x",
+                "if x; then y; fi",
+                "for i in 1; do :; done",
+                "while true; do :; done",
+                "case x in a) ls;; esac",
+                "cat <<EOF\nx\nEOF",
+                "{ echo hi; }",
+                "(ls)",
+                "echo $(ls) `pwd` ${x}",
+                "for i in 1; { echo $i; }",
+                "find . -name '*.rs' -exec grep -l x {} \\;",
+                "awk '{print $1}' f | sort | uniq -c",
+                "case $x in a|b) echo;; *) :;; esac",
+                "f() { echo; }",
+                "if { true; }; then echo; fi",
+                "if x; then { y; }; fi",
+                "echo done fi esac",
+                "while read -r l; do echo \"$l\"; done < f",
+                "x=$(cat <<'EOF'\nhi\nEOF\n)",
+                "ls &&\n# more\nmake",
+                // What the shell rejects runs, for the shell to say so.
+                "ls )\necho 'a",
+                "| ls &&",
+                "fi\nif x; then",
+                "while x; done; if y; then",
+                "(if x; then) &&",
+                "echo $(ls |) &&",
+            ] {
+                assert!(!incomplete(line, &syntax), "{line:?} in {syntax:?}");
+            }
+        }
+        // bash waits for the rest of a block's head, and reads `#` as a comment.
+        for line in ["if x", "while true", "case x", "ls | # more"] {
+            assert!(incomplete(line, &bash()), "{line:?}");
+        }
+        // A command where bash wants `do` is wrong; in zsh it is the short form's body.
+        assert!(!incomplete("for x in a b; echo $x; if y; then", &bash()));
+        for line in [
+            "for x in a b; print $x",
+            "for x (a b) print $x",
+            "for x (a b) { print $x }",
+            "for ((i = 0; i < 3; i++)) print $i",
+            "repeat 3 print hi",
+            "if [[ -f x ]] print yes",
+            "if [[ -f x ]] { print yes }",
+            "foreach x (a b)\nprint $x\nend",
+            "if x",
+        ] {
+            assert!(!incomplete(line, &zsh()), "{line:?}");
+        }
+        for line in ["for x (a b)", "repeat 3", "foreach x (a b)\nprint $x"] {
+            assert!(incomplete(line, &zsh()), "{line:?}");
+        }
     }
 
     #[test]

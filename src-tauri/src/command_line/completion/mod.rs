@@ -34,6 +34,7 @@ use crate::shell::names::ShellNames;
 use crate::shell::words::Syntax;
 use builtin::{Args, Git, GitWant};
 pub use commands::Commands;
+pub use context::{command_at, word_at, CommandAt};
 use context::{Quoting, Target, What};
 use files::Filter;
 use matching::{Matcher, Tier};

@@ -5,6 +5,10 @@
 //! bash 3.2 cannot set its line from a function, so commands are typed into readline. Tabs and
 //! newlines are quoted with ⌃V, so readline inserts them rather than completing or running, and
 //! the whole command reaches bash as one line, recorded as one history entry.
+//!
+//! A program to run at the prompt, such as the user's editor or `man` (SCL-63, SCL-64), goes
+//! through a file: the function a key runs (`bind -x`) can't read what follows the key, which
+//! readline may already have taken. The session names the file at launch.
 
 use std::path::Path;
 
@@ -20,11 +24,15 @@ const LEFT: &str = "\x1b[D";
 
 /// Starts bash with the integration as its init file. argv[0] does not begin with `-`: as a
 /// login shell, bash would not read it.
-pub fn launch(command: &mut ShellCommand, scripts: &Path, token: &str) {
+pub fn launch(command: &mut ShellCommand, scripts: &Path, token: &str, program: Option<&Path>) {
     command.login = false;
     let init = scripts.join("bash/twominal.bash");
     command.args = vec!["--init-file".into(), init.to_string_lossy().into_owned()];
     command.env.push(("TWOMINAL_TOKEN".into(), token.into()));
+    if let Some(program) = program {
+        let program = program.to_string_lossy().into_owned();
+        command.env.push(("TWOMINAL_PROGRAM".into(), program));
+    }
 }
 
 /// `text` as keys that make readline insert it as it is.
@@ -50,6 +58,11 @@ pub fn hand_off(before: &str, after: &str) -> Vec<u8> {
     keys.push_str(&typed(after));
     keys.push_str(&LEFT.repeat(after.chars().count()));
     keys.into_bytes()
+}
+
+/// Runs the command in the session's program file at the prompt.
+pub fn program() -> Vec<u8> {
+    b"\x1b[5002~".to_vec()
 }
 
 /// The commands in a bash history file, oldest first, each with when it ran. With

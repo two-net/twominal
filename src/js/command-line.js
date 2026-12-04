@@ -20,13 +20,18 @@
 // undo and redo go through: typing a word at a time, deleting a run at a time, everything else
 // one change at a time (SCL-60).
 //
-// Keys it does not handle yet hand the line to the shell's own line editor, which goes on with it
-// until the next prompt, so nothing is lost before the other features arrive (REL-04).
+// The standard editing keys move and delete by character, word and line; what ⌃W, ⌥⌫, ⌃U and ⌃K
+// delete goes to a kill ring that ⌃Y yanks from (SCL-60). A word, here as for ⌥→ taking a
+// suggestion's next word, runs up to the next blank or just past a `/`, so a path goes a
+// directory at a time. ⌥↩ starts a new line (SCL-61), and ⌥S toggles `sudo` (SCL-62).
+//
+// Keys it does not handle hand the line to the shell's own line editor, which goes on with it
+// until the next prompt, so nothing is lost (REL-04).
 //
 // This module is plain data and pure functions, tested without a window.
 
 import { charWidth } from "./cell-width.js";
-import { encodeKey } from "./keys.js";
+import { encodeKey, metaChar } from "./keys.js";
 import { FLAG } from "./terminal-view.js";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -55,6 +60,8 @@ const PAIR_BACKGROUND = "match-focused";
 const MATCH_BACKGROUND = "match";
 /** How many steps undo goes back. */
 const UNDO_STEPS = 100;
+/** How many kills the kill ring keeps. */
+const KILLS = 16;
 
 /** The command being edited: its text, the cursor as an index into it, and a suggestion. */
 export class CommandLine {
@@ -74,6 +81,10 @@ export class CommandLine {
     this.group = null;
     /** Words a Space asked to expand, not answered yet: the text up to the space, and the end. */
     this.pending = [];
+    /** Text deleted by ⌃W, ⌥⌫, ⌃U and ⌃K, oldest first, for ⌃Y; kept from prompt to prompt. */
+    this.kills = [];
+    /** The text and cursor the last kill left, so the next one straight after joins it. */
+    this.killed = null;
   }
 
   get empty() {
@@ -175,7 +186,7 @@ export class CommandLine {
    * past a `/`, so a path comes a directory at a time (SCL-11).
    */
   acceptWord() {
-    const word = /^\s*(?:[^\s/]+\/?|\/)/.exec(this.suggestion)?.[0] ?? this.suggestion;
+    const word = WORD_AFTER.exec(this.suggestion)?.[0] ?? this.suggestion;
     this.text += word;
     this.cursor = this.text.length;
   }
@@ -189,7 +200,10 @@ export class CommandLine {
     return this.text.slice(this.cursor);
   }
 
-  /** Empties the line for a new command: nothing to undo, nothing waiting to expand. */
+  /**
+   * Empties the line for a new command: nothing to undo, nothing waiting to expand. The kill ring
+   * stays, as the shell's own does.
+   */
   clear() {
     this.text = "";
     this.cursor = 0;
@@ -200,6 +214,72 @@ export class CommandLine {
     this.redos = [];
     this.group = null;
     this.pending = [];
+    this.killed = null;
+  }
+
+  /** Puts the cursor at `index`, as a click does (SCL-60): a move, taking no suggestion. */
+  moveTo(index) {
+    const to = Math.max(0, Math.min(index, this.text.length));
+    record(this, null, false, () => {
+      this.cursor = to;
+    });
+  }
+
+  /**
+   * Puts `sudo ` before the command, or takes it away if it is there already (SCL-62). On an
+   * empty line it goes before `previous`, the last command run, which takes the line's place. The
+   * cursor stays on the same character. One undo step.
+   */
+  toggleSudo(previous = "") {
+    record(this, null, false, () => {
+      if (this.empty) {
+        if (!previous) return;
+        this.text = cleanText(previous);
+        this.cursor = this.text.length;
+      }
+      const lead = /^\s*/.exec(this.text)[0].length;
+      const sudo = /^sudo(?:[ \t]+|$)/.exec(this.text.slice(lead))?.[0];
+      if (sudo) {
+        this.text = this.text.slice(0, lead) + this.text.slice(lead + sudo.length);
+        if (this.cursor >= lead + sudo.length) this.cursor -= sudo.length;
+        else if (this.cursor > lead) this.cursor = lead;
+      } else {
+        this.text = this.text.slice(0, lead) + "sudo " + this.text.slice(lead);
+        if (this.cursor >= lead) this.cursor += "sudo ".length;
+      }
+    });
+  }
+
+  /**
+   * Deletes `start` to `end` into the kill ring, as a step of its own. A kill straight after
+   * another joins it, in the order the text stood, so ⌃Y brings both back at once.
+   */
+  kill(start, end) {
+    if (start >= end) return;
+    const text = this.text.slice(start, end);
+    const joins = this.killed?.text === this.text && this.killed.cursor === this.cursor && this.kills.length > 0;
+    if (joins) {
+      const last = this.kills.length - 1;
+      this.kills[last] = end <= this.cursor ? text + this.kills[last] : this.kills[last] + text;
+    } else {
+      this.kills.push(text);
+      if (this.kills.length > KILLS) this.kills.shift();
+    }
+    record(this, null, false, () => {
+      this.text = this.text.slice(0, start) + this.text.slice(end);
+      this.cursor = start;
+    });
+    this.killed = { text: this.text, cursor: this.cursor };
+  }
+
+  /** Puts back the latest kill at the cursor, as a step of its own (SCL-60). */
+  yank() {
+    const text = this.kills.at(-1);
+    if (!text) return;
+    record(this, null, false, () => {
+      this.text = this.before + text + this.after;
+      this.cursor += text.length;
+    });
   }
 
   /**
@@ -286,9 +366,28 @@ export class CommandLine {
   /**
    * Applies one of the edits `keyAction` names. → and End at the end take the suggestion; up and
    * down go to the line above or below in a command of several, at the same column. Deleting
-   * joins the step being deleted; taking a suggestion is a step of its own.
+   * joins the step being deleted; taking a suggestion is a step of its own, as is each kill.
+   * ⌃U and ⌃K kill to the ends of the cursor's line, and at an end take the line break, as the
+   * shell's own line editors do.
    */
   edit(name) {
+    const { text, cursor } = this;
+    switch (name) {
+      case "newline":
+        return this.insert("\n");
+      case "killWordBack":
+        return this.kill(wordStart(text, cursor), cursor);
+      case "killLineStart": {
+        const start = text.lastIndexOf("\n", cursor - 1) + 1;
+        return this.kill(start === cursor ? Math.max(0, cursor - 1) : start, cursor);
+      }
+      case "killLineEnd": {
+        const end = text.indexOf("\n", cursor);
+        return this.kill(cursor, end < 0 ? text.length : end === cursor ? end + 1 : end);
+      }
+      case "yank":
+        return this.yank();
+    }
     const deletes = name === "backspace" || name === "delete";
     record(this, deletes ? "delete" : null, false, () => {
       const { text, cursor } = this;
@@ -314,6 +413,12 @@ export class CommandLine {
         case "acceptWord":
           this.acceptWord();
           break;
+        case "wordLeft":
+          this.cursor = wordStart(text, cursor);
+          break;
+        case "wordRight":
+          this.cursor = wordEnd(text, cursor);
+          break;
         case "home":
           this.cursor = text.lastIndexOf("\n", cursor - 1) + 1;
           break;
@@ -338,6 +443,21 @@ export class CommandLine {
       }
     });
   }
+}
+
+// A word: a run up to the next blank or just past a `/`, or a lone `/`, after any blanks. ⌥→
+// takes a suggestion's words so too (SCL-11).
+const WORD_AFTER = /^\s*(?:[^\s/]+\/?|\/)/;
+const WORD_BEFORE = /(?:[^\s/]+\/?|\/)\s*$/;
+
+/** Where the word before `index` starts, past the blanks after it. */
+function wordStart(text, index) {
+  return WORD_BEFORE.exec(text.slice(0, index))?.index ?? 0;
+}
+
+/** Where the word after `index` ends, past the blanks before it. */
+function wordEnd(text, index) {
+  return index + (WORD_AFTER.exec(text.slice(index))?.[0].length ?? text.length - index);
 }
 
 /**
@@ -503,6 +623,13 @@ function nextBoundary(text, index) {
  * - `{ step }`: ↑ (-1) or ↓ (1): to the line above or below, else through the history (SCL-41);
  * - `{ search: true }`: search the history (SCL-42);
  * - `{ cancel: true }`: put back the line as typed before stepping through the history;
+ * - `{ dir }`: on an empty line, change to the directory before (-1) or after (1) in the tab's
+ *   history of them (SCL-66);
+ * - `{ sudo: true }`: toggle `sudo` (SCL-62);
+ * - `{ editor: true }`: edit the line in the user's editor (SCL-63);
+ * - `{ manual: true }`, `{ describe: true }`: the manual page of the command at the cursor, or its
+ *   one-line description (SCL-64);
+ * - `{ list: true }`: list the directory at the cursor, or the current one (SCL-65);
  * - `{ handOff }`: give the line to the shell's own line editor, then send these bytes;
  * - null: no key for the command line. Typed text arrives through the input element instead, and
  *   ⌘ shortcuts go to the menu.
@@ -512,6 +639,10 @@ function nextBoundary(text, index) {
  * (SCL-51). ⌥Space types a plain space, rather than the no-break space macOS gives it (SCL-24), and
  * expands like Space unless ⇧ is down too. ⌃P and ⌃N are ↑ and ↓, as in the shell's own line
  * editor; Esc cancels only while stepping through the history.
+ *
+ * ⌥←, ⌥→, ⌥⌫ and ⌥↩ type no character, so they work whatever the Option keys are set to (SCL-60,
+ * SCL-61). The ⌥ letters (⌥B and ⌥F, which move by word as in the shell; ⌥S, ⌥E, ⌥H, ⌥W, ⌥L) work
+ * with an Option key set to Meta (Appendix A), by the letter the key has on the user's layout.
  *
  * @param {{key: string, code: string, ctrlKey: boolean, altKey: boolean, shiftKey: boolean, metaKey: boolean}} event
  * @param {{appCursor?: boolean, optionAsMeta?: boolean, layout?: Record<string, [string, string]>}} mode
@@ -532,7 +663,23 @@ export function keyAction(event, mode, line) {
     if (key === "Escape" && line.walking) return { cancel: true };
   }
   if (key === "Tab" && !ctrl && !alt) return { complete: shift ? -1 : 1 };
-  if (alt && !ctrl && !shift && key === "ArrowRight" && line.suggestion) return { edit: "acceptWord" };
+  if (key === "F1" && !ctrl && !alt && !shift) return { manual: true };
+  if (alt && !ctrl && !shift) {
+    if (key === "Enter") return { edit: "newline" };
+    if (key === "Backspace") return { edit: "killWordBack" };
+    if (key === "ArrowLeft" || key === "ArrowRight") {
+      const forward = key === "ArrowRight";
+      if (forward && line.suggestion) return { edit: "acceptWord" };
+      if (empty) return { dir: forward ? 1 : -1 };
+      return { edit: forward ? "wordRight" : "wordLeft" };
+    }
+    const letter = mode.optionAsMeta ? metaChar(event, mode) : null;
+    const action = letter && META_ACTIONS[letter];
+    if (action) {
+      if (action.edit === "wordRight" && line.suggestion) return { edit: "acceptWord" };
+      return action;
+    }
+  }
   if (alt && !ctrl && event.code === "Space") return shift ? { insert: " " } : { insert: " ", expand: true };
   if (ctrl && !alt && !cmd) {
     const letter = (/^Key([A-Z])$/.exec(event.code)?.[1] ?? key).toLowerCase();
@@ -557,7 +704,27 @@ const PLAIN_EDITS = {
   Backspace: "backspace",
   Delete: "delete",
 };
-const CONTROL_EDITS = { a: "home", e: "end", b: "left", f: "right", h: "backspace" };
+const CONTROL_EDITS = {
+  a: "home",
+  e: "end",
+  b: "left",
+  f: "right",
+  h: "backspace",
+  w: "killWordBack",
+  u: "killLineStart",
+  k: "killLineEnd",
+  y: "yank",
+};
+// Option-as-Meta letters, by the character the key types on the user's layout.
+const META_ACTIONS = {
+  b: { edit: "wordLeft" },
+  f: { edit: "wordRight" },
+  s: { sudo: true },
+  e: { editor: true },
+  h: { manual: true },
+  w: { describe: true },
+  l: { list: true },
+};
 
 // Characters the Terminal Core puts several of in one run; anything else is a run of its own.
 const PLAIN = /^[\x20-\x7e─-▟]$/;
@@ -639,6 +806,65 @@ export function layoutCommandLine(text, cursor, col, cols, suggestion = "", maxR
 
   const rows = cells.map(packRuns);
   return { rows, cursor: found, height };
+}
+
+/**
+ * Where a click puts the cursor in `text`, laid out from column `col` of a grid `cols` wide as
+ * `layoutCommandLine` lays it (SCL-60): the place between characters nearest cell `[row, column]`
+ * of its rows, `right` saying whether the click fell on the cell's right half. A click above the
+ * line goes to its start; one below it, or on a row of the suggestion only, to its end.
+ */
+export function indexAtCell(text, col, cols, row, column, right = false) {
+  cols = Math.max(1, cols);
+  if (row < 0) return 0;
+  const invisible = new Set(invisibleChars(text).map(([index]) => index));
+  /** Each place the cursor can be, as `[row, col, index]`, laid out as `layoutCommandLine` does. */
+  const places = [];
+  let at = Math.min(col, cols);
+  let r = 0;
+  let filled = 0;
+  const newRow = () => {
+    r++;
+    at = 0;
+    filled = 0;
+  };
+  const place = (width) => {
+    if (at + width > cols) newRow();
+    at += width;
+    filled++;
+  };
+  const before = (index) => {
+    places.push([r, at, index]);
+    if (at >= cols) places.push([r + 1, 0, index]);
+  };
+  for (const { index, segment } of graphemes.segment(text)) {
+    before(index);
+    const startRow = r;
+    let i = index;
+    for (const char of segment) {
+      if (char === "\n") newRow();
+      else if (char === "\t") {
+        if (at >= cols) newRow();
+        for (let n = TAB_STOP - (at % TAB_STOP); n > 0 && at < cols; n--) place(1);
+      } else {
+        const width = charWidth(char.codePointAt(0));
+        if (width > 0 || (width === 0 && (invisible.has(i) || filled === 0))) place(Math.max(width, 1));
+      }
+      i += char.length;
+    }
+    // A character that didn't fit on the row starts the next one.
+    if (r > startRow && segment !== "\n") places.push([r, 0, index]);
+  }
+  before(text.length);
+
+  const x = column + (right ? 1 : 0);
+  let best = null;
+  for (const [placeRow, placeCol, index] of places) {
+    if (placeRow !== row) continue;
+    const distance = Math.abs(placeCol - x);
+    if (best === null || distance < best.distance) best = { distance, index };
+  }
+  return best?.index ?? text.length;
 }
 
 /** Joins plain cells that look alike into runs, as the Terminal Core sends them. */

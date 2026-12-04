@@ -3,7 +3,7 @@
 //! file, or an argument of some command; a command run through `sudo` and the like counts as
 //! the command.
 
-use super::builtin;
+use super::builtin::{self, Git};
 use crate::shell::words::{lex, Lexed, Role, Syntax, TokenKind, Word};
 
 /// The word being completed: the part of the line from its start to the cursor.
@@ -122,6 +122,67 @@ fn read(line: &str, lexed: &Lexed, index: usize, probe: bool) -> Target {
     }
 }
 
+/// The word of `line` that byte `cursor` is in, or ends: the innermost, as for `target`.
+pub fn word_at(line: &str, cursor: usize, syntax: &Syntax) -> Option<Word> {
+    lex(line, syntax)
+        .words
+        .into_iter()
+        .rev()
+        .find(|word| word.start <= cursor && cursor <= word.end)
+}
+
+/// A command, as ⌥H and ⌥W look it up (SCL-64).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandAt {
+    /// The name the shell looks the command up by: `git`, `ll`.
+    pub command: String,
+    /// What to call it: `git commit` for git's subcommand.
+    pub name: String,
+    /// The name of its manual page: `git-commit`.
+    pub page: String,
+}
+
+/// The command at byte `cursor` of `line`: the one the word there names, or the one it is an
+/// argument of, past `sudo` and the like. A git subcommand, or an argument of one, is that
+/// subcommand. `None` where the cursor is in no command, such as on an empty line.
+pub fn command_at(line: &str, cursor: usize, syntax: &Syntax) -> Option<CommandAt> {
+    let end = word_at(line, cursor, syntax).map_or(cursor, |word| word.end);
+    let target = target(line, end, syntax)?;
+    let command = match target.what {
+        What::Command if !target.text.is_empty() && !target.expands => {
+            let name = target.text.rsplit('/').next().unwrap_or(&target.text);
+            return Some(CommandAt {
+                command: name.to_owned(),
+                name: name.to_owned(),
+                page: name.to_owned(),
+            });
+        }
+        What::Argument { command, mut args } => {
+            if command == "git" {
+                if !target.text.is_empty() {
+                    args.push(target.text);
+                }
+                if let (Git::Argument { subcommand, .. }, _) = builtin::git(&args) {
+                    if !subcommand.is_empty() {
+                        return Some(CommandAt {
+                            name: format!("git {subcommand}"),
+                            page: format!("git-{subcommand}"),
+                            command,
+                        });
+                    }
+                }
+            }
+            command
+        }
+        _ => return None,
+    };
+    Some(CommandAt {
+        name: command.clone(),
+        page: command.clone(),
+        command,
+    })
+}
+
 /// Where the variable at the end of `text` starts, if it ends with one: `$`, `$NA` or `${NA`.
 pub fn variable_at(text: &str) -> Option<usize> {
     let at = text.rfind('$')?;
@@ -206,6 +267,42 @@ mod tests {
 
     fn at_end(line: &str) -> Option<Target> {
         target(line, line.len(), &Syntax::of(Adapter::Zsh))
+    }
+
+    #[test]
+    fn the_command_at_the_cursor_is_the_one_its_word_belongs_to() {
+        // The cursor marked with `@`.
+        let at = |marked: &str| {
+            let cursor = marked.find('@').unwrap();
+            let line = marked.replacen('@', "", 1);
+            command_at(&line, cursor, &Syntax::of(Adapter::Zsh))
+                .map(|found| (found.command, found.name, found.page))
+        };
+        let found = |command: &str, name: &str, page: &str| {
+            Some((command.to_owned(), name.to_owned(), page.to_owned()))
+        };
+        assert_eq!(at("l@s -la"), found("ls", "ls", "ls"));
+        assert_eq!(at("ls -la@ ~"), found("ls", "ls", "ls"));
+        assert_eq!(at("ls | gr@ep x"), found("grep", "grep", "grep"));
+        assert_eq!(
+            at("sudo -u root apt in@stall x"),
+            found("apt", "apt", "apt")
+        );
+        assert_eq!(at("su@do apt"), found("sudo", "sudo", "sudo"));
+        assert_eq!(at("/usr/bin/fi@nd ."), found("find", "find", "find"));
+        // git's subcommands have pages of their own.
+        assert_eq!(
+            at("git commit -m @x"),
+            found("git", "git commit", "git-commit")
+        );
+        assert_eq!(at("git com@mit"), found("git", "git commit", "git-commit"));
+        assert_eq!(at("git -C src lo@g"), found("git", "git log", "git-log"));
+        assert_eq!(at("gi@t"), found("git", "git", "git"));
+        assert_eq!(at("git @"), found("git", "git", "git"));
+        // No command: an empty line, a variable, a comment.
+        assert_eq!(at("@"), None);
+        assert_eq!(at("echo $HO@ME"), None);
+        assert_eq!(at("$ED@ITOR x"), None);
     }
 
     fn what(line: &str) -> What {

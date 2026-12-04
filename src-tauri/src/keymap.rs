@@ -1,7 +1,9 @@
 //! Keyboard shortcuts. One registry feeds both the menu and the Keyboard Shortcuts sheet (UI-06),
 //! so the sheet always lists what the menu actually does.
 //!
-//! Only implemented actions are registered; each feature adds its own when it lands.
+//! Only implemented actions are registered; each feature adds its own when it lands. The smart
+//! command line's own keys (Appendix A) are listed too, though the page handles them and they are
+//! no menu items.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +17,9 @@ pub enum Kind {
     Custom,
     /// A standard macOS menu item; listed for completeness.
     Predefined,
+    /// A key the smart command line handles on the page; listed, never a menu item, and not
+    /// rebindable until the Settings window can rebind it (SET-05, #18).
+    Key,
 }
 
 struct Action {
@@ -23,6 +28,8 @@ struct Action {
     group: &'static str,
     accelerator: Option<&'static str>,
     kind: Kind,
+    /// A `Kind::Key` action's keys, as the sheet shows them.
+    keys: Option<&'static str>,
 }
 
 const fn custom(
@@ -37,6 +44,7 @@ const fn custom(
         group,
         accelerator,
         kind: Kind::Custom,
+        keys: None,
     }
 }
 
@@ -52,6 +60,18 @@ const fn predefined(
         group,
         accelerator: Some(accelerator),
         kind: Kind::Predefined,
+        keys: None,
+    }
+}
+
+const fn key(id: &'static str, label: &'static str, keys: &'static str) -> Action {
+    Action {
+        id,
+        label,
+        group: COMMAND_LINE,
+        accelerator: None,
+        kind: Kind::Key,
+        keys: Some(keys),
     }
 }
 
@@ -104,10 +124,26 @@ const ACTIONS: &[Action] = &[
     custom("zoom-out", "Smaller", TERMINAL, Some("CmdOrCtrl+Minus")),
     custom("zoom-reset", "Actual Size", TERMINAL, Some("CmdOrCtrl+0")),
     custom("font-settings", "Font…", TERMINAL, None),
+    key("accept-suggestion", "Accept Suggestion", "→, End or ⌃F"),
+    key("accept-word", "Accept Next Word of Suggestion", "⌥→"),
+    key("complete", "Complete / Next Candidate", "⇥"),
+    key("previous-candidate", "Previous Candidate", "⇧⇥"),
+    key("history-prefix", "Search History for Typed Text", "↑ / ↓"),
+    key("history-search", "Interactive History Search", "⌃R"),
+    key("new-line", "New Line Without Running", "⌥↩"),
+    key("delete-word", "Delete Previous Word", "⌃W or ⌥⌫"),
+    key("delete-to-line-edge", "Delete to Line Start / End", "⌃U / ⌃K"),
+    key("yank", "Yank", "⌃Y"),
     // Undo and redo edits of the command line, an abbreviation's expansion included (SCL-51,
     // SCL-60).
     custom("undo", "Undo", COMMAND_LINE, Some("CmdOrCtrl+Z")),
     custom("redo", "Redo", COMMAND_LINE, Some("CmdOrCtrl+Shift+Z")),
+    key("toggle-sudo", "Toggle sudo", "⌥S"),
+    key("edit-in-editor", "Edit Command in Editor", "⌥E"),
+    key("manual", "Manual Page / One-Line Description", "⌥H or F1 / ⌥W"),
+    key("list-directory", "List Directory", "⌥L"),
+    key("directory-history", "Directory Back / Forward (Empty Line)", "⌥← / ⌥→"),
+    key("space-unexpanded", "Space Without Expanding an Abbreviation", "⇧Space"),
     custom("smart-command-line", "Smart Command Line", COMMAND_LINE, None),
     custom("smart-command-line-tab", "Smart Command Line in This Tab", COMMAND_LINE, None),
     // In the Settings window once it exists (SCL-44, #18).
@@ -129,7 +165,7 @@ pub struct Binding {
     pub group: &'static str,
     /// Accelerator in menu syntax, e.g. `CmdOrCtrl+Shift+BracketLeft`.
     pub accelerator: Option<String>,
-    /// The same in macOS glyphs, e.g. `⇧⌘[`.
+    /// The same in macOS glyphs, e.g. `⇧⌘[`; for a `Kind::Key` action, its keys.
     pub display: Option<String>,
     pub kind: Kind,
 }
@@ -145,11 +181,15 @@ pub fn bindings(overrides: &BTreeMap<String, String>) -> Vec<Binding> {
                     .map(str::to_owned),
                 _ => action.accelerator.map(str::to_owned),
             };
+            let display = match action.kind {
+                Kind::Key => action.keys.map(str::to_owned),
+                _ => accelerator.as_deref().map(display),
+            };
             Binding {
                 id: action.id,
                 label: action.label,
                 group: action.group,
-                display: accelerator.as_deref().map(display),
+                display,
                 accelerator,
                 kind: action.kind,
             }
@@ -278,5 +318,26 @@ mod tests {
         assert_eq!(find(&bindings, "new-tab").display.as_deref(), Some("⌥⌘T"));
         assert_eq!(find(&bindings, "close-tab").accelerator, None);
         assert_eq!(find(&bindings, "quit").display.as_deref(), Some("⌘Q"));
+    }
+
+    #[test]
+    fn command_line_keys_are_listed_but_not_rebound() {
+        let overrides = BTreeMap::from([("yank".to_owned(), "CmdOrCtrl+Y".to_owned())]);
+        let bindings = bindings(&overrides);
+        let yank = find(&bindings, "yank");
+        assert_eq!(
+            (yank.accelerator.as_deref(), yank.display.as_deref()),
+            (None, Some("⌃Y"))
+        );
+        assert_eq!(yank.group, COMMAND_LINE);
+        // In Appendix A's order, around the menu's Undo and Redo.
+        let ids: Vec<&str> = bindings
+            .iter()
+            .filter(|binding| binding.group == COMMAND_LINE && binding.display.is_some())
+            .map(|binding| binding.id)
+            .collect();
+        let at = |id: &str| ids.iter().position(|found| *found == id).unwrap();
+        assert!(at("accept-suggestion") == 0 && at("yank") < at("undo"));
+        assert!(at("redo") < at("toggle-sudo") && at("space-unexpanded") == ids.len() - 1);
     }
 }

@@ -1,14 +1,13 @@
 //! Editing the command line in the user's editor (SI-08, for SCL-63).
 //!
 //! The command goes into a private temporary file, the editor runs in the tab's terminal on that
-//! file, and the saved text comes back as the new command line. Running the editor in the tab
-//! and reading `VISUAL` and `EDITOR` from the shell, rather than from Twominal's own
-//! environment, come with the smart command line (#8, #14).
-#![cfg_attr(not(test), allow(dead_code))] // Used by ⌥E (#14).
+//! file, and the saved text comes back as the new command line. The session runs the editor at
+//! the shell's prompt, with `VISUAL` or `EDITOR` as the shell reported it rather than from
+//! Twominal's own environment.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,6 +33,24 @@ pub fn editor_command(env: impl Fn(&str) -> Option<String>, file: &Path) -> (Str
     )
 }
 
+/// `editor_command` as one line for the shell to run at its prompt, with `editor` the value the
+/// shell's `VISUAL`, else its `EDITOR`, has.
+pub fn editor_line(editor: Option<&str>, file: &Path) -> String {
+    let (program, args) = editor_command(
+        |name| {
+            (name == "VISUAL")
+                .then(|| editor.map(str::to_owned))
+                .flatten()
+        },
+        file,
+    );
+    std::iter::once(program)
+        .chain(args)
+        .map(|word| crate::shell::quote(&word))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A command line saved to a private file for the editor.
 pub struct EditBuffer {
     path: PathBuf,
@@ -48,9 +65,7 @@ impl EditBuffer {
 
     fn create_in(temp: &Path, text: &str, shell: Option<&str>) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = temp.join(format!("twominal-{}", std::process::id()));
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let dir = crate::platform::fs::private_temp_dir(temp)?;
         let extension = match shell {
             Some("zsh") => "zsh",
             Some("bash") => "bash",
@@ -93,6 +108,7 @@ impl Drop for EditBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn visual_wins_over_editor_over_vim() {
@@ -144,6 +160,20 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert_eq!(buffer.finish().unwrap(), "echo hi\necho there");
+    }
+
+    #[test]
+    fn the_shell_runs_the_editor_it_reported() {
+        let file = Path::new("/tmp/x/command-1.zsh");
+        assert_eq!(
+            editor_line(Some("code --wait"), file),
+            "/bin/sh -c 'code --wait \"$@\"' 'code --wait' /tmp/x/command-1.zsh"
+        );
+        assert_eq!(
+            editor_line(None, file),
+            "/bin/sh -c 'vim \"$@\"' vim /tmp/x/command-1.zsh"
+        );
+        assert_eq!(editor_line(Some(" "), file), editor_line(None, file));
     }
 
     #[test]

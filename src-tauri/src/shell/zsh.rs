@@ -1,10 +1,12 @@
 //! The zsh adapter. zsh stays a real login shell: Twominal points `ZDOTDIR` at its own `.zshenv`,
 //! which gives zsh back the user's `ZDOTDIR` and startup files before loading the integration.
 //!
-//! The integration binds two keys no keyboard sends. `ESC [ 5000 ~` reads text up to
+//! The integration binds three keys no keyboard sends. `ESC [ 5000 ~` reads text up to
 //! `ESC [ 201 ~`, the end of a bracketed paste, with zsh's own paste reader, and runs it as the
-//! line; `ESC [ 5001 ~` reads two such texts and leaves them on the line around the cursor.
-//! Reading the text as a paste means no key in it is taken as an editing command.
+//! line; `ESC [ 5001 ~` reads two such texts and leaves them on the line around the cursor;
+//! `ESC [ 5002 ~` reads a command and runs it at the prompt, such as the user's editor or `man`,
+//! then draws the prompt again. Reading the text as a paste means no key in it is taken as an
+//! editing command.
 
 use std::path::Path;
 
@@ -41,6 +43,11 @@ pub fn run(text: &str) -> Vec<u8> {
 /// Leaves `before` and `after` on zsh's line with the cursor between them.
 pub fn hand_off(before: &str, after: &str) -> Vec<u8> {
     format!("\x1b[5001~{before}{PASTE_END}{after}{PASTE_END}").into_bytes()
+}
+
+/// Runs `command` at the prompt, then takes back the line as it was.
+pub fn program(command: &str) -> Vec<u8> {
+    format!("\x1b[5002~{command}{PASTE_END}").into_bytes()
 }
 
 /// zsh's marker for a byte it stores changed: the byte that follows is the original XOR 32.
