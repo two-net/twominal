@@ -19,6 +19,13 @@ pub fn clipboard_write_text(text: String) -> Result<(), String> {
     }
 }
 
+/// The clipboard's plain text, or "" when it holds none, for Vim mode's put keys (VIM-07). The
+/// page asks only when the user presses `p` or `P`; programs never can (SEC-05).
+#[tauri::command]
+pub fn clipboard_read_text() -> String {
+    platform::clipboard::read_text().unwrap_or_default()
+}
+
 /// The installed monospaced font families and their real faces, for the Font dialog (FNT-01)
 /// and for synthesizing bold only where a family has none (FNT-11).
 #[tauri::command]

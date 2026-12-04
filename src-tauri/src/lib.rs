@@ -114,6 +114,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             services::bell_sound,
+            services::clipboard_read_text,
             services::clipboard_write_text,
             services::fonts_monospaced,
             services::open_external,

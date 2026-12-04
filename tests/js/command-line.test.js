@@ -725,3 +725,56 @@ test("a click moves the cursor without taking the suggestion, ending the step ty
   line.undo();
   assert.equal(line.text, "git ch");
 });
+
+test("a selection shows over the text it was made in (VIM-02)", () => {
+  const line = new CommandLine("foo bar", 0);
+  line.select([4, 7]);
+  assert.deepEqual(
+    Array.from(line.styles, (cell) => cell?.bg ?? null),
+    [null, null, null, null, "selection", "selection", "selection"],
+  );
+  line.insert("x");
+  assert.equal(line.styles[5]?.bg, undefined, "gone once the text changes");
+  line.select([0, 1]);
+  line.clear();
+  assert.equal(line.selected, null);
+});
+
+test("a cursor resting on the last character shows the suggestion, as in Vim's Normal mode (VIM-08)", () => {
+  const line = new CommandLine("git ch", 5);
+  line.suggest("git checkout");
+  assert.equal(line.suggestion, "", "between characters, only at the end");
+  line.onChar = true;
+  assert.equal(line.suggestion, "eckout");
+  line.cursor = 4;
+  assert.equal(line.suggestion, "");
+});
+
+test("the resting cursor stays on a character of its line, unless the line is empty", () => {
+  const rest = (text, cursor) => new CommandLine(text, cursor).restingCursor();
+  assert.equal(rest("abc", 3), 2);
+  assert.equal(rest("abc", 1), 1);
+  assert.equal(rest("ab\ncd", 2), 1, "not on the line break");
+  assert.equal(rest("ab\n\ncd", 3), 3, "an empty line holds it");
+  assert.equal(rest("", 0), 0);
+  assert.equal(rest("a😀", 3), 1, "on the start of a character");
+  assert.equal(rest("\nab", 0), 0);
+});
+
+test("steps since a checkpoint squash into one that undo takes back at once", () => {
+  const line = new CommandLine();
+  line.insert("one");
+  const mark = line.checkpoint();
+  line.insert(" two");
+  line.edit("killWordBack");
+  line.insert("three");
+  line.squash(mark);
+  assert.equal(line.text, "one three");
+  line.undo();
+  assert.equal(line.text, "one");
+  line.undo();
+  assert.equal(line.text, "");
+  line.redo();
+  line.redo();
+  assert.equal(line.text, "one three");
+});

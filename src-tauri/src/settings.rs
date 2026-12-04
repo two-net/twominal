@@ -63,6 +63,17 @@ pub struct Settings {
     /// Words the smart command line expands as they are typed (SCL-50). Set in the
     /// Abbreviations dialog until the settings file arrives (#18).
     pub abbreviations: Vec<Abbreviation>,
+    /// Standard or Vim keys edit the command line (VIM-01). Vim is opt-in (A-05).
+    pub command_line_editing: CommandLineEditing,
+    /// The Vim mode each new prompt starts in (VIM-02). Chosen in the settings file (#18).
+    pub vim_start_mode: VimStartMode,
+    /// Where Vim mode's yank, delete and put keep text (VIM-07). Chosen in the settings file
+    /// (#18).
+    pub vim_clipboard: VimClipboard,
+    /// Two keys that, typed one after the other in Insert mode, go to Normal mode, such as `jk`
+    /// (VIM-09); empty for none. Chosen in the settings file (#18), which keeps only two
+    /// printable characters that aren't blanks.
+    pub vim_escape_keys: String,
 }
 
 impl Default for Settings {
@@ -88,6 +99,10 @@ impl Default for Settings {
             completion_menu_rows: 10,
             history_size: 50_000,
             abbreviations: Vec::new(),
+            command_line_editing: CommandLineEditing::Standard,
+            vim_start_mode: VimStartMode::Insert,
+            vim_clipboard: VimClipboard::System,
+            vim_escape_keys: String::new(),
         }
     }
 }
@@ -246,6 +261,36 @@ impl AnimationSetting {
             Self::Off => Motion::Off,
         }
     }
+}
+
+/// The Command-line editing setting (VIM-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommandLineEditing {
+    /// The fish-style keys of §4.6.7.
+    Standard,
+    /// Modal editing with Vim's keys (Appendix B).
+    Vim,
+}
+
+/// The mode Vim mode starts each prompt in (VIM-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VimStartMode {
+    Insert,
+    #[allow(dead_code)] // Chosen in the settings file (#18).
+    Normal,
+}
+
+/// Where Vim mode's yank, delete and put keep text (VIM-07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VimClipboard {
+    /// The system clipboard, shared with other apps.
+    System,
+    /// Twominal's own register, shared by the window's tabs.
+    #[allow(dead_code)] // Chosen in the settings file (#18).
+    Registers,
 }
 
 /// Colour overrides for each theme, token name → `#rrggbb` or `#rrggbbaa` (THM-09). They are kept
@@ -580,6 +625,10 @@ mod tests {
         assert_eq!(settings["completionMenuRows"], 10);
         assert_eq!(settings["historySize"], 50_000);
         assert_eq!(settings["abbreviations"], serde_json::json!([]));
+        assert_eq!(settings["commandLineEditing"], "standard");
+        assert_eq!(settings["vimStartMode"], "insert");
+        assert_eq!(settings["vimClipboard"], "system");
+        assert_eq!(settings["vimEscapeKeys"], "");
         let font = &settings["font"];
         assert_eq!(font["family"], "Cascadia Code");
         assert_eq!(font["size"], 13);

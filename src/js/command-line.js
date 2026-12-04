@@ -28,6 +28,10 @@
 // Keys it does not handle hand the line to the shell's own line editor, which goes on with it
 // until the next prompt, so nothing is lost (REL-04).
 //
+// With Vim keys on (VIM-01), vim.js edits the same line: Normal and Visual mode rest the cursor
+// on a character (`onChar`), Visual mode's selection is drawn here (`select`), and a change
+// made of several steps, such as a whole insert, is one for undo (`squash`).
+//
 // This module is plain data and pure functions, tested without a window.
 
 import { charWidth } from "./cell-width.js";
@@ -58,6 +62,8 @@ const KEPT_TO_THEMSELVES = new Set(["unknown", "error"]);
 const PAIR_BACKGROUND = "match-focused";
 /** The background of the text a history step found (SCL-41). */
 const MATCH_BACKGROUND = "match";
+/** The background of Vim's Visual mode selection (VIM-02). */
+const SELECTION_BACKGROUND = "selection";
 /** How many steps undo goes back. */
 const UNDO_STEPS = 100;
 /** How many kills the kill ring keeps. */
@@ -85,6 +91,13 @@ export class CommandLine {
     this.kills = [];
     /** The text and cursor the last kill left, so the next one straight after joins it. */
     this.killed = null;
+    /** A range selected in Vim's Visual mode, and the text it is for, or null. */
+    this.selected = null;
+    /**
+     * Whether the cursor rests on a character rather than between two, as in Vim's Normal and
+     * Visual modes: on the last one, it is at the end for the suggestion (VIM-08).
+     */
+    this.onChar = false;
   }
 
   get empty() {
@@ -108,13 +121,44 @@ export class CommandLine {
     this.marked = range ? { text: this.text, range } : null;
   }
 
+  /** Selects `[start, end]` of the text as it now stands, as Vim's Visual mode does; null for none. */
+  select(range) {
+    this.selected = range ? { text: this.text, range } : null;
+  }
+
+  /**
+   * Where the cursor rests in Vim's Normal mode: on the character it is on, or the last one of
+   * its line when it is past them, unless the line is empty.
+   */
+  restingCursor() {
+    const { text, cursor } = this;
+    const start = cursor <= 0 ? 0 : text.lastIndexOf("\n", cursor - 1) + 1;
+    const next = text.indexOf("\n", start);
+    const end = next < 0 ? text.length : next;
+    return cursor < end || end === start ? cursor : previousBoundary(text, end);
+  }
+
+  /** Where undo stands now, for `squash`. */
+  checkpoint() {
+    return this.undos.length;
+  }
+
+  /** Makes every step since `checkpoint` gave `mark` one, which undo takes back at once. */
+  squash(mark) {
+    if (this.undos.length > mark + 1) this.undos.splice(mark + 1);
+    this.group = null;
+  }
+
   /**
    * The rest of the suggested command, shown after the cursor: only while the cursor ends the
-   * line and the line still begins the suggestion (SCL-12), else "".
+   * line, or rests on its last character (VIM-08), and the line still begins the suggestion
+   * (SCL-12), else "".
    */
   get suggestion() {
-    const { text, suggested } = this;
-    if (!text || this.cursor !== text.length || suggested.length <= text.length) return "";
+    const { text, suggested, cursor } = this;
+    if (!text || suggested.length <= text.length) return "";
+    const atEnd = cursor === text.length || (this.onChar && nextBoundary(text, cursor) === text.length);
+    if (!atEnd) return "";
     return suggested.startsWith(text) ? suggested.slice(text.length) : "";
   }
 
@@ -169,6 +213,9 @@ export class CommandLine {
         }
       }
     }
+    if (this.selected?.text === text) {
+      apply(this.selected.range, (cell) => ({ ...cell, bg: SELECTION_BACKGROUND }));
+    }
     for (const [index, length] of invisibleChars(text)) {
       apply([index, index + length], (cell) => ({ ...cell, flags: cell.flags | FLAG.INVISIBLE }));
     }
@@ -215,6 +262,7 @@ export class CommandLine {
     this.group = null;
     this.pending = [];
     this.killed = null;
+    this.selected = null;
   }
 
   /** Puts the cursor at `index`, as a click does (SCL-60): a move, taking no suggestion. */
@@ -510,7 +558,7 @@ export function cleanText(text) {
  * The part of `before` an edit replaced to make `after`: `before.slice(start, end)` became
  * `after.slice(start, newEnd)`, and the text around it is the same in both.
  */
-function editBetween(before, after) {
+export function editBetween(before, after) {
   const most = Math.min(before.length, after.length);
   let start = 0;
   while (start < most && before[start] === after[start]) start++;
@@ -568,7 +616,7 @@ export function invisibleChars(text) {
 }
 
 /** The start of the character, as the user sees one, before `index`. */
-function previousBoundary(text, index) {
+export function previousBoundary(text, index) {
   let previous = 0;
   for (const { index: start } of graphemes.segment(text)) {
     if (start >= index) break;
@@ -581,7 +629,7 @@ function previousBoundary(text, index) {
 const graphemeWidth = (segment) => Math.max(0, charWidth(segment.codePointAt(0)));
 
 /** How many cells the characters of `text` from `start` to `end` take. */
-function cellsBetween(text, start, end) {
+export function cellsBetween(text, start, end) {
   let cells = 0;
   for (const { segment } of graphemes.segment(text.slice(start, end))) cells += graphemeWidth(segment);
   return cells;
@@ -591,7 +639,7 @@ function cellsBetween(text, start, end) {
  * The index of the character `column` cells after `start`, before `end`: the one the column falls
  * on, or `end` when the text is shorter.
  */
-function indexAtColumn(text, start, end, column) {
+export function indexAtColumn(text, start, end, column) {
   let cells = 0;
   for (const { index, segment } of graphemes.segment(text.slice(start, end))) {
     const width = graphemeWidth(segment);
@@ -602,7 +650,7 @@ function indexAtColumn(text, start, end, column) {
 }
 
 /** The start of the character after the one at `index`. */
-function nextBoundary(text, index) {
+export function nextBoundary(text, index) {
   for (const { index: start, segment } of graphemes.segment(text)) {
     if (start + segment.length > index) return start + segment.length;
   }

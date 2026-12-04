@@ -291,6 +291,8 @@ export class TerminalView {
      */
     this.commandLine = null;
     this.lineLayout = null;
+    /** The shape the command line's cursor takes, such as Vim mode's (VIM-04), or null for the frame's. */
+    this.lineShape = null;
     this.shift = 0;
     /** How far the view is drawn from its frame for smooth scrolling, in lines (positive: down). */
     this.pixelScroll = 0;
@@ -344,11 +346,14 @@ export class TerminalView {
   /**
    * Shows the smart command line's text, cursor, highlighting and suggestion over the shell's
    * empty line, or takes it away with null. It is laid out again with every frame, from where
-   * the shell's cursor is then.
+   * the shell's cursor is then. Its cursor takes `shape`, as Vim mode's mode gives it (VIM-04),
+   * else the shape the shell's cursor has.
    *
    * @param {{text: string, cursor: number, suggestion?: string, suggested?: string, styles?: object[]} | null} line
+   * @param {{shape?: number | null}} options
    */
-  setCommandLine(line) {
+  setCommandLine(line, { shape = null } = {}) {
+    this.lineShape = line ? shape : null;
     const suggestion = line?.suggestion ?? "";
     if (!line?.text) this.shownSuggestion = null;
     // A new suggestion fades in; one that only gets shorter as it is typed does not (ANI-01).
@@ -361,12 +366,12 @@ export class TerminalView {
     this.placeCursor(this.drawnCursor());
   }
 
-  /** The cursor to draw: the command line's, in the frame cursor's shape, or the frame's. */
+  /** The cursor to draw: the command line's, in its own shape or the frame cursor's, or the frame's. */
   drawnCursor() {
     const layout = this.lineLayout;
     if (!layout || !this.frameCursor) return this.frameCursor;
     const [, , shape, blink] = this.frameCursor;
-    return [layout.row + layout.cursor[0], layout.cursor[1], shape, blink];
+    return [layout.row + layout.cursor[0], layout.cursor[1], this.lineShape ?? shape, blink];
   }
 
   drawCommandLine() {

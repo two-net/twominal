@@ -146,6 +146,8 @@ const ACTIONS: &[Action] = &[
     key("space-unexpanded", "Space Without Expanding an Abbreviation", "⇧Space"),
     custom("smart-command-line", "Smart Command Line", COMMAND_LINE, None),
     custom("smart-command-line-tab", "Smart Command Line in This Tab", COMMAND_LINE, None),
+    // Vim keys edit the command line (VIM-01), in every tab.
+    custom("vim-mode", "Vim Mode", COMMAND_LINE, None),
     // In the Settings window once it exists (SCL-44, #18).
     custom("clear-history", "Clear History…", COMMAND_LINE, None),
     // In the Settings window once it exists (SCL-52, #18).

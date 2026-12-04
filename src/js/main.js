@@ -2,14 +2,15 @@
 //
 // Every input event has one destination, decided here (SRS §6). Keys go to an open dialog or the
 // find bar when it has focus, else to the active tab: to its smart command line while the shell
-// waits at its prompt, else to its program, held until the shell is ready. Over the splash
+// waits at its prompt, with Vim's keys when they are on, else to its program, held until the
+// shell is ready. Over the splash
 // screen, a key or click first closes it. The mouse opens links with ⌘, goes to a program that
 // tracks the mouse, or selects text.
 
 import { mayExpand } from "./abbreviations.js";
 import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
-import { CommandLine, indexAtCell, keyAction } from "./command-line.js";
+import { CommandLine, indexAtCell, keyAction, nextBoundary } from "./command-line.js";
 import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
 import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
 import {
@@ -44,6 +45,7 @@ import { ScrollTracker } from "./scroll.js";
 import { Splash, splashKey } from "./splash.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
 import { MODE, TerminalView, exitMessage, failureReason, fitGrid, measureCell } from "./terminal-view.js";
+import { Vim } from "./vim.js";
 
 const appWindow = currentWindow();
 const init = await invoke("window_init");
@@ -188,7 +190,7 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
       splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
       cell: () => cell,
     }),
-    // Reported by Vim mode once it exists, private mode and the smart command line (UI-05).
+    // Reported by Vim mode, private mode and the smart command line (UI-05).
     indicators: { vimMode: null, private: isPrivate, scl: null },
     // Nothing typed here is stored, by Twominal or by the shell, nor reopened (SCL-45).
     private: isPrivate,
@@ -197,6 +199,8 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
     // The command being edited at the prompt, and whether the user turned it off here (SCL-06).
     commandLine: new CommandLine(),
     commandLineOff: false,
+    // Vim's keys for the command line, while the setting has them on (VIM-01).
+    vim: null,
     // Numbers the requests for suggestions, so only the latest one's answer shows (SCL-12).
     suggestions: 0,
     // Numbers the requests for highlighting, and the one whose answer shows (SCL-20).
@@ -230,6 +234,7 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
     // Counts starts, so events from an abandoned start are ignored.
     attempt: 0,
   });
+  syncVim(tab);
   showActive(previous);
   startSession(tab);
   return tab;
@@ -382,6 +387,7 @@ function onSessionEvent(tab, event) {
         tab.walk = null;
         tab.resumed = null;
         tab.commandLine.clear();
+        tab.vim?.reset(tab.commandLine, settings.vimStartMode);
       }
       tab.line = { state: event.state, seq: event.seq };
       lineChanged(tab);
@@ -797,9 +803,19 @@ function keyDown(tab, key, mode) {
       searchKey(tab, searchAction);
       return true;
     }
+    // With Vim's keys on, Vim takes Esc, and in Normal mode keys that read as commands; typed
+    // ones arrive as text (VIM-03, VIM-05).
+    const taker = tab.vim?.takes(key, { optionAsMeta: mode.optionAsMeta });
+    if (taker === "text") return false;
+    if (taker === "vim") {
+      vimKey(tab, key, mode);
+      return true;
+    }
     const line = tab.commandLine;
     const action = keyAction(key, mode, { empty: line.empty, suggestion: line.suggestion, walking: walking(tab) });
     if (!action) return false;
+    // Outside Insert mode, keys type nothing.
+    if (action.insert && tab.vim && tab.vim.mode !== "insert") return true;
     // Typing and deleting filter the menu and history search (SCL-32, SCL-42); any other key
     // closes them, then acts.
     const filters = Boolean(action.insert) || ["backspace", "delete"].includes(action.edit);
@@ -889,6 +905,7 @@ function flushInput() {
 function typeText(tab, text) {
   if (!tab || !text) return;
   if (tab.entering) holdInput(tab.entering.held, { text });
+  else if (editsCommandLine(tab) && tab.vim) vimType(tab, text);
   else if (editsCommandLine(tab)) {
     endWalk(tab);
     editCommandLine(tab, (line) => line.insert(text));
@@ -924,6 +941,11 @@ function pasteText(tab, text) {
 // completion that ends a word, expands the abbreviation before it, and ↩ the one at the cursor
 // (SCL-50). Keys typed before the shell is ready go to its own line editor as they are, and
 // expand nothing.
+//
+// With the Command-line editing setting on Vim (VIM-01), vim.js reads the keys first: Esc, and in
+// Normal and Visual mode the keys and typed text that make its commands. What it can't do on the
+// line it hands back as effects, carried out here: walking and searching the history, running
+// the command, and yanking to and putting from the system clipboard or a register (VIM-07).
 
 /** Whether the smart command line is on for `tab`, by the setting and the tab (SCL-06). */
 function commandLineOn(tab) {
@@ -937,9 +959,18 @@ function editsCommandLine(tab) {
   );
 }
 
-/** Draws the tab's command line while it edits, else takes it away. */
+/**
+ * Draws the tab's command line while it edits, else takes it away. With Vim's keys on, the
+ * cursor's shape and the indicator show the mode (VIM-04, UI-05).
+ */
 function showCommandLine(tab) {
-  tab.view.setCommandLine(editsCommandLine(tab) ? tab.commandLine : null);
+  const editing = editsCommandLine(tab);
+  tab.view.setCommandLine(editing ? tab.commandLine : null, { shape: editing ? tab.vim?.shape : null });
+  const vimMode = editing && tab.vim ? tab.vim.indicator : null;
+  if (tab.indicators.vimMode !== vimMode) {
+    tab.indicators.vimMode = vimMode;
+    if (tab === tabs.active) indicators.render(tab.indicators);
+  }
   if (tab === tabs.active) {
     overlays.layout();
     placeInput();
@@ -980,6 +1011,8 @@ function editCommandLine(tab, change) {
   const before = tab.commandLine.text;
   try {
     change(tab.commandLine);
+    // In Vim's Normal mode the cursor rests on a character, wherever the change put it.
+    tab.vim?.settle(tab.commandLine);
   } catch (error) {
     console.warn("The smart command line failed; the shell takes the line.", error);
     handOff(tab, "");
@@ -1143,6 +1176,112 @@ function showCompletion(tab) {
   overlays.show("completion", completionView.element, { anchor: "below", height: layout.height + 1 });
 }
 
+// Vim mode (§4.7.1). Its keys and typed text go to the tab's `Vim`, which edits the line and
+// says what else to do. Yanked and deleted text goes to the system clipboard, or to a register the
+// window's tabs share, by the setting (VIM-07). Either way the register remembers whether the
+// text was whole lines; text put from the clipboard that someone else wrote is whole lines when
+// it ends with a line break, as in Vim.
+
+/** The text Vim mode yanked or deleted last: `{text, linewise}`, or null. */
+let register = null;
+
+/** Turns Vim's keys on or off in `tab`, by the Command-line editing setting (VIM-01). */
+function syncVim(tab) {
+  const on = settings.commandLineEditing === "vim";
+  if (on && !tab.vim) {
+    tab.vim = new Vim();
+    tab.vim.reset(tab.commandLine, settings.vimStartMode);
+  } else if (!on && tab.vim) {
+    tab.vim = null;
+    tab.commandLine.onChar = false;
+    tab.commandLine.select(null);
+  }
+  tab.vim?.setEscapeKeys(settings.vimEscapeKeys);
+}
+
+/** A key press Vim takes (VIM-03, VIM-05). */
+function vimKey(tab, event, mode) {
+  closeCompletion(tab);
+  closeSearch(tab);
+  const context = { walking: walking(tab), optionAsMeta: mode.optionAsMeta };
+  let effects = [];
+  editCommandLine(tab, (line) => {
+    effects = tab.vim.keydown(event, line, context);
+  });
+  vimEffects(tab, effects);
+}
+
+/** Text typed with Vim's keys on: inserted in Insert mode, else read as keys. */
+function vimType(tab, text) {
+  const vim = tab.vim;
+  if (vim.mode !== "insert") closeCompletion(tab);
+  const context = { walking: walking(tab) };
+  let effects = [];
+  editCommandLine(tab, (line) => {
+    effects = vim.type(text, line, context);
+  });
+  vimEffects(tab, effects);
+}
+
+/** Carries out what Vim asked for, in order (see vim.js). */
+function vimEffects(tab, effects) {
+  // Any key but those stepping through the history ends a walk through it, keeping what it
+  // found (SCL-41).
+  if (!effects.some((effect) => effect.step || effect.history || effect.cancel)) endWalk(tab);
+  for (const effect of effects) {
+    if (effect.step) stepHistory(tab, effect.step);
+    else if (effect.history) stepHistory(tab, effect.history, { lines: false });
+    else if (effect.cancel) endWalk(tab, { restore: true });
+    else if (effect.search) openSearch(tab);
+    else if (effect.run) runCommandLine(tab);
+    else if (effect.write) keepText(effect.write);
+    else if (effect.put) putText(tab, effect.put);
+    else if (effect.type) typeText(tab, effect.type);
+  }
+}
+
+/** Keeps yanked or deleted text for put: on the clipboard, or in the register (VIM-07). */
+function keepText(kept) {
+  register = kept;
+  if (settings.vimClipboard !== "registers") {
+    invoke("clipboard_write_text", { text: kept.text }).catch((error) => console.warn(error));
+  }
+}
+
+/**
+ * Puts the kept text, as `p` and `P` ask (VIM-07). The clipboard is read only now, on the user's
+ * key (SEC-05). Keys pressed meanwhile wait, as they do while ↩ does (SCL-61), so they act in
+ * the order they came.
+ */
+function putText(tab, options) {
+  const put = (content) => {
+    let effects = [];
+    editCommandLine(tab, (line) => {
+      effects = tab.vim.put(line, content, options);
+    });
+    vimEffects(tab, effects);
+  };
+  if (settings.vimClipboard === "registers") {
+    put(register);
+    return;
+  }
+  const { seq } = tab.line;
+  const waiting = { held: [] };
+  tab.entering = waiting;
+  invoke("clipboard_read_text")
+    .then((text) => ({ text, linewise: register?.text === text ? register.linewise : text.endsWith("\n") }))
+    .catch((error) => {
+      console.warn(error);
+      return null;
+    })
+    .then((content) => {
+      if (tab.entering !== waiting) return;
+      tab.entering = null;
+      if (tab.line.seq === seq && tab.vim && editsCommandLine(tab)) put(content);
+      replay(tab, waiting.held);
+    });
+}
+
 // History (SCL-40 – SCL-47). ↑ and ↓ move between the lines of a command of several, then walk
 // through the commands holding the text typed, one more from the backend at a time. ⌃R opens
 // history search below the command line, where the completion menu goes too, so only one of
@@ -1156,14 +1295,15 @@ function walking(tab) {
 /**
  * ↑ (-1) or ↓ (1): to the line above or below in a command of several, else to the next older or
  * newer command holding the text typed (SCL-41). Past the newest, the line is back as typed; with
- * nothing older, the bell rings, as Tab does with nothing to complete.
+ * nothing older, the bell rings, as Tab does with nothing to complete. Without `lines`, as Vim's
+ * `n` and `N` go, straight through the history.
  */
-function stepHistory(tab, delta) {
+function stepHistory(tab, delta, { lines = true } = {}) {
   const line = tab.commandLine;
   // ↓ before anything was found has nothing newer to go to: it moves between lines as usual.
   if (!walking(tab) || (delta > 0 && tab.walk.index < 0)) {
     tab.walk = null;
-    if (delta < 0 ? !line.onFirstLine : !line.onLastLine) {
+    if (lines && (delta < 0 ? !line.onFirstLine : !line.onLastLine)) {
       editCommandLine(tab, (line) => line.edit(delta < 0 ? "up" : "down"));
       return;
     }
@@ -1301,6 +1441,8 @@ function closeSearch(tab) {
     historyView.owner = null;
     overlays.hide("history");
   }
+  // Opened with `/` from Vim's Normal mode, it goes back there.
+  if (tab.vim?.leaveSearch(tab.commandLine) && editsCommandLine(tab)) showCommandLine(tab);
   if (editsCommandLine(tab)) requestSuggestion(tab);
 }
 
@@ -1391,7 +1533,9 @@ function runCommandLine(tab, { expand = true } = {}) {
   const line = tab.commandLine;
   const { text } = line;
   const { seq } = tab.line;
-  const ends = expand ? [line.cursor, ...line.pendingEnds] : [];
+  // A cursor resting on a character, as in Vim's Normal mode, ends the word holding it.
+  const at = line.onChar && text[line.cursor] !== "\n" ? nextBoundary(text, line.cursor) : line.cursor;
+  const ends = expand ? [at, ...line.pendingEnds] : [];
   const entering = { held: [] };
   tab.entering = entering;
   if (scroll.active) resetScroll();
@@ -1400,7 +1544,11 @@ function runCommandLine(tab, { expand = true } = {}) {
       if (tab.entering !== entering) return;
       tab.entering = null;
       if (entered === "newline") {
-        if (tab.line.seq === seq && editsCommandLine(tab)) commandLineKey(tab, { edit: "newline" });
+        if (tab.line.seq === seq && editsCommandLine(tab)) {
+          // From Vim's Normal mode the command goes on at its end, in Insert mode.
+          tab.vim?.continueLine(tab.commandLine);
+          commandLineKey(tab, { edit: "newline" });
+        }
       } else if (tab.line.seq === seq) {
         tab.walk = null;
         line.clear();
@@ -2090,6 +2238,7 @@ listenAll("settings-changed", (event) => {
   for (const tab of tabs.tabs) {
     closeCompletion(tab);
     closeSearch(tab);
+    syncVim(tab);
   }
   tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
   if (fontChanged(font, settings.font)) applyFont();

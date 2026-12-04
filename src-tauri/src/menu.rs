@@ -12,7 +12,9 @@ use tauri::menu::{
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Wry};
 
 use crate::keymap;
-use crate::settings::{AnimationSetting, Settings, SettingsStore, ThemeSetting};
+use crate::settings::{
+    AnimationSetting, CommandLineEditing, Settings, SettingsStore, ThemeSetting,
+};
 use crate::windows;
 
 /// The Theme setting's menu items (THM-01), in menu order.
@@ -38,6 +40,7 @@ pub struct MenuHandles {
     smooth_cursor: CheckMenuItem<Wry>,
     smart_command_line: CheckMenuItem<Wry>,
     smart_command_line_tab: CheckMenuItem<Wry>,
+    vim_mode: CheckMenuItem<Wry>,
     /// The active tab's smart command line, as its window last said.
     tab: Mutex<TabLine>,
 }
@@ -68,6 +71,9 @@ impl MenuHandles {
         let _ = self
             .smart_command_line
             .set_checked(settings.smart_command_line);
+        let _ = self
+            .vim_mode
+            .set_checked(settings.command_line_editing == CommandLineEditing::Vim);
         self.sync_tab(settings);
     }
 
@@ -145,6 +151,11 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         false,
     )?;
     smart_command_line_tab.set_enabled(false)?;
+    let vim_mode = check(
+        "vim-mode",
+        keymap::find(&bindings, "vim-mode").label,
+        settings.command_line_editing == CommandLineEditing::Vim,
+    )?;
     // Custom close items: the predefined Close Window would take ⌘W from Close Tab.
     let shell = SubmenuBuilder::new(app, "Shell")
         .item(&item("new-window")?)
@@ -153,6 +164,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .separator()
         .item(&smart_command_line)
         .item(&smart_command_line_tab)
+        .item(&vim_mode)
         .item(&item("clear-history")?)
         .item(&item("abbreviations")?)
         .separator()
@@ -256,6 +268,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         smooth_cursor,
         smart_command_line,
         smart_command_line_tab,
+        vim_mode,
         tab: Mutex::new(TabLine {
             available: false,
             on: true,
@@ -310,6 +323,16 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
         // Sessions started from now on run with integration or without (SCL-06).
         change(app, |settings| {
             settings.smart_command_line = !settings.smart_command_line
+        });
+        return;
+    }
+    if id == "vim-mode" {
+        // Standard or Vim keys (VIM-01); every window switches its tabs at once.
+        change(app, |settings| {
+            settings.command_line_editing = match settings.command_line_editing {
+                CommandLineEditing::Standard => CommandLineEditing::Vim,
+                CommandLineEditing::Vim => CommandLineEditing::Standard,
+            }
         });
         return;
     }
