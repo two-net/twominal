@@ -19,6 +19,34 @@ pub use shell::{
     PtySpec, ShellCommand,
 };
 
+/// Makes reads of `fd` return `WouldBlock` rather than wait.
+pub fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl only reads and sets the descriptor's status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether a write to a pseudo-terminal's master side failed because no program has the terminal
+/// open any more.
+pub fn terminal_closed(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EIO)
+}
+
+/// Waits until `fd` is readable, for at most `limit`. Whether it is.
+pub fn wait_readable(fd: std::os::fd::RawFd, limit: std::time::Duration) -> bool {
+    let mut pending = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = limit.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: poll reads and writes only the one pollfd, which outlives the call.
+    unsafe { libc::poll(&mut pending, 1, ms) > 0 }
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

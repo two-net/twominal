@@ -7,10 +7,11 @@
 
 #[cfg(test)]
 mod cell_widths;
-pub mod color_scheme;
 pub mod find;
+pub mod keyboard;
 pub mod links;
 pub mod navigate;
+pub mod queries;
 pub mod select;
 
 use alacritty_terminal::event::EventListener;
@@ -19,7 +20,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{point_to_viewport, TermDamage, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor};
 use alacritty_terminal::Term;
 use serde::Serialize;
 
@@ -135,6 +136,9 @@ pub mod mode {
     pub const UTF8_MOUSE: u32 = 1 << 10;
     /// The wheel sends arrow keys on the alternate screen (1007).
     pub const ALTERNATE_SCROLL: u32 = 1 << 11;
+    /// The kitty keyboard protocol's disambiguate flag (VIM-22). Filled in by the session, which
+    /// keeps these flags.
+    pub const KITTY_DISAMBIGUATE: u32 = 1 << 12;
 }
 
 /// A run of identically styled cells: `[col, text, fg, bg, flags, underline colour]`.
@@ -336,6 +340,75 @@ pub fn focus_report<T>(term: &Term<T>, focused: bool) -> Option<&'static [u8]> {
     term.mode()
         .contains(TermMode::FOCUS_IN_OUT)
         .then_some(if focused { b"\x1b[I" } else { b"\x1b[O" })
+}
+
+/// The reply to DECRQSS (`DCS $ q Pt ST`), which asks for a setting: the graphic rendition new
+/// text gets (`m`), which Neovim checks before it uses curly underlines or true colour (VIM-20),
+/// or the cursor style (` q`), which Vim asks for. Any other setting is reported as not valid.
+pub fn setting_report<T>(term: &Term<T>, setting: &[u8]) -> Vec<u8> {
+    let value = match setting {
+        b"m" => format!("{}m", rendition(&term.grid().cursor.template)),
+        b" q" => format!("{} q", cursor_style(term.cursor_style())),
+        _ => return b"\x1bP0$r\x1b\\".to_vec(),
+    };
+    format!("\x1bP1$r{value}\x1b\\").into_bytes()
+}
+
+/// A cell's graphic rendition as SGR parameters, from a reset (0) on.
+fn rendition(cell: &Cell) -> String {
+    let mut params = vec!["0".to_owned()];
+    let attributes = [
+        (Flags::BOLD, "1"),
+        (Flags::DIM, "2"),
+        (Flags::ITALIC, "3"),
+        (Flags::UNDERLINE, "4"),
+        (Flags::DOUBLE_UNDERLINE, "4:2"),
+        (Flags::UNDERCURL, "4:3"),
+        (Flags::DOTTED_UNDERLINE, "4:4"),
+        (Flags::DASHED_UNDERLINE, "4:5"),
+        (Flags::INVERSE, "7"),
+        (Flags::HIDDEN, "8"),
+        (Flags::STRIKEOUT, "9"),
+    ];
+    for (flag, param) in attributes {
+        if cell.flags.contains(flag) {
+            params.push(param.to_owned());
+        }
+    }
+    params.extend(color_param(cell.fg, 30, 90, 38));
+    params.extend(color_param(cell.bg, 40, 100, 48));
+    if let Some(color) = cell.underline_color() {
+        params.extend(color_param(color, 58, 58, 58));
+    }
+    params.join(";")
+}
+
+/// The SGR parameter that sets `color`: `normal` and `bright` start the 8 named colours and their
+/// bright variants, and `extended` the 256-colour and 24-bit forms. Default colours need none.
+fn color_param(color: Color, normal: u16, bright: u16, extended: u16) -> Option<String> {
+    let index = match color {
+        Color::Spec(rgb) => return Some(format!("{extended}:2::{}:{}:{}", rgb.r, rgb.g, rgb.b)),
+        Color::Indexed(index) => return Some(format!("{extended}:5:{index}")),
+        Color::Named(named) => named as u16,
+    };
+    match index {
+        // The underline colour has no named forms.
+        _ if normal == extended && index < 16 => Some(format!("{extended}:5:{index}")),
+        0..=7 => Some((normal + index).to_string()),
+        8..=15 => Some((bright + index - 8).to_string()),
+        _ => None,
+    }
+}
+
+/// DECSCUSR's parameter for a cursor style: 1 and 2 a blinking and a steady block, 3 and 4 an
+/// underline, 5 and 6 a bar.
+fn cursor_style(style: CursorStyle) -> u8 {
+    let blinking = if style.blinking { 1 } else { 2 };
+    match style.shape {
+        CursorShape::Underline => 2 + blinking,
+        CursorShape::Beam => 4 + blinking,
+        _ => blinking,
+    }
 }
 
 /// Builds the styled runs of one grid line.
@@ -764,6 +837,68 @@ pub mod test {
             let frame = h.feed(request).frame();
             let cursor = frame.cursor.unwrap();
             assert_eq!((cursor.2, cursor.3), (shape, blink), "{request:?}");
+        }
+    }
+
+    fn rendition_after(bytes: &[u8]) -> String {
+        let mut h = Harness::new(10, 2);
+        h.feed(bytes);
+        String::from_utf8(setting_report(&h.term, b"m")).unwrap()
+    }
+
+    #[test]
+    fn the_rendition_is_reported_as_neovim_checks_it() {
+        // Neovim's checks for curly underlines and true colour.
+        assert_eq!(rendition_after(b"\x1b[0m\x1b[4:3m"), "\x1bP1$r0;4:3m\x1b\\");
+        assert_eq!(
+            rendition_after(b"\x1b[0m\x1b[48;2;1;2;3m"),
+            "\x1bP1$r0;48:2::1:2:3m\x1b\\"
+        );
+        assert_eq!(rendition_after(b""), "\x1bP1$r0m\x1b\\");
+    }
+
+    #[test]
+    fn every_attribute_and_colour_is_reported() {
+        assert_eq!(
+            rendition_after(b"\x1b[1;2;3;7;8;9;31;102m\x1b[4:2m\x1b[58:2::4:5:6m"),
+            "\x1bP1$r0;1;2;3;4:2;7;8;9;31;102;58:2::4:5:6m\x1b\\"
+        );
+        assert_eq!(
+            rendition_after(b"\x1b[4;38;5;200;48:5:3;58;5;9m"),
+            "\x1bP1$r0;4;38:5:200;48:5:3;58:5:9m\x1b\\"
+        );
+        assert_eq!(
+            rendition_after(b"\x1b[4:4;97m\x1b[4:5;39;49m"),
+            "\x1bP1$r0;4:5m\x1b\\"
+        );
+    }
+
+    #[test]
+    fn the_cursor_style_is_reported_and_other_settings_are_not_valid() {
+        let mut h = Harness::with_config(
+            10,
+            2,
+            alacritty_terminal::term::Config {
+                default_cursor_style: CursorStyle {
+                    shape: CursorShape::Block,
+                    blinking: true,
+                },
+                ..Default::default()
+            },
+            VoidListener,
+        );
+        assert_eq!(setting_report(&h.term, b" q"), b"\x1bP1$r1 q\x1b\\");
+        for (request, param) in [(&b"\x1b[6 q"[..], 6), (b"\x1b[3 q", 3), (b"\x1b[2 q", 2)] {
+            h.feed(request);
+            let report = format!("\x1bP1$r{param} q\x1b\\");
+            assert_eq!(
+                setting_report(&h.term, b" q"),
+                report.as_bytes(),
+                "{request:?}"
+            );
+        }
+        for setting in [&b"r"[..], b"\"p", b"", b"mm"] {
+            assert_eq!(setting_report(&h.term, setting), b"\x1bP0$r\x1b\\");
         }
     }
 

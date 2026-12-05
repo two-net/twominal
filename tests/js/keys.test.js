@@ -84,3 +84,83 @@ test("printable text and ⌘ shortcuts are left alone", () => {
   assert.equal(encodeKey(key("t", "KeyT", { metaKey: true })), null);
   assert.equal(encodeKey(key("ArrowUp", "ArrowUp", { metaKey: true })), null);
 });
+
+test("Esc and Meta keys go out at once, with nothing held back for what may follow", () => {
+  // VIM-21: the bytes are the whole key press, so a program like Vim sees it straight away.
+  assert.equal(encodeKey(key("Escape")), "\x1b");
+  assert.equal(encodeKey(key("Escape", "Escape", { altKey: true }), { optionAsMeta: true }), "\x1b");
+  assert.equal(encodeKey(key("å", "KeyA", { altKey: true }), { optionAsMeta: true }), "\x1ba");
+});
+
+test("the keypad sends its own codes in application keypad mode", () => {
+  const appKeypad = { appKeypad: true };
+  const codes = {
+    Numpad0: "p", Numpad5: "u", Numpad9: "y", NumpadDecimal: "n", NumpadDivide: "o", NumpadMultiply: "j",
+    NumpadSubtract: "m", NumpadAdd: "k", NumpadEqual: "X", NumpadComma: "l",
+  };
+  for (const [code, final] of Object.entries(codes)) {
+    assert.equal(encodeKey(key("0", code), appKeypad), `\x1bO${final}`, code);
+  }
+  assert.equal(encodeKey(key("Enter", "NumpadEnter"), appKeypad), "\x1bOM");
+  // Otherwise, and with a modifier, the keypad types as the main keys do.
+  assert.equal(encodeKey(key("1", "Numpad1")), null);
+  assert.equal(encodeKey(key("Enter", "NumpadEnter")), "\r");
+  assert.equal(encodeKey(key("1", "Numpad1", { shiftKey: true }), appKeypad), null);
+});
+
+test("with the kitty protocol's disambiguate flag, ⌃ and Meta keys name their key", () => {
+  const kitty = { disambiguate: true, optionAsMeta: true };
+  const cases = [
+    [key("Escape"), "\x1b[27u"],
+    [key("Escape", "Escape", { shiftKey: true }), "\x1b[27;2u"],
+    // ⌃I is not Tab, and ⌃[ is not Esc.
+    [key("i", "KeyI", { ctrlKey: true }), "\x1b[105;5u"],
+    [key("Tab"), "\t"],
+    [key("[", "BracketLeft", { ctrlKey: true }), "\x1b[91;5u"],
+    [key("c", "KeyC", { ctrlKey: true }), "\x1b[99;5u"],
+    [key("A", "KeyA", { ctrlKey: true, shiftKey: true }), "\x1b[97;6u"],
+    [key("å", "KeyA", { altKey: true }), "\x1b[97;3u"],
+    [key("Å", "KeyA", { altKey: true, shiftKey: true }), "\x1b[97;4u"],
+    [key("å", "KeyA", { altKey: true, ctrlKey: true }), "\x1b[97;7u"],
+    [key(" ", "Space", { ctrlKey: true }), "\x1b[32;5u"],
+    // Enter, Tab and Backspace keep their bytes alone, so `reset` still runs.
+    [key("Enter"), "\r"],
+    [key("Backspace"), "\x7f"],
+    [key("Enter", "Enter", { shiftKey: true }), "\x1b[13;2u"],
+    [key("Enter", "Enter", { ctrlKey: true }), "\x1b[13;5u"],
+    [key("Tab", "Tab", { shiftKey: true }), "\x1b[9;2u"],
+    [key("Backspace", "Backspace", { altKey: true }), "\x1b[127;3u"],
+    // Cursor and function keys keep their CSI forms; F3 moves off `CSI R`.
+    [key("ArrowUp"), "\x1b[A"],
+    [key("ArrowUp", "ArrowUp", { ctrlKey: true }), "\x1b[1;5A"],
+    [key("F1"), "\x1b[P"],
+    [key("F3"), "\x1b[13~"],
+    [key("F3", "F3", { shiftKey: true }), "\x1b[13;2~"],
+    [key("F5"), "\x1b[15~"],
+    [key("Enter", "NumpadEnter"), "\x1b[57414u"],
+    [key("1", "Numpad1", { ctrlKey: true }), "\x1b[57400;5u"],
+  ];
+  for (const [event, bytes] of cases) {
+    const mods = ["ctrlKey", "altKey", "shiftKey"].filter((name) => event[name]).join("+");
+    assert.equal(encodeKey(event, kitty), bytes, `${mods} ${event.key}`);
+  }
+  // Application cursor mode no longer turns cursor keys into SS3.
+  assert.equal(encodeKey(key("ArrowUp"), { ...kitty, appCursor: true }), "\x1b[A");
+});
+
+test("with the kitty protocol, text is still typed through the input element", () => {
+  const kitty = { disambiguate: true, optionAsMeta: false };
+  assert.equal(encodeKey(key("a", "KeyA"), kitty), null);
+  assert.equal(encodeKey(key("A", "KeyA", { shiftKey: true }), kitty), null);
+  assert.equal(encodeKey(key("1", "Numpad1"), kitty), null);
+  assert.equal(encodeKey(key("å", "KeyA", { altKey: true }), kitty), null, "Option types å");
+  assert.equal(encodeKey(key("Escape", "Escape", { altKey: true }), kitty), "\x1b[27u");
+});
+
+test("with the kitty protocol, ⌃ keys are named as on a US keyboard where the layout isn't ASCII", () => {
+  const kitty = { disambiguate: true };
+  const russian = { KeyC: ["с", "С"] };
+  assert.equal(encodeKey(key("с", "KeyC", { ctrlKey: true }), { ...kitty, layout: russian }), "\x1b[99;5u");
+  const azerty = { KeyQ: ["a", "A"] };
+  assert.equal(encodeKey(key("a", "KeyQ", { ctrlKey: true }), { ...kitty, layout: azerty }), "\x1b[97;5u");
+});

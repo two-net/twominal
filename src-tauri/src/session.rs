@@ -7,14 +7,14 @@
 //! the terminal lock and keep their order; the few that need an answer wait for the worker's
 //! reply.
 //!
-//! Between the pseudo-terminal and the parser sit the colour-scheme filter (THM-07) and the
+//! Between the pseudo-terminal and the parser sit the query filter (THM-07, VIM-20, VIM-22) and the
 //! prompt-marker filter (A-02), whose findings reach the worker ahead of anything the parser
 //! makes of the same output. The worker follows the shell from prompt to prompt, and hands it
 //! what the smart command line finished (§4.6).
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,7 +28,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Line, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::search::{Match, RegexSearch};
-use alacritty_terminal::term::{ClipboardType, Config, Osc52, TermMode};
+use alacritty_terminal::term::{Config, Osc52, TermMode};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use alacritty_terminal::Term;
@@ -46,9 +46,10 @@ use crate::shell::markers::{Marker, MarkerFilter};
 use crate::shell::names::ShellNames;
 use crate::shell::prompt::{PromptTracker, State as LineState};
 use crate::shell::{self, Adapter, Scripts};
-use crate::term_core::color_scheme::{self, SchemeFilter, SchemeRequest};
 use crate::term_core::find::{self, FindStatus};
+use crate::term_core::keyboard::{self, KeyboardModes};
 use crate::term_core::links::{self, Target};
+use crate::term_core::queries::{self, QueryFilter, Request};
 use crate::term_core::select::{self, SelectionKind};
 use crate::term_core::{self, Frame, Palette, Size, Span};
 use crate::title::{TitleState, Titles};
@@ -189,8 +190,10 @@ enum WorkerMsg {
         palette: Palette,
         dark: bool,
     },
-    /// A program used the colour-scheme protocol (THM-07).
-    ColorScheme(SchemeRequest),
+    /// A program asked something the session answers itself, or changed a mode it follows
+    /// (THM-07, VIM-20, VIM-22). A query that reads the terminal holds up the output after it
+    /// until the worker drops the `Resume`.
+    Query(Request, Option<Resume>),
     /// The shell marked a prompt or command (A-02).
     Marker(Marker),
     /// The smart command line finished with its line. Only tests wait for the answer.
@@ -236,20 +239,49 @@ impl EventListener for Listener {
 }
 
 /// The pseudo-terminal as alacritty's event loop sees it: the same, except that its output
-/// passes the colour-scheme and prompt-marker filters on the way to the parser.
+/// passes the query and prompt-marker filters on the way to the parser, and that what can't reach
+/// a program that has gone is dropped.
 struct FilteredPty {
     pty: Pty,
     reader: FilteredReader,
+    writer: PtyWriter,
 }
+
+/// Writes to the master side. Once no program has the terminal open, as when one exits just after
+/// a query, a write fails, and alacritty's event loop would stop on that before it reports the
+/// exit: the bytes, which have nowhere to go, are dropped instead.
+struct PtyWriter(File);
+
+impl Write for PtyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.0.write(buf) {
+            Err(err) if platform::terminal_closed(&err) => Ok(buf.len()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// The key alacritty's event loop reads the pseudo-terminal under, its private
+/// `PTY_READ_WRITE_TOKEN`: any readable event under it has the loop read.
+const PTY_KEY: usize = 0;
 
 /// Reads the pseudo-terminal's output through the filters, and sends what they find to the
 /// worker before handing the output on. Replies keep their order with those to queries later in
 /// the output, and the worker draws a marker with the output before it, since parsing holds the
 /// terminal until the output read is parsed.
+///
+/// A query that reads the terminal (DECRQSS) is answered from the output before it alone: the
+/// reader hands that on, then pauses, and alacritty's event loop goes back to polling. Once the
+/// worker has answered, it wakes the loop through `wake`, which the loop polls with the
+/// pseudo-terminal, and the reader goes on with the output after the query.
 struct FilteredReader {
     /// The master side, shared with the pseudo-terminal.
     file: File,
-    filter: SchemeFilter,
+    filter: QueryFilter,
     /// Only with shell integration.
     markers: Option<MarkerFilter>,
     /// Filtered output not yet handed on, from `pos`.
@@ -257,16 +289,35 @@ struct FilteredReader {
     pos: usize,
     /// Output between the two filters.
     between: Vec<u8>,
-    requests: Vec<SchemeRequest>,
+    requests: Vec<Request>,
     found: Vec<Marker>,
     worker: Sender<WorkerMsg>,
+    /// Output after a query that reads the terminal, not filtered yet.
+    rest: Vec<u8>,
+    /// Whether the worker is answering such a query.
+    paused: bool,
+    /// Readable once the worker has, and never blocks.
+    wake: PipeReader,
+    waker: Arc<PipeWriter>,
+}
+
+/// Lets a filtered reader paused for a query go on once dropped, when the worker has answered
+/// the query or never will.
+struct Resume(Arc<PipeWriter>);
+
+impl Drop for Resume {
+    fn drop(&mut self) {
+        let _ = (&*self.0).write(&[0]);
+    }
 }
 
 impl FilteredPty {
     fn new(pty: Pty, worker: Sender<WorkerMsg>, token: Option<&str>) -> io::Result<Self> {
+        let (wake, waker) = io::pipe()?;
+        platform::set_nonblocking(wake.as_raw_fd())?;
         let reader = FilteredReader {
             file: pty.file().try_clone()?,
-            filter: SchemeFilter::default(),
+            filter: QueryFilter::default(),
             markers: token.map(MarkerFilter::new),
             out: Vec::new(),
             pos: 0,
@@ -274,14 +325,55 @@ impl FilteredPty {
             requests: Vec::new(),
             found: Vec::new(),
             worker,
+            rest: Vec::new(),
+            paused: false,
+            wake,
+            waker: Arc::new(waker),
         };
-        Ok(Self { pty, reader })
+        let writer = PtyWriter(pty.file().try_clone()?);
+        Ok(Self {
+            pty,
+            reader,
+            writer,
+        })
     }
 }
 
 impl FilteredReader {
     fn holding(&self) -> bool {
         self.filter.holding() || self.markers.as_ref().is_some_and(MarkerFilter::holding)
+    }
+
+    /// Filters `input` into `out`, and sends the worker what the filters found. The output after
+    /// a query that reads the terminal waits in `rest` until the worker has answered it.
+    fn take_in(&mut self, input: &[u8]) {
+        self.out.clear();
+        self.pos = 0;
+        let took = match &mut self.markers {
+            Some(markers) => {
+                self.between.clear();
+                let took = self
+                    .filter
+                    .filter(input, &mut self.between, &mut self.requests);
+                markers.filter(&self.between, &mut self.out, &mut self.found);
+                took
+            }
+            None => self.filter.filter(input, &mut self.out, &mut self.requests),
+        };
+        self.rest.extend_from_slice(&input[took..]);
+        // The filter stops after such a query, so it is the last.
+        let paused = self.requests.last().is_some_and(Request::reads_terminal);
+        let count = self.requests.len();
+        for (i, request) in self.requests.drain(..).enumerate() {
+            // The worker locks the terminal to answer, which waits until the event loop has
+            // parsed the output handed on before the reader paused, and no more.
+            let resume = (paused && i + 1 == count).then(|| Resume(Arc::clone(&self.waker)));
+            let _ = self.worker.send(WorkerMsg::Query(request, resume));
+        }
+        self.paused = paused;
+        for marker in self.found.drain(..) {
+            let _ = self.worker.send(WorkerMsg::Marker(marker));
+        }
     }
 }
 
@@ -294,6 +386,18 @@ impl Read for FilteredReader {
                 self.pos += len;
                 return Ok(len);
             }
+            if self.paused {
+                // Ending the read lets the worker lock the terminal and answer.
+                match self.wake.read(&mut [0; 8]) {
+                    Ok(n) if n > 0 => self.paused = false,
+                    _ => return Err(io::ErrorKind::WouldBlock.into()),
+                }
+            }
+            if !self.rest.is_empty() {
+                let rest = std::mem::take(&mut self.rest);
+                self.take_in(&rest);
+                continue;
+            }
             let got = self.file.read(buf)?;
             if got == 0 {
                 return Ok(0);
@@ -302,25 +406,7 @@ impl Read for FilteredReader {
             if !self.holding() && !buf[..got].contains(&0x1b) {
                 return Ok(got);
             }
-            self.out.clear();
-            self.pos = 0;
-            match &mut self.markers {
-                Some(markers) => {
-                    self.between.clear();
-                    self.filter
-                        .filter(&buf[..got], &mut self.between, &mut self.requests);
-                    markers.filter(&self.between, &mut self.out, &mut self.found);
-                }
-                None => self
-                    .filter
-                    .filter(&buf[..got], &mut self.out, &mut self.requests),
-            }
-            for request in self.requests.drain(..) {
-                let _ = self.worker.send(WorkerMsg::ColorScheme(request));
-            }
-            for marker in self.found.drain(..) {
-                let _ = self.worker.send(WorkerMsg::Marker(marker));
-            }
+            self.take_in(&buf[..got]);
             // Output that was all requests leaves nothing to hand on: read again.
         }
     }
@@ -328,7 +414,7 @@ impl Read for FilteredReader {
 
 impl EventedReadWrite for FilteredPty {
     type Reader = FilteredReader;
-    type Writer = File;
+    type Writer = PtyWriter;
 
     unsafe fn register(
         &mut self,
@@ -336,35 +422,50 @@ impl EventedReadWrite for FilteredPty {
         interest: PollEvent,
         mode: PollMode,
     ) -> io::Result<()> {
-        // SAFETY: the pseudo-terminal lives in `self`, as long as the caller keeps it registered.
-        unsafe { self.pty.register(poll, interest, mode) }
+        // SAFETY: the pseudo-terminal and the pipe live in `self`, as long as the caller keeps
+        // them registered.
+        unsafe {
+            self.pty.register(poll, interest, mode)?;
+            poll.add_with_mode(&self.reader.wake, PollEvent::readable(PTY_KEY), mode)
+        }
     }
 
     fn reregister(
         &mut self,
         poll: &Arc<Poller>,
-        interest: PollEvent,
+        mut interest: PollEvent,
         mode: PollMode,
     ) -> io::Result<()> {
-        self.pty.reregister(poll, interest, mode)
+        // A paused reader reads nothing: more output can wait for the pipe without the loop
+        // spinning on it.
+        interest.readable &= !self.reader.paused;
+        self.pty.reregister(poll, interest, mode)?;
+        poll.modify_with_mode(&self.reader.wake, PollEvent::readable(PTY_KEY), mode)
     }
 
     fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
-        self.pty.deregister(poll)
+        self.pty.deregister(poll)?;
+        poll.delete(&self.reader.wake)
     }
 
     fn reader(&mut self) -> &mut FilteredReader {
         &mut self.reader
     }
 
-    fn writer(&mut self) -> &mut File {
-        self.pty.writer()
+    fn writer(&mut self) -> &mut PtyWriter {
+        &mut self.writer
     }
 }
 
 impl EventedPty for FilteredPty {
     fn next_child_event(&mut self) -> Option<ChildEvent> {
-        self.pty.next_child_event()
+        let event = self.pty.next_child_event();
+        if self.reader.paused && matches!(event, Some(ChildEvent::Exited(_))) {
+            // The event loop reads what is left once, then stops: with the answer first, the
+            // output after the query is in that read. Nothing holds the terminal meanwhile.
+            platform::wait_readable(self.reader.wake.as_raw_fd(), Duration::from_secs(1));
+        }
+        event
     }
 }
 
@@ -425,7 +526,8 @@ fn term_config(scrollback: usize, allow_clipboard_writes: bool) -> Config {
             shape: CursorShape::Block,
             blinking: true,
         },
-        // kitty_keyboard stays off: 0.26 can panic when its keyboard mode stack overflows.
+        // The kitty keyboard protocol's flags are kept by the session (`term_core::keyboard`):
+        // alacritty_terminal 0.26 can panic when its own stack of them overflows.
         kitty_keyboard: false,
         osc52: if allow_clipboard_writes {
             Osc52::OnlyCopy
@@ -551,6 +653,8 @@ impl Sessions {
             palette: options.palette,
             dark: options.dark,
             scheme_subscribed: false,
+            keyboard: KeyboardModes::default(),
+            clipboard_writes: options.allow_clipboard_writes,
             adapter,
             tracker: PromptTracker::new(token.is_some(), off),
             editor: None,
@@ -807,6 +911,10 @@ struct Worker {
     dark: bool,
     /// A program asked to hear when the colour scheme changes (mode 2031).
     scheme_subscribed: bool,
+    /// The kitty keyboard protocol's flags, for each screen (VIM-22).
+    keyboard: KeyboardModes,
+    /// Whether programs may write the clipboard (SEC-05), as XTGETTCAP tells them (VIM-23).
+    clipboard_writes: bool,
     /// How to hand the shell a command, when it runs with integration.
     adapter: Option<Adapter>,
     /// Whether the shell waits at its prompt for the smart command line (SCL-02).
@@ -1035,18 +1143,15 @@ impl Worker {
                 if dark != self.dark {
                     self.dark = dark;
                     if self.scheme_subscribed {
-                        self.reply(color_scheme::scheme_report(dark));
+                        self.reply(queries::scheme_report(dark));
                     }
                 }
             }
-            WorkerMsg::ColorScheme(request) => match request {
-                SchemeRequest::Query => self.reply(color_scheme::scheme_report(self.dark)),
-                SchemeRequest::QueryMode => {
-                    self.reply(color_scheme::mode_report(self.scheme_subscribed))
-                }
-                SchemeRequest::Subscribe(on) => self.scheme_subscribed = on,
-                SchemeRequest::Reset => self.scheme_subscribed = false,
-            },
+            WorkerMsg::Query(request, resume) => {
+                self.answer(request);
+                // The reader goes on only once the answer is on its way.
+                drop(resume);
+            }
             WorkerMsg::Marker(Marker::Path(path)) => {
                 *self.path_env.lock().unwrap() = Some(path);
             }
@@ -1149,8 +1254,9 @@ impl Worker {
                 let color = set.unwrap_or_else(|| self.palette.color(index));
                 let _ = self.pty.send(Msg::Input(format(color).into_bytes().into()));
             }
-            // macOS has no primary selection, so only the clipboard proper is written.
-            Event::ClipboardStore(ClipboardType::Clipboard, text) => (self.clipboard)(text),
+            // macOS has one clipboard, which Vim there calls both `*` and `+`. So a write to the
+            // primary selection, as Neovim's OSC 52 provider sends `"*y`, lands there too (VIM-23).
+            Event::ClipboardStore(_, text) => (self.clipboard)(text),
             // Programs never read the clipboard (SEC-05). The terminal is configured not to ask,
             // and a request that got through anyway is dropped unanswered.
             Event::ClipboardLoad(..) => {}
@@ -1173,8 +1279,44 @@ impl Worker {
     }
 
     /// Answers a program without moving the view, like alacritty's own replies.
-    fn reply(&self, bytes: &'static [u8]) {
-        let _ = self.pty.send(Msg::Input(bytes.into()));
+    fn reply(&self, bytes: &[u8]) {
+        let _ = self.pty.send(Msg::Input(bytes.to_vec().into()));
+    }
+
+    /// Answers what the query filter took out of the output, or follows a mode it noted.
+    ///
+    /// The filter sends these while the event loop holds the terminal for parsing. The output
+    /// after a query that reads the terminal waits for the answer (`FilteredReader`), so the
+    /// terminal locked here has all the output before it and nothing after.
+    fn answer(&mut self, request: Request) {
+        let flags = self.keyboard.flags();
+        match request {
+            Request::SchemeQuery => self.reply(queries::scheme_report(self.dark)),
+            Request::SchemeModeQuery => self.reply(queries::mode_report(self.scheme_subscribed)),
+            Request::Subscribe(on) => self.scheme_subscribed = on,
+            Request::AltScreen(on) => self.keyboard.screen(on),
+            Request::Reset => {
+                self.scheme_subscribed = false;
+                self.keyboard.reset();
+            }
+            Request::KeyboardQuery => self.reply(&self.keyboard.report()),
+            Request::KeyboardPush(flags) => self.keyboard.push(flags),
+            Request::KeyboardPop(count) => self.keyboard.pop(count),
+            Request::KeyboardSet(flags, how) => self.keyboard.set(flags, how),
+            Request::Setting(setting) => {
+                let report = term_core::setting_report(&self.term.lock(), &setting);
+                self.reply(&report);
+            }
+            Request::Capabilities(names) => {
+                for name in names {
+                    self.reply(&queries::capability_report(&name, self.clipboard_writes));
+                }
+            }
+        }
+        // Keys are encoded with the flags of the last frame: send one with the new flags.
+        if self.keyboard.flags() != flags {
+            self.dirty = true;
+        }
     }
 
     /// The user typed or pasted `bytes` straight to the terminal: whatever the smart command
@@ -1592,6 +1734,9 @@ impl Worker {
             (frame.matches, frame.focused) = copy.matches(&term);
         }
         drop(term);
+        if self.keyboard.flags() & keyboard::DISAMBIGUATE != 0 {
+            frame.mode |= term_core::mode::KITTY_DISAMBIGUATE;
+        }
         frame.new_output = self.new_output;
         frame.scroll_seq = self.scroll_seq;
         self.offset = frame.offset;
@@ -1957,6 +2102,7 @@ pub fn session_close(sessions: State<'_, Sessions>, id: u64) {
 mod tests {
     use super::*;
     use crate::copy_mode::Motion;
+    use alacritty_terminal::term::ClipboardType;
     use alacritty_terminal::vte::ansi::NamedColor;
 
     fn options(launch: Launch) -> SpawnOptions {
@@ -2040,6 +2186,17 @@ mod tests {
         let (text, code) = collect_until_exit(&rx);
         assert!(text.contains("hi from Twominal"), "frames were: {text:?}");
         assert_eq!(code, Some(3));
+    }
+
+    #[test]
+    fn output_after_a_query_survives_the_program_exiting() {
+        // The last read finds the filter waiting for the worker's answer.
+        for _ in 0..10 {
+            let sessions = Sessions::default();
+            let rx = spawn(&sessions, "/bin/sh", &["-c", r"printf 'a\033P$qm\033\\b'"]);
+            let (text, _) = collect_until_exit(&rx);
+            assert!(text.contains("ab"), "frames were: {text:?}");
+        }
     }
 
     #[test]
@@ -2267,16 +2424,21 @@ mod tests {
     fn programs_can_write_the_clipboard() {
         let sessions = Sessions::default();
         let (clip_tx, clip_rx) = mpsc::channel();
+        // The clipboard, then the primary selection twice over, as `"+y` and `"*y` send them.
         let mut options = options(program(
             "/bin/sh",
-            &["-c", r"printf '\033]52;c;aGVsbG8=\007'"],
+            &[
+                "-c",
+                r"printf '\033]52;c;aGVsbG8=\007\033]52;p;aGk=\033\\\033]52;s;eW8=\007'",
+            ],
         ));
         options.clipboard = Box::new(move |text| {
             let _ = clip_tx.send(text);
         });
         let rx = spawn_with(&sessions, options);
         collect_until_exit(&rx);
-        assert_eq!(clip_rx.try_recv().as_deref(), Ok("hello"));
+        let written: Vec<String> = clip_rx.try_iter().collect();
+        assert_eq!(written, ["hello", "hi", "yo"]);
     }
 
     #[test]
@@ -2284,7 +2446,7 @@ mod tests {
         let sessions = Sessions::default();
         let mut options = options(program(
             "/bin/sh",
-            &["-c", r"printf '\033]52;c;aGVsbG8=\007'"],
+            &["-c", r"printf '\033]52;c;aGVsbG8=\007\033]52;p;aGk=\007'"],
         ));
         options.allow_clipboard_writes = false;
         let rx = spawn_with(&sessions, options);
@@ -2405,6 +2567,65 @@ mod tests {
             !text.contains(";0$y"),
             "alacritty's own answer is gone: {text:?}"
         );
+    }
+
+    #[test]
+    fn neovim_learns_it_can_use_curly_underlines_and_true_colour() {
+        // In one write, each answer is of the output before its query, and none after it.
+        let probes = concat!(
+            r"\033[0m\033[4:3m\033P$qm\033\\\033[0m",
+            r"\033[48;2;1;2;3m\033P$qm\033\\\033[0m",
+            r"\033[6 q\033P$q q\033\\\033[0 q\033[?u",
+        );
+        let text = replies_to(&format!("printf '{probes}'"), |_| {});
+        let expected = r"EP1$r0;4:3mE\EP1$r0;48:2::1:2:3mE\EP1$r6 qE\E[?0u";
+        assert!(text.contains(expected), "{expected} in {text:?}");
+        let text = replies_to(r"printf '\033P+q5463;524742;6B6273\033\\'", |_| {});
+        let expected = r"EP1+r5463E\EP1+r524742E\EP0+r6B6273E\";
+        assert!(text.contains(expected), "{expected} in {text:?}");
+    }
+
+    #[test]
+    fn the_keyboard_flags_are_reported_before_the_device_attributes() {
+        // How Neovim finds out the kitty keyboard protocol is there.
+        let text = replies_to(r"printf '\033[?u\033[c'", |_| {});
+        assert!(text.contains("E[?0uE[?6c"), "{text:?}");
+    }
+
+    #[test]
+    fn each_screen_keeps_its_own_keyboard_flags() {
+        let text = replies_to(
+            r"printf '\033[>1u\033[?u\033[?1049h\033[?u\033[>1u\033[?u\033[?1049l\033[?u\033[<u\033[?u'",
+            |_| {},
+        );
+        let expected = "E[?1uE[?0uE[?1uE[?1uE[?0u";
+        assert!(text.contains(expected), "{expected} in {text:?}");
+    }
+
+    #[test]
+    fn frames_carry_the_keyboard_flags() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                r"printf x; sleep 0.3; printf '\033[>1u'; sleep 0.5; printf '\033[<u'; sleep 0.5",
+            ],
+        );
+        let mut on = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
+                SessionEvent::Frame(frame) => {
+                    on.push(frame.mode & term_core::mode::KITTY_DISAMBIGUATE != 0)
+                }
+                SessionEvent::Exited { .. } => break,
+                _ => {}
+            }
+        }
+        // A frame follows each change, though the program wrote nothing else.
+        on.dedup();
+        assert_eq!(on, [false, true, false]);
     }
 
     #[test]

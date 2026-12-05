@@ -43,6 +43,7 @@ export const MODE = {
   SHOW_CURSOR: 1 << 3,
   APP_KEYPAD: 1 << 4,
   FOCUS_IN_OUT: 1 << 5,
+  KITTY_DISAMBIGUATE: 1 << 12,
 };
 
 const CURSOR_SHAPES = ["block", "underline", "beam", "hollow"];

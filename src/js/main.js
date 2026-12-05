@@ -779,11 +779,7 @@ function onKeydown(event) {
     cancelComposition();
   }
   const tab = tabs.active;
-  const mode = {
-    appCursor: Boolean(tab && tab.view.mode & MODE.APP_CURSOR),
-    optionAsMeta,
-    layout: keyboardLayout,
-  };
+  const mode = { ...programKeys(tab), optionAsMeta, layout: keyboardLayout };
   // Any key but a modifier closes a note or listing under the line, then acts.
   if (tab && !MODIFIER_KEYS.has(event.key)) closeInfo(tab);
   let taken;
@@ -798,6 +794,19 @@ function onKeydown(event) {
       taken = keyDown(tab, event, mode);
   }
   if (taken) event.preventDefault();
+}
+
+/**
+ * How keys for the program in `tab` are encoded, as it asked: application cursor and keypad
+ * modes, and the kitty keyboard protocol (VIM-22).
+ */
+function programKeys(tab) {
+  const mode = tab?.view.mode ?? 0;
+  return {
+    appCursor: Boolean(mode & MODE.APP_CURSOR),
+    appKeypad: Boolean(mode & MODE.APP_KEYPAD),
+    disambiguate: Boolean(mode & MODE.KITTY_DISAMBIGUATE),
+  };
 }
 
 /**
@@ -2148,7 +2157,7 @@ area.addEventListener(
     } else if (arrows) {
       // Full-screen programs such as less scroll with arrow keys.
       const key = lines < 0 ? "ArrowUp" : "ArrowDown";
-      send(encodeKey({ key, code: key }, { appCursor: Boolean(mode & MODE.APP_CURSOR) }).repeat(Math.abs(lines)));
+      send(encodeKey({ key, code: key }, programKeys(tab)).repeat(Math.abs(lines)));
     } else {
       invoke("session_scroll", { id: tab.session, delta: -lines });
     }
