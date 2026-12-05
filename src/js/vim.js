@@ -29,7 +29,7 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 /** The cursor shape for each mode, as the Terminal Core numbers them: block, underline, beam. */
 const SHAPES = { normal: 0, visual: 0, visualLine: 0, insert: 2, replace: 1 };
 /** The largest count a command takes, so a typo can't make it loop for long. */
-const MAX_COUNT = 999;
+export const MAX_COUNT = 999;
 
 /**
  * What happens on the line, for main.js to carry out:
@@ -890,15 +890,15 @@ export function parse(keys, visual = false) {
 
 // The text: lines, words, characters to find, brackets and quotes.
 
-function splitChars(text) {
+export function splitChars(text) {
   return Array.from(graphemes.segment(text), ({ segment }) => segment);
 }
 
-function isEscape(event) {
+export function isEscape(event) {
   return (event.key === "Escape" && !event.altKey) || (event.ctrlKey && !event.altKey && event.code === "BracketLeft");
 }
 
-function controlLetter(event) {
+export function controlLetter(event) {
   return (/^Key([A-Z])$/.exec(event.code)?.[1] ?? event.key).toLowerCase();
 }
 

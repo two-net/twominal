@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State, WebviewWindow};
 
+use crate::copy_mode::{CopyCommand, CopyMode, Follow, Outcome};
 use crate::directories::DirHistory;
 use crate::editor::{editor_line, EditBuffer};
 use crate::platform::{self, Command, PtySpec};
@@ -166,6 +167,8 @@ enum WorkerMsg {
     ClearSelection,
     SelectAll,
     Copy(Sender<Option<String>>),
+    /// A copy mode key, as the page read it (VIM-10 – VIM-14).
+    CopyMode(CopyCommand),
     Find {
         query: String,
         case_sensitive: bool,
@@ -528,6 +531,9 @@ impl Sessions {
             new_output: false,
             scroll_seq: 0,
             find: None,
+            copy: None,
+            scrollback: options.scrollback,
+            restore_history: false,
             last_frame: Instant::now() - FRAME_INTERVAL,
             next_poll: Instant::now() + ACTIVE_POLL,
             titles: TitleState::default(),
@@ -773,6 +779,12 @@ struct Worker {
     /// frame first shows it (smooth scrolling, ANI-01).
     scroll_seq: u32,
     find: Option<FindState>,
+    copy: Option<CopyMode>,
+    /// History's usual limit, which copy mode raises while it is on.
+    scrollback: usize,
+    /// Copy mode ended while the alternate screen showed: history's usual limit is put back once
+    /// the main screen is back.
+    restore_history: bool,
     last_frame: Instant,
     next_poll: Instant,
     titles: TitleState,
@@ -881,6 +893,11 @@ impl Worker {
                 }
             }
             if self.running {
+                // A hidden tab draws no frames; copy mode keeps to its text all the same.
+                if self.copy.is_some() && self.dirty && !self.visible {
+                    let shared = self.term.clone();
+                    self.follow_copy(&mut shared.lock());
+                }
                 self.recount_if_due();
                 self.confirm_if_due();
                 self.render_if_due();
@@ -933,8 +950,16 @@ impl Worker {
                     cols: usize::from(size.num_cols),
                     rows: usize::from(size.num_lines),
                 };
-                let mut term = self.term.lock();
+                let shared = self.term.clone();
+                let mut term = shared.lock();
+                let cell = match self.follow_copy(&mut term) {
+                    true => self.copy.as_ref().map(|copy| copy.view_cell(&term)),
+                    false => None,
+                };
                 term.resize(grid);
+                if let (Some(copy), Some(cell)) = (&mut self.copy, cell) {
+                    copy.resized(&mut term, cell);
+                }
                 self.offset = term.grid().display_offset();
                 drop(term);
                 let _ = self.pty.send(Msg::Resize(size));
@@ -964,6 +989,7 @@ impl Worker {
                 col,
                 right,
             } => {
+                self.end_copy();
                 select::start(&mut self.term.lock(), kind, row, col, right);
                 self.dirty = true;
             }
@@ -976,12 +1002,14 @@ impl Worker {
                 self.dirty = true;
             }
             WorkerMsg::SelectAll => {
+                self.end_copy();
                 select::select_all(&mut self.term.lock());
                 self.dirty = true;
             }
             WorkerMsg::Copy(reply) => {
                 let _ = reply.send(select::text(&self.term.lock()));
             }
+            WorkerMsg::CopyMode(command) => self.copy_mode(command),
             WorkerMsg::Find {
                 query,
                 case_sensitive,
@@ -1272,17 +1300,22 @@ impl Worker {
         if bytes.is_empty() {
             return;
         }
-        // Typing returns the view to the bottom (TERM-07).
-        if self.offset > 0 {
+        // Typing returns the view to the bottom (TERM-07), unless copy mode holds it.
+        if self.offset > 0 && self.copy.is_none() {
             self.scroll(Scroll::Bottom);
         }
         let _ = self.pty.send(Msg::Input(bytes.into()));
     }
 
-    /// Scrolls the view on the user's behalf.
+    /// Scrolls the view on the user's behalf. Copy mode's cursor stays in view.
     fn scroll(&mut self, scroll: Scroll) {
-        let mut term = self.term.lock();
+        let shared = self.term.clone();
+        let mut term = shared.lock();
+        let copying = self.follow_copy(&mut term);
         term.scroll_display(scroll);
+        if let Some(copy) = self.copy.as_mut().filter(|_| copying) {
+            copy.scrolled(&mut term);
+        }
         self.offset = term.grid().display_offset();
         if self.offset == 0 {
             self.new_output = false;
@@ -1292,6 +1325,7 @@ impl Worker {
 
     /// Opens or updates Find, focusing the newest match at or above the bottom of the view.
     fn find(&mut self, query: &str, case_sensitive: bool) -> FindStatus {
+        self.end_copy();
         self.dirty = true;
         let Some(mut regex) = find::regex(query, case_sensitive) else {
             self.find = None;
@@ -1372,6 +1406,126 @@ impl Worker {
         })
     }
 
+    /// Runs a copy mode command (VIM-10 – VIM-14).
+    fn copy_mode(&mut self, command: CopyCommand) {
+        self.dirty = true;
+        let shared = self.term.clone();
+        let mut term = shared.lock();
+        if let CopyCommand::Enter { seq } = command {
+            self.leave_copy(&mut term);
+            self.find = None;
+            self.copy = Some(CopyMode::enter(&mut term, seq, self.scrollback));
+            self.offset = term.grid().display_offset();
+            return;
+        }
+        if !self.follow_copy(&mut term) {
+            return;
+        }
+        let Some(copy) = &mut self.copy else { return };
+        let outcome = copy.apply(&mut term, command);
+        self.offset = term.grid().display_offset();
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Leave => self.leave_copy(&mut term),
+            Outcome::Yank(text) => {
+                self.leave_copy(&mut term);
+                if let Some(text) = text {
+                    (self.clipboard)(text);
+                }
+            }
+            // `gx` shows what the link opens first (SEC-06). Whether a path exists is looked up
+            // with a deadline, so a slow file system can't hold up the terminal.
+            Outcome::Found { found, explicit } => {
+                let link = FoundLink {
+                    explicit,
+                    text: found.text.clone(),
+                    span: None,
+                };
+                let cwd = self.current_dir();
+                let home = self.home.clone();
+                let checked = platform::fs::with_deadline(DIRECTORY_TIMEOUT, move || {
+                    let link = resolve_link(link, cwd.clone()).ok_or(None)?;
+                    let cwd = cwd.unwrap_or_else(|| home.clone());
+                    match platform::open::classify(&link.target, &cwd, &home) {
+                        Ok(_) => Ok(link.target),
+                        Err(err) => Err(Some(err)),
+                    }
+                })
+                .unwrap_or(Err(None));
+                let Some(copy) = &mut self.copy else { return };
+                match checked {
+                    Ok(target) => copy.show_link(target, &found),
+                    Err(Some(err)) => copy.set_message(err),
+                    Err(None) => copy.set_message(format!("Nothing to open at {}", found.text)),
+                }
+            }
+            Outcome::Open(target) => {
+                let home = self.home.clone();
+                let cwd = self.current_dir().unwrap_or_else(|| home.clone());
+                let _ = std::thread::Builder::new()
+                    .name("open-link".into())
+                    .spawn(move || {
+                        if let Err(err) = platform::open::open(&target, &cwd, &home) {
+                            eprintln!("{err}");
+                        }
+                    });
+            }
+        }
+    }
+
+    /// Keeps copy mode on its text as output arrives, or ends it when the screen it showed is
+    /// gone. Returns whether copy mode is on.
+    fn follow_copy(&mut self, term: &mut Term<Listener>) -> bool {
+        self.settle_history(term);
+        let Some(copy) = &mut self.copy else {
+            return false;
+        };
+        match copy.follow(term) {
+            Follow::Stay(pushed) => {
+                if pushed > 0 {
+                    self.new_output = true;
+                }
+                self.offset = term.grid().display_offset();
+                true
+            }
+            Follow::Leave => {
+                self.leave_copy(term);
+                false
+            }
+        }
+    }
+
+    fn leave_copy(&mut self, term: &mut Term<Listener>) {
+        if let Some(copy) = self.copy.take() {
+            self.restore_history |= copy.leave(term);
+            self.dirty = true;
+        }
+        self.settle_history(term);
+    }
+
+    /// Ends copy mode, if it is on, for the mouse or Find.
+    fn end_copy(&mut self) {
+        if self.copy.is_some() {
+            let shared = self.term.clone();
+            self.leave_copy(&mut shared.lock());
+        }
+    }
+
+    /// Puts history's usual limit back once the main screen copy mode raised it on shows again.
+    fn settle_history(&mut self, term: &mut Term<Listener>) {
+        if self.restore_history && !term.mode().contains(TermMode::ALT_SCREEN) {
+            term.grid_mut().update_history(self.scrollback);
+            self.restore_history = false;
+        }
+    }
+
+    /// The directory of the program in front, else the shell's last known one.
+    fn current_dir(&self) -> Option<PathBuf> {
+        platform::foreground_pgid(self.master.as_raw_fd())
+            .and_then(platform::process_cwd)
+            .or_else(|| self.cwd.lock().unwrap().clone())
+    }
+
     /// Tells the tab once the shell waits for input, after the frame that shows its prompt.
     fn ready_if_due(&mut self) {
         let Some(startup) = &mut self.startup else {
@@ -1407,7 +1561,9 @@ impl Worker {
     }
 
     fn render(&mut self) {
-        let mut term = self.term.lock();
+        let shared = self.term.clone();
+        let mut term = shared.lock();
+        self.follow_copy(&mut term);
         let mut frame = term_core::frame(&mut term, self.force_full);
         // While scrolled back, output keeps the view still by raising the display offset as it
         // pushes lines into history. Text found earlier has moved up by as many lines.
@@ -1430,6 +1586,10 @@ impl Worker {
                 .as_ref()
                 .and_then(|(found, _)| Span::in_view(&term, *found.start(), *found.end(), false));
             frame.find = Some(find.status());
+        }
+        if let Some(copy) = &mut self.copy {
+            frame.copy = Some(copy.status(&term));
+            (frame.matches, frame.focused) = copy.matches(&term);
         }
         drop(term);
         frame.new_output = self.new_output;
@@ -1725,6 +1885,16 @@ pub async fn session_copy(sessions: State<'_, Sessions>, id: u64) -> Result<bool
     }
 }
 
+/// Hands copy mode a key's meaning. Like typing, it is not waited for, so commands stay in order.
+#[tauri::command]
+pub fn session_copy_mode(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    command: CopyCommand,
+) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::CopyMode(command))
+}
+
 /// Opens Find with `query`, or updates it as the query changes.
 #[tauri::command]
 pub async fn session_find(
@@ -1786,6 +1956,7 @@ pub fn session_close(sessions: State<'_, Sessions>, id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::copy_mode::Motion;
     use alacritty_terminal::vte::ansi::NamedColor;
 
     fn options(launch: Launch) -> SpawnOptions {
@@ -2367,6 +2538,8 @@ mod tests {
         home: PathBuf,
         screen: Vec<String>,
         line: (LineState, u32),
+        /// Copy mode as the last frame showed it.
+        copy: Option<term_core::CopyStatus>,
         /// The commands the smart command line ran, with the shell's directory.
         ran: Receiver<(String, Option<PathBuf>)>,
     }
@@ -2426,6 +2599,7 @@ mod tests {
                 home,
                 screen: Vec::new(),
                 line: (LineState::Starting, 0),
+                copy: None,
                 ran,
             }
         }
@@ -2464,6 +2638,7 @@ mod tests {
         }
 
         fn apply(&mut self, frame: &Frame) {
+            self.copy = frame.copy.clone();
             self.screen.resize(frame.rows, String::new());
             if frame.full {
                 self.screen.iter_mut().for_each(String::clear);
@@ -2538,6 +2713,56 @@ mod tests {
             self.type_keys(b"exit\r");
             collect_until_exit(&self.rx);
         }
+
+        fn copy_mode(&self, command: CopyCommand) {
+            self.sessions.send(1, WorkerMsg::CopyMode(command)).unwrap();
+        }
+
+        /// After two commands, `[[` goes back to the prompts they were typed at and `]]` comes
+        /// back down (VIM-13).
+        fn reaches_prompts_in_copy_mode(mut self, prompt: &str) {
+            self.prompt_after(0);
+            self.run("echo one");
+            self.run("echo two");
+            self.copy_mode(CopyCommand::Enter { seq: 1 });
+            let back = || CopyCommand::Move {
+                motion: Motion::PromptBack,
+                count: 0,
+            };
+            self.copy_mode(back());
+            self.copy_mode(back());
+            // The row's text, without zsh's right prompt.
+            let at = |s: &Self, text: &str| {
+                s.copy.as_ref().is_some_and(|copy| {
+                    let [row, col] = copy.cursor;
+                    let shown = s.screen[row].trim_end().trim_end_matches("[right]");
+                    col == prompt.len() && shown.trim_end() == text.trim_end()
+                })
+            };
+            let first = format!("{prompt}echo one");
+            self.until("the cursor on the first prompt", |s| at(s, &first));
+            self.copy_mode(CopyCommand::Move {
+                motion: Motion::PromptForward,
+                count: 2,
+            });
+            self.until("the cursor on the last prompt", |s| at(s, prompt));
+            self.copy_mode(CopyCommand::Leave);
+            self.until("copy mode to end", |s| s.copy.is_none());
+            self.exit();
+        }
+    }
+
+    #[test]
+    fn zsh_prompts_are_reached_in_copy_mode() {
+        ShellSession::start("/bin/zsh", "zsh-copy", &[(".zshrc", ZSHRC)], true)
+            .reaches_prompts_in_copy_mode("% ");
+    }
+
+    #[test]
+    fn bash_prompts_are_reached_in_copy_mode() {
+        let files = [(".bash_profile", BASH_PROFILE), ("history", "earlier\n")];
+        ShellSession::start("/bin/bash", "bash-copy", &files, true)
+            .reaches_prompts_in_copy_mode("$ ");
     }
 
     const ZSHRC: &str = r#"
@@ -2919,6 +3144,63 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         let mut zsh = ShellSession::start("/bin/zsh", "zsh-undone", &files, true);
         zsh.until("giving up", |s| s.line.0 == LineState::Unavailable);
         zsh.exit();
+    }
+
+    /// AT-13 through the session: what a search found is copied by line, and copy mode ends. All
+    /// the while, output goes on and the view stays on the text (VIM-10).
+    #[test]
+    fn at_13_copy_mode_copies_the_line_a_search_found() {
+        let sessions = Sessions::default();
+        let (clip_tx, clipboard) = mpsc::channel();
+        let script =
+            "printf 'make\\nmain.c:3: error: boom\\n1 warning\\n'; read x; seq 1 50; sleep 5";
+        let mut options = options(program("/bin/sh", &["-c", script]));
+        options.clipboard = Box::new(move |text| {
+            let _ = clip_tx.send(text);
+        });
+        let rx = spawn_with(&sessions, options);
+        let row = |frame: &Frame, n: usize| {
+            frame
+                .lines
+                .iter()
+                .find(|row| row.0 == n)
+                .map(|row| row.1.iter().map(|run| run.1.as_str()).collect::<String>())
+        };
+        frame_where(&rx, |frame| row(frame, 2).as_deref() == Some("1 warning"));
+        let copy = |command| sessions.send(1, WorkerMsg::CopyMode(command)).unwrap();
+        copy(CopyCommand::Enter { seq: 7 });
+        let frame = frame_where(&rx, |frame| frame.copy.is_some());
+        let status = frame.copy.unwrap();
+        assert_eq!((status.seq, status.cursor), (7, [3, 0]));
+
+        sessions.send(1, WorkerMsg::Input(b"\r".to_vec())).unwrap();
+        frame_where(&rx, |frame| frame.new_output);
+        sessions.send(1, WorkerMsg::Visible(true)).unwrap();
+        let frame = frame_where(&rx, |frame| frame.full);
+        assert_eq!(
+            row(&frame, 0).as_deref(),
+            Some("make"),
+            "the view held still"
+        );
+        assert!(frame.offset > 0 && frame.copy.is_some());
+
+        copy(CopyCommand::Search {
+            pattern: "error".into(),
+            backward: true,
+            count: 0,
+        });
+        copy(CopyCommand::Visual {
+            kind: SelectionKind::Line,
+        });
+        copy(CopyCommand::Yank {
+            motion: None,
+            count: 0,
+        });
+        let copied = clipboard.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(copied, "main.c:3: error: boom");
+        let frame = frame_where(&rx, |frame| frame.copy.is_none());
+        assert_eq!(frame.selection, None);
+        sessions.close(1);
     }
 
     #[test]

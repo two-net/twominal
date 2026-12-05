@@ -26,6 +26,19 @@ test("indicators appear only for reported states", () => {
   assert.deepEqual(indicatorItems({ scl: "on" }), [], "an active smart command line needs no indicator");
 });
 
+test("copy mode shows its selection, and the search being typed or the session's note", () => {
+  const labels = (state) => indicatorItems(state).map((item) => `${item.key}:${item.label}`);
+  const copy = (more = {}) => ({ visual: null, prompt: null, message: null, ...more });
+  assert.deepEqual(labels({ copy: copy(), vimMode: "insert", private: true }), ["copy:Copy", "private:Private"]);
+  assert.deepEqual(labels({ copy: copy({ visual: "line" }) }), ["copy:Visual Line"]);
+  assert.deepEqual(labels({ copy: copy({ visual: "block", prompt: "/Err" }) }), ["copy:Visual Block", "copy-text:/Err"]);
+  assert.deepEqual(labels({ copy: copy({ visual: "chars", message: "Pattern not found: x" }) }), [
+    "copy:Visual",
+    "copy-text:Pattern not found: x",
+  ]);
+  assert.deepEqual(labels({ copy: copy({ prompt: "?a", message: "old note" }) }), ["copy:Copy", "copy-text:?a"]);
+});
+
 const binding = (id, label, group, display) => ({ id, label, group, display });
 const selectTabs = (display) =>
   Array.from({ length: 9 }, (_, i) => binding(`select-tab-${i + 1}`, `Go to Tab ${i + 1}`, "Tabs", display(i + 1)));

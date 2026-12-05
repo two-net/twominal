@@ -116,6 +116,8 @@ const ACTIONS: &[Action] = &[
     custom("copy", "Copy", TERMINAL, Some("CmdOrCtrl+C")),
     predefined("paste", "Paste", TERMINAL, "CmdOrCtrl+V"),
     custom("select-all", "Select All", TERMINAL, Some("CmdOrCtrl+A")),
+    // Vim keys over the scrollback (VIM-10).
+    custom("copy-mode", "Copy Mode", TERMINAL, Some("CmdOrCtrl+Shift+C")),
     custom("find", "Find…", TERMINAL, Some("CmdOrCtrl+F")),
     custom("find-next", "Find Next", TERMINAL, Some("CmdOrCtrl+G")),
     custom("find-previous", "Find Previous", TERMINAL, Some("CmdOrCtrl+Shift+G")),

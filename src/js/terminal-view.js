@@ -293,6 +293,8 @@ export class TerminalView {
     this.lineLayout = null;
     /** The shape the command line's cursor takes, such as Vim mode's (VIM-04), or null for the frame's. */
     this.lineShape = null;
+    /** Copy mode's `{cursor: [row, col], …}` while it is on (VIM-10): its cursor is the one drawn. */
+    this.copy = null;
     this.shift = 0;
     /** How far the view is drawn from its frame for smooth scrolling, in lines (positive: down). */
     this.pixelScroll = 0;
@@ -337,6 +339,7 @@ export class TerminalView {
    * the last row of the view when a long command runs on below it.
    */
   editRows() {
+    if (this.copy) return [this.copy.cursor[0], this.copy.cursor[0]];
     const layout = this.lineLayout;
     if (layout) return [layout.row, layout.row + layout.height - 1];
     const row = this.cursorRow();
@@ -366,8 +369,12 @@ export class TerminalView {
     this.placeCursor(this.drawnCursor());
   }
 
-  /** The cursor to draw: the command line's, in its own shape or the frame cursor's, or the frame's. */
+  /**
+   * The cursor to draw: copy mode's, a steady block; the command line's, in its own shape or the
+   * frame cursor's; or the frame's.
+   */
   drawnCursor() {
+    if (this.copy) return [this.copy.cursor[0], this.copy.cursor[1], 0, false];
     const layout = this.lineLayout;
     if (!layout || !this.frameCursor) return this.frameCursor;
     const [, , shape, blink] = this.frameCursor;
@@ -445,13 +452,18 @@ export class TerminalView {
     return Number.isFinite(y) && cellHeight > 0 ? y / cellHeight : this.pixelScroll;
   }
 
-  applyFrame(frame) {
+  /**
+   * Draws a frame. `copy` is copy mode as it shows in it, or null when copy mode is off or the
+   * frame is from before it began.
+   */
+  applyFrame(frame, copy = null) {
     // A new size means the cursor jumps rather than glides.
     if (frame.cols !== this.cols || frame.rows !== this.rowElements.length) this.still = true;
     this.cols = frame.cols;
     this.setRowCount(frame.rows);
+    this.showCopy(copy);
     const previousSplit = this.split;
-    this.split = this.splitCell(frame.cursor);
+    this.split = this.splitCell(copy ? copy.cursor : frame.cursor);
     const drawn = new Set();
     for (const [row, runs] of frame.lines) {
       if (row >= frame.rows) continue;
@@ -487,6 +499,26 @@ export class TerminalView {
     this.setLayer("selection", frame.selection ? [frame.selection] : null);
     this.setLayer("matches", frame.matches);
     this.setLayer("focused", frame.focused ? [frame.focused] : null);
+  }
+
+  /**
+   * Shows copy mode, or ends it with null, between frames: its cursor in place of the others, and
+   * a ring round the terminal, which fades in and out (ANI-01).
+   */
+  setCopy(copy) {
+    this.showCopy(copy);
+    const split = this.splitCell(copy ? copy.cursor : this.frameCursor);
+    if (split?.[0] !== this.split?.[0] || split?.[1] !== this.split?.[1]) {
+      const rows = new Set([this.split?.[0], split?.[0]]);
+      this.split = split;
+      for (const row of rows) if (row !== undefined && row < this.rowElements.length) this.drawRow(row);
+    }
+    this.placeCursor(this.drawnCursor());
+  }
+
+  showCopy(copy) {
+    this.copy = copy;
+    this.element.classList.toggle("copy-mode", Boolean(copy));
   }
 
   /** Underlines the link under the pointer (TERM-11), or nothing. */

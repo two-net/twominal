@@ -8,10 +8,11 @@ use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::viewport_to_point;
 use alacritty_terminal::Term;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-/// What a drag selects, decided by the click count and modifiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// What a drag selects, decided by the click count and modifiers. Copy mode's `v`, `V` and ⌃V
+/// select characters, lines and blocks the same way (VIM-12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SelectionKind {
     /// Drag: from character to character.
@@ -43,14 +44,8 @@ fn side(right: bool) -> Side {
 
 /// Starts a new selection at a viewport cell.
 pub fn start<T>(term: &mut Term<T>, kind: SelectionKind, row: usize, col: usize, right: bool) {
-    let ty = match kind {
-        SelectionKind::Chars => SelectionType::Simple,
-        SelectionKind::Word => SelectionType::Semantic,
-        SelectionKind::Line => SelectionType::Lines,
-        SelectionKind::Block => SelectionType::Block,
-    };
     let point = grid_point(term, row, col);
-    term.selection = Some(Selection::new(ty, point, side(right)));
+    term.selection = Some(Selection::new(selection_type(kind), point, side(right)));
 }
 
 /// Moves the end of the selection to a viewport cell, or starts a character selection there if
@@ -82,6 +77,25 @@ pub fn text<T>(term: &Term<T>) -> Option<String> {
     let text = term.selection_to_string()?;
     let text = text.trim_end_matches('\n');
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The text `selection` would copy, as [`text`] reads it, leaving the terminal's own selection
+/// as it was.
+pub fn text_of<T>(term: &mut Term<T>, selection: Selection) -> Option<String> {
+    let kept = term.selection.replace(selection);
+    let text = text(term);
+    term.selection = kept;
+    text
+}
+
+/// The alacritty selection type for a kind.
+pub fn selection_type(kind: SelectionKind) -> SelectionType {
+    match kind {
+        SelectionKind::Chars => SelectionType::Simple,
+        SelectionKind::Word => SelectionType::Semantic,
+        SelectionKind::Line => SelectionType::Lines,
+        SelectionKind::Block => SelectionType::Block,
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ import { createActionRouter } from "./actions.js";
 import { applyAppearance, changeAppearance } from "./appearance.js";
 import { CommandLine, indexAtCell, keyAction, nextBoundary } from "./command-line.js";
 import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
+import { CopyKeys } from "./copy-mode.js";
 import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
 import {
   abbreviationsDialog,
@@ -190,8 +191,8 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
       splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
       cell: () => cell,
     }),
-    // Reported by Vim mode, private mode and the smart command line (UI-05).
-    indicators: { vimMode: null, private: isPrivate, scl: null },
+    // Reported by copy mode, Vim mode, private mode and the smart command line (UI-05).
+    indicators: { copy: null, vimMode: null, private: isPrivate, scl: null },
     // Nothing typed here is stored, by Twominal or by the shell, nor reopened (SCL-45).
     private: isPrivate,
     // Where the shell stands for the smart command line, as its session last said (SCL-02).
@@ -201,6 +202,8 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
     commandLineOff: false,
     // Vim's keys for the command line, while the setting has them on (VIM-01).
     vim: null,
+    // Copy mode while it is on (VIM-10): `{seq, keys, status, confirmed, link}`.
+    copy: null,
     // Numbers the requests for suggestions, so only the latest one's answer shows (SCL-12).
     suggestions: 0,
     // Numbers the requests for highlighting, and the one whose answer shows (SCL-20).
@@ -351,7 +354,7 @@ async function chooseShell(tab) {
 function onSessionEvent(tab, event) {
   switch (event.type) {
     case "frame":
-      tab.view.applyFrame(event);
+      tab.view.applyFrame(event, copyFrame(tab, event));
       if (tab === tabs.active) {
         // In the same task as the frame, so a scrolled line hands over without a jump.
         followScroll(tab, event);
@@ -359,6 +362,7 @@ function onSessionEvent(tab, event) {
         placeInput();
         showNewOutput();
         if (findBar.isOpen && event.find) findBar.setStatus(event.find);
+        showCopyLink(tab);
       }
       resolveFirstFrame();
       break;
@@ -552,6 +556,8 @@ function reportTabs() {
 
 function resizeSession(tab) {
   if (!tab.session) return;
+  // A resize reflows the text, and copy mode drops the selection being made.
+  if (tab.copy) tab.copy.keys.visual = null;
   invoke("session_resize", {
     id: tab.session,
     cols: grid.cols,
@@ -780,8 +786,29 @@ function onKeydown(event) {
   };
   // Any key but a modifier closes a note or listing under the line, then acts.
   if (tab && !MODIFIER_KEYS.has(event.key)) closeInfo(tab);
-  const taken = tab?.entering ? holdKey(tab, event, mode) : keyDown(tab, event, mode);
+  let taken;
+  switch (destination(tab)) {
+    case "copy":
+      taken = copyKeyDown(tab, event, mode);
+      break;
+    case "held":
+      taken = holdKey(tab, event, mode);
+      break;
+    default:
+      taken = keyDown(tab, event, mode);
+  }
   if (taken) event.preventDefault();
+}
+
+/**
+ * Where keys and text for `tab` go (§6): copy mode while it is on, held while ↩ waits to hear
+ * what became of the command (SCL-61), else the smart command line while it edits, or the
+ * program.
+ */
+function destination(tab) {
+  if (tab?.copy) return "copy";
+  if (tab?.entering) return "held";
+  return editsCommandLine(tab) ? "commandLine" : "program";
 }
 
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn"]);
@@ -901,12 +928,14 @@ function flushInput() {
   typeText(tabs.active, text);
 }
 
-/** Text typed in `tab`: into its command line while it edits, else to the shell. */
+/** Text typed in `tab`: to copy mode while it is on, into its command line while it edits, else to the shell. */
 function typeText(tab, text) {
   if (!tab || !text) return;
-  if (tab.entering) holdInput(tab.entering.held, { text });
-  else if (editsCommandLine(tab) && tab.vim) vimType(tab, text);
-  else if (editsCommandLine(tab)) {
+  const to = destination(tab);
+  if (to === "copy") copyKeys(tab, tab.copy.keys.type(text));
+  else if (to === "held") holdInput(tab.entering.held, { text });
+  else if (to === "commandLine" && tab.vim) vimType(tab, text);
+  else if (to === "commandLine") {
     endWalk(tab);
     editCommandLine(tab, (line) => line.insert(text));
   } else sendTo(tab, text);
@@ -921,10 +950,13 @@ input.addEventListener("paste", (event) => {
 function pasteText(tab, text) {
   if (!text || !tab || tab.exited || tab.failed) return;
   closeInfo(tab);
+  const to = destination(tab);
+  // In copy mode a paste goes into the search being typed, and never to the program.
+  if (to === "copy") copyKeys(tab, tab.copy.keys.paste(text));
   // At the prompt, a paste lands in the command line to be looked over, never run (SEC-04). It
   // expands no abbreviation, and undo takes it back whole.
-  if (tab.entering) tab.entering.held.push({ paste: text });
-  else if (editsCommandLine(tab)) {
+  else if (to === "held") tab.entering.held.push({ paste: text });
+  else if (to === "commandLine") {
     endWalk(tab);
     editCommandLine(tab, (line) => line.insert(text, { paste: true }));
   } else if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
@@ -1789,6 +1821,114 @@ function syncMenu() {
   invoke("menu_sync_tab", { available, on: !tab.commandLineOff }).catch(() => {});
 }
 
+// Copy mode (§4.7.2): ⌘⇧C, then Vim's keys move a cursor over the scrollback, search it, select
+// and copy (VIM-10 – VIM-14). copy-mode.js reads the keys; the session keeps the cursor, the
+// selection and the view on their text as output arrives, and its frames show them. Each copy
+// mode is numbered, so frames from before it began, or from one already left, don't count.
+
+let copySeq = 0;
+
+/** Starts copy mode in `tab`, even once its shell has exited and the tab stays (TERM-14). */
+function enterCopyMode(tab) {
+  if (!tab?.session || tab.failed || tab.copy) return;
+  closeCompletion(tab);
+  closeSearch(tab);
+  closeInfo(tab);
+  if (findBar.isOpen) findBar.close();
+  if (tab === tabs.active) {
+    resetScroll();
+    clearLink();
+  }
+  const seq = ++copySeq;
+  tab.copy = { seq, keys: new CopyKeys(), status: null, confirmed: false, link: false };
+  invoke("session_copy_mode", { id: tab.session, command: { type: "enter", seq } });
+  showCopyState(tab);
+}
+
+/** Leaves copy mode on the user's behalf, without copying. */
+function leaveCopyMode(tab) {
+  if (!tab?.copy) return;
+  invoke("session_copy_mode", { id: tab.session, command: { type: "leave" } });
+  endCopyMode(tab);
+}
+
+/** Copy mode is over here: keys go elsewhere from now on, before the session has said so. */
+function endCopyMode(tab) {
+  const shown = tab.copy?.link;
+  tab.copy = null;
+  tab.view.setCopy(null);
+  showCopyState(tab);
+  if (tab === tabs.active) {
+    if (shown) clearLink();
+    overlays.layout();
+    placeInput();
+  }
+}
+
+/** A key press in copy mode. Characters arrive as text; ⌘ shortcuts go to the menu. */
+function copyKeyDown(tab, event, mode) {
+  const taker = tab.copy.keys.takes(event, { optionAsMeta: mode.optionAsMeta });
+  if (taker !== "copy") return false;
+  copyKeys(tab, tab.copy.keys.keydown(event));
+  return true;
+}
+
+/** Sends what copy mode's keys made of a key, text or a paste, in order. */
+function copyKeys(tab, { commands, leave }) {
+  for (const command of commands) {
+    invoke("session_copy_mode", { id: tab.session, command }).catch((error) => console.warn(error));
+  }
+  if (leave) endCopyMode(tab);
+  else showCopyState(tab);
+}
+
+/**
+ * Copy mode as `frame` shows it for `tab`, or null. Once the session has shown copy mode, a frame
+ * without it means the session ended it, as when the screen it showed went away.
+ */
+function copyFrame(tab, frame) {
+  const copy = tab.copy;
+  if (!copy) return null;
+  const status = frame.copy;
+  if (status?.seq === copy.seq) {
+    copy.status = status;
+    copy.confirmed = true;
+    showCopyState(tab);
+    return status;
+  }
+  if (!status && copy.confirmed) endCopyMode(tab);
+  return null;
+}
+
+/** Brings the indicator in line with copy mode (UI-05). */
+function showCopyState(tab) {
+  const copy = tab.copy;
+  const state = copy
+    ? { visual: copy.status?.visual ?? null, prompt: copy.keys.prompt, message: copy.status?.message ?? null }
+    : null;
+  if (JSON.stringify(state) === JSON.stringify(tab.indicators.copy)) return;
+  tab.indicators.copy = state;
+  if (tab === tabs.active) indicators.render(tab.indicators);
+}
+
+/**
+ * Shows the link `gx` found, underlined, with what it opens beside the cursor; a second `gx` or
+ * ↩ opens it (VIM-14, SEC-06).
+ */
+function showCopyLink(tab) {
+  const copy = tab.copy;
+  const status = copy?.status;
+  if (!copy || copy.link === Boolean(status?.target)) return;
+  copy.link = Boolean(status?.target);
+  if (!copy.link) {
+    clearLink();
+    return;
+  }
+  tab.view.setLink(status.link ?? null);
+  const rect = tab.view.cursorElement.getBoundingClientRect();
+  showTooltip(status.target, { x: rect.left, y: rect.top });
+}
+
 // Keys typed while focus is elsewhere in the window still reach the shell, and so does ⌘V.
 document.addEventListener(
   "keydown",
@@ -1886,6 +2026,14 @@ area.addEventListener("mousedown", (event) => {
     if (event.button === 0) openLinkAt(at);
     return;
   }
+  // In copy mode a click moves its cursor, and the program hears nothing.
+  if (tab.copy) {
+    if (event.button === 0) {
+      const command = { type: "move", motion: { type: "cell", row: at.row, col: at.col }, count: 0 };
+      copyKeys(tab, { commands: [command], leave: false });
+    }
+    return;
+  }
   // ⇧ bypasses a program that tracks the mouse, so text can still be selected.
   const tracking = tracksMouse(tab.view.mode);
   if (tracking && !event.shiftKey) {
@@ -1926,7 +2074,7 @@ document.addEventListener("mousemove", (event) => {
   metaDown = event.metaKey;
   if (event.metaKey) hoverLink(at);
   else clearLink();
-  if (!event.shiftKey && wantsReport("move", tab.view.mode, false) && cellKey(at) !== lastMotion) {
+  if (!tab.copy && !event.shiftKey && wantsReport("move", tab.view.mode, false) && cellKey(at) !== lastMotion) {
     lastMotion = cellKey(at);
     report("move", BUTTON.NONE, at, event);
   }
@@ -1979,8 +2127,11 @@ area.addEventListener(
     if (!tab?.session) return;
     event.preventDefault();
     const mode = tab.view.mode;
+    // In copy mode the scrollback scrolls, whatever the program asked for.
+    const toProgram = !tab.copy && tracksMouse(mode) && !event.shiftKey;
+    const arrows = !tab.copy && mode & MODE.ALT_SCREEN && mode & MOUSE.ALTERNATE_SCROLL;
     // The scrollback itself, rather than a program, scrolls.
-    const scrollback = !(tracksMouse(mode) && !event.shiftKey) && !(mode & MODE.ALT_SCREEN);
+    const scrollback = !toProgram && !(mode & MODE.ALT_SCREEN);
     if (scrollback && event.deltaMode === WheelEvent.DOM_DELTA_PIXEL && motionLevel() === "full") {
       smoothScroll(tab, -event.deltaY / cell.height);
       return;
@@ -1990,11 +2141,11 @@ area.addEventListener(
     const lines = Math.trunc(wheelLines);
     if (lines === 0) return;
     wheelLines -= lines;
-    if (tracksMouse(mode) && !event.shiftKey) {
+    if (toProgram) {
       const at = cellFromPoint(event.clientX, event.clientY);
       const button = lines < 0 ? BUTTON.WHEEL_UP : BUTTON.WHEEL_DOWN;
       for (let i = 0; i < Math.abs(lines); i++) report("wheel", button, at, event);
-    } else if (mode & MODE.ALT_SCREEN && mode & MOUSE.ALTERNATE_SCROLL) {
+    } else if (arrows) {
       // Full-screen programs such as less scroll with arrow keys.
       const key = lines < 0 ? "ArrowUp" : "ArrowDown";
       send(encodeKey({ key, code: key }, { appCursor: Boolean(mode & MODE.APP_CURSOR) }).repeat(Math.abs(lines)));
@@ -2132,16 +2283,17 @@ function showLink(tab, link) {
   showTooltip(link.target);
 }
 
-function showTooltip(text) {
+/** Shows `text` in the link bubble, beside `at`: the pointer, or copy mode's cursor. */
+function showTooltip(text, at = pointer) {
   linkTarget.textContent = text;
   linkTarget.hidden = false;
   const areaRect = area.getBoundingClientRect();
   const width = linkTarget.offsetWidth;
   const height = linkTarget.offsetHeight;
-  let left = pointer.x - areaRect.left + 12;
-  let top = pointer.y - areaRect.top + 18;
+  let left = at.x - areaRect.left + 12;
+  let top = at.y - areaRect.top + 18;
   if (left + width > areaRect.width - 4) left = Math.max(4, areaRect.width - width - 4);
-  if (top + height > areaRect.height - 4) top = pointer.y - areaRect.top - height - 8;
+  if (top + height > areaRect.height - 4) top = at.y - areaRect.top - height - 8;
   linkTarget.style.left = `${left}px`;
   linkTarget.style.top = `${Math.max(4, top)}px`;
 }
@@ -2199,11 +2351,19 @@ const runAction = createActionRouter({
   selectTab: (index) => tabs.tabs[index] && activate(tabs.tabs[index].id),
   "move-tab-left": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) - 1),
   "move-tab-right": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) + 1),
-  undo: () => undo(tabs.active),
-  redo: () => undo(tabs.active, true),
+  // In copy mode, keys don't edit the command line, and nothing is undone.
+  undo: () => !tabs.active?.copy && undo(tabs.active),
+  redo: () => !tabs.active?.copy && undo(tabs.active, true),
   copy: () => copy(),
-  "select-all": () => selectAll(),
-  find: () => findBar.open(),
+  "select-all": () => {
+    leaveCopyMode(tabs.active);
+    selectAll();
+  },
+  "copy-mode": () => (tabs.active?.copy ? leaveCopyMode(tabs.active) : enterCopyMode(tabs.active)),
+  find: () => {
+    leaveCopyMode(tabs.active);
+    findBar.open();
+  },
   "find-next": () => findBar.step(false),
   "find-previous": () => findBar.step(true),
   "zoom-in": () => zoom("zoom-in"),

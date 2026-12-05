@@ -1,4 +1,5 @@
 mod command_line;
+mod copy_mode;
 mod directories;
 mod editor;
 mod keymap;
@@ -150,6 +151,7 @@ pub fn run() {
             session::session_select_clear,
             session::session_select_all,
             session::session_copy,
+            session::session_copy_mode,
             session::session_find,
             session::session_find_step,
             session::session_find_close,

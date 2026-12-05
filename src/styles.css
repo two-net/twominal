@@ -357,6 +357,24 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
   display: none;
 }
 
+/* Copy mode (VIM-10): a ring round the terminal while keys move a cursor over the text instead of
+   reaching the program. It fades in as copy mode begins and out as it ends (ANI-01). */
+.terminal::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 2px var(--cursor);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-leave) var(--ease-in);
+}
+
+.terminal.copy-mode::after {
+  opacity: 0.6;
+  transition: opacity var(--motion-enter) var(--ease-out);
+}
+
 #terminal-area.over-link .terminal {
   cursor: pointer;
 }
@@ -724,6 +742,22 @@ body.window-focused .cursor.blink {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   line-height: calc(var(--cell-h) - 4px);
+}
+
+.indicator-copy {
+  border-color: var(--cursor);
+  color: var(--term-fg);
+}
+
+/* A search being typed in copy mode, or the session's note on it, shown as written. */
+.indicator-copy-text {
+  max-width: 60ch;
+  overflow: hidden;
+  color: var(--term-fg);
+  letter-spacing: normal;
+  text-overflow: ellipsis;
+  text-transform: none;
+  white-space: pre;
 }
 
 /* Find (TERM-10) */

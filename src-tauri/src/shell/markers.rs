@@ -16,13 +16,21 @@
 //! out the marks that carry the token and reports them in order. Every other OSC 133, such as one
 //! from a remote host's shell or a file being printed, passes through untouched, so it can never
 //! make Twominal think its shell waits at a prompt (SCL-03).
+//!
+//! In place of each prompt's `A`, the filter starts a private OSC 8 link that `B`, `C` or `D`
+//! ends, so the parser tags the prompt's cells in the grid. Prompts then keep their place through
+//! scrolling, reflow and history overflow, for copy mode's `[[` and `]]` (VIM-13). The links carry
+//! no token, and link lookups skip them (`term_core::links`).
 
 use super::names::ShellNames;
+use crate::term_core::links::PROMPT_SCHEME;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 /// The start of every marker after ESC.
 const PREFIX: &[u8] = b"]133;";
+/// Ends an OSC 8 link.
+const LINK_END: &[u8] = b"\x1b]8;;\x1b\\";
 
 /// Bytes of a sequence that might still be a marker are held back until the rest arrives. Ours
 /// are short but for those carrying `PATH` or the shell's names, so anything longer is let
@@ -62,6 +70,10 @@ pub struct MarkerFilter {
     /// How far into `held` the search for the end of the sequence got, so a long one is not
     /// searched again from its start with every read.
     searched: usize,
+    /// Prompts tagged so far, which numbers the next one.
+    prompts: u32,
+    /// A prompt's tag is open: its cells are being written.
+    tagging: bool,
 }
 
 enum Scan {
@@ -80,6 +92,8 @@ impl MarkerFilter {
             token: token.into(),
             held: Vec::new(),
             searched: 0,
+            prompts: 0,
+            tagging: false,
         }
     }
 
@@ -120,10 +134,30 @@ impl MarkerFilter {
                     i += len;
                 }
                 Scan::Taken(len, marker) => {
+                    self.tag(&marker, out);
                     markers.push(marker);
                     i += len;
                 }
             }
+        }
+    }
+
+    /// Starts the prompt's tag at `A` and ends it at `B`, `C` or `D`, in place of the marker.
+    fn tag(&mut self, marker: &Marker, out: &mut Vec<u8>) {
+        let starts = match marker {
+            Marker::PromptStart => true,
+            Marker::InputStart { .. } | Marker::CommandStart | Marker::CommandEnd { .. } => false,
+            _ => return,
+        };
+        if self.tagging {
+            out.extend_from_slice(LINK_END);
+            self.tagging = false;
+        }
+        if starts {
+            self.prompts = self.prompts.wrapping_add(1);
+            let n = self.prompts;
+            out.extend_from_slice(format!("\x1b]8;id=p{n};{PROMPT_SCHEME}{n}\x1b\\").as_bytes());
+            self.tagging = true;
         }
     }
 
@@ -245,7 +279,10 @@ mod tests {
             &mut filter,
             &[b"\x1b]133;D;1;tw=abc\x07\x1b]133;A;tw=abc\x07% \x1b]133;B;tw=abc;pending=0\x1b\\"],
         );
-        assert_eq!(out, b"% ");
+        assert_eq!(
+            out,
+            [prompt_tag(1), b"% ".to_vec(), LINK_END.to_vec()].concat()
+        );
         assert_eq!(
             markers,
             [
@@ -254,14 +291,60 @@ mod tests {
                 Marker::InputStart { pending: 0 },
             ]
         );
-        let (_, markers) = run(
+        let (out, markers) = run(
             &mut filter,
             &[b"\x1b]133;B;tw=abc;pending=5\x07\x1b]133;C;tw=abc\x07"],
         );
+        assert_eq!(out, b"", "no tag is open");
         assert_eq!(
             markers,
             [Marker::InputStart { pending: 5 }, Marker::CommandStart]
         );
+    }
+
+    fn prompt_tag(n: u32) -> Vec<u8> {
+        format!("\x1b]8;id=p{n};twominal-prompt:{n}\x1b\\").into_bytes()
+    }
+
+    #[test]
+    fn each_prompt_is_tagged_until_input_or_a_command_starts() {
+        let mut filter = MarkerFilter::new("t");
+        let (out, _) = run(
+            &mut filter,
+            &[
+                b"\x1b]133;A;tw=t\x07one\x1b]133;P;tw=t;path=/bin\x07$ \x1b]133;B;tw=t\x07ls\r\n",
+                b"\x1b]133;C;tw=t\x07out\r\n\x1b]133;D;0;tw=t\x07",
+                // A prompt without `B`, e.g. cut short by ⌃C: the next `A` ends it.
+                b"\x1b]133;A;tw=t\x07$ \x1b]133;A;tw=t\x07$ \x1b]133;C;tw=t\x07",
+            ],
+        );
+        let expected = [
+            prompt_tag(1),
+            b"one$ ".to_vec(),
+            LINK_END.to_vec(),
+            b"ls\r\nout\r\n".to_vec(),
+            prompt_tag(2),
+            b"$ ".to_vec(),
+            LINK_END.to_vec(),
+            prompt_tag(3),
+            b"$ ".to_vec(),
+            LINK_END.to_vec(),
+        ]
+        .concat();
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&expected)
+        );
+    }
+
+    #[test]
+    fn a_prompt_mark_split_across_reads_is_tagged_once() {
+        let bytes = b"x\x1b]133;A;tw=tok\x07% ";
+        for split in 0..bytes.len() {
+            let mut filter = MarkerFilter::new("tok");
+            let (out, _) = run(&mut filter, &[&bytes[..split], &bytes[split..]]);
+            assert_eq!(out, [b"x".to_vec(), prompt_tag(1), b"% ".to_vec()].concat());
+        }
     }
 
     #[test]

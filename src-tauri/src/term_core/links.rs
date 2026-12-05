@@ -16,6 +16,9 @@ const MAX_CELLS: usize = 4096;
 const SCHEMES: &[&str] = &["http://", "https://", "ftp://", "mailto:", "file:"];
 /// Trailing characters that end a sentence rather than a link, e.g. `see https://x.org.`
 const TRAILING: &[char] = &['.', ',', ':', ';', '!', '?', '\'', '"'];
+/// The scheme of the links the session puts on its shell's prompts, so they keep their place in
+/// the grid (VIM-13). They mark prompts, not links: lookups here skip them.
+pub const PROMPT_SCHEME: &str = "twominal-prompt:";
 
 /// A range of grid cells and the text they hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,10 +36,18 @@ pub enum Target {
     Path(String),
 }
 
+/// Whether a cell is part of a shell prompt the session tagged.
+pub fn is_prompt(cell: &Cell) -> bool {
+    cell.hyperlink()
+        .is_some_and(|link| link.uri().starts_with(PROMPT_SCHEME))
+}
+
 /// The OSC 8 hyperlink at `point`: its URI and the cells it covers.
 pub fn hyperlink_at<T>(term: &Term<T>, point: Point) -> Option<Found> {
     let point = term.expand_wide(point, Direction::Left);
-    let link = term.grid()[point].hyperlink()?;
+    let link = term.grid()[point]
+        .hyperlink()
+        .filter(|link| !link.uri().starts_with(PROMPT_SCHEME))?;
     let same = |cell: &Cell| cell.hyperlink().as_ref() == Some(&link);
     Some(Found {
         text: link.uri().to_owned(),
@@ -200,6 +211,16 @@ mod tests {
         assert_eq!(found.text, "https://example.com/a");
         assert_eq!((found.start, found.end), (at(0, 4), at(0, 11)));
         assert_eq!(hyperlink_at(&h.term, at(0, 13)), None);
+    }
+
+    #[test]
+    fn prompt_tags_are_not_links() {
+        let mut h = Harness::new(30, 2);
+        h.feed(b"\x1b]8;id=p1;twominal-prompt:1\x1b\\~/src $\x1b]8;;\x1b\\ ls");
+        assert!(is_prompt(&h.term.grid()[at(0, 0)]));
+        assert!(!is_prompt(&h.term.grid()[at(0, 8)]));
+        assert_eq!(hyperlink_at(&h.term, at(0, 2)), None);
+        assert_eq!(token_at(&h.term, at(0, 2)).unwrap().text, "~/src");
     }
 
     #[test]

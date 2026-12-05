@@ -185,6 +185,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .item(&item("copy")?)
         .paste()
         .item(&item("select-all")?)
+        .item(&item("copy-mode")?)
         .separator()
         .item(&find)
         .build()?;

@@ -10,6 +10,7 @@ mod cell_widths;
 pub mod color_scheme;
 pub mod find;
 pub mod links;
+pub mod navigate;
 pub mod select;
 
 use alacritty_terminal::event::EventListener;
@@ -24,6 +25,7 @@ use serde::Serialize;
 
 pub use alacritty_terminal::vte::ansi::Rgb;
 pub use find::FindStatus;
+use select::SelectionKind;
 
 /// Grid size in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +192,24 @@ impl Span {
     }
 }
 
+/// Copy mode as the renderer shows it (VIM-10 – VIM-14).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyStatus {
+    /// The number the page gave when it asked for copy mode, so it can tell this copy mode from
+    /// one it already left.
+    pub seq: u32,
+    /// The keyboard cursor in the viewport: `[row, col]`.
+    pub cursor: [usize; 2],
+    /// The selection being made, if any.
+    pub visual: Option<SelectionKind>,
+    /// A note for the user, such as a search that found nothing.
+    pub message: Option<String>,
+    /// The link `gx` found, shown before a second `gx` opens it (SEC-06), and its cells in view.
+    pub target: Option<String>,
+    pub link: Option<Span>,
+}
+
 /// Everything the renderer needs to bring its view up to date.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -219,6 +239,8 @@ pub struct Frame {
     pub find: Option<FindStatus>,
     /// Output arrived while the view was scrolled back (TERM-07). Filled in by the session.
     pub new_output: bool,
+    /// Copy mode, while it is on. Filled in by the session.
+    pub copy: Option<CopyStatus>,
 }
 
 /// Collects damage since the last call and returns it as a frame, then resets the damage.
@@ -284,6 +306,7 @@ pub fn frame<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Frame {
         focused: None,
         find: None,
         new_output: false,
+        copy: None,
     }
 }
 
