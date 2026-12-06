@@ -8,7 +8,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Where the settings file lives: `$XDG_CONFIG_HOME/twominal`, else `~/.config/twominal`.
-#[cfg_attr(not(test), allow(dead_code))] // Used by the settings file (#18).
 pub fn config_dir() -> PathBuf {
     config_dir_from(std::env::var_os("XDG_CONFIG_HOME"), &super::home_dir())
 }

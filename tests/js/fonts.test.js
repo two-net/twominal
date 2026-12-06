@@ -3,11 +3,9 @@ import { test } from "node:test";
 
 import {
   BUNDLED_FONT,
-  FONT_DEFAULTS,
   familyOptions,
   featureSettings,
   fontChanged,
-  fontFromFields,
   fontStack,
   formatFeatures,
   loadFont,
@@ -47,36 +45,21 @@ test("the features field reads and writes tags, '-' turning one off", () => {
   assert.deepEqual(parseFeatures(formatFeatures({ ss01: true, calt: false })), { ss01: true, calt: false });
 });
 
-test("the Font dialog's fields become a valid Font setting", () => {
-  const fields = {
-    family: "Menlo",
-    size: "200",
-    lineHeight: "1.234",
-    ligatures: true,
-    splitLigaturesAtCursor: false,
-    features: "ss01",
-  };
-  assert.deepEqual(fontFromFields(fields, FONT_DEFAULTS), {
-    family: "Menlo",
-    size: 72,
-    lineHeight: 1.25,
-    ligatures: true,
-    splitLigaturesAtCursor: false,
-    features: { ss01: true },
-  });
-  const typing = fontFromFields({ ...fields, family: "", size: "", lineHeight: "1." }, FONT_DEFAULTS);
-  assert.equal(typing.family, FONT_DEFAULTS.family, "half-typed fields keep the current value");
-  assert.equal(typing.size, FONT_DEFAULTS.size);
-  assert.equal(typing.lineHeight, 1);
-});
-
 test("only a change to the Font setting refits the window", () => {
+  const FONT_DEFAULTS = {
+    family: BUNDLED_FONT,
+    size: 13,
+    lineHeight: 1.2,
+    ligatures: true,
+    splitLigaturesAtCursor: true,
+    features: {},
+  };
   assert.equal(fontChanged(FONT_DEFAULTS, { ...FONT_DEFAULTS }), false);
   assert.equal(fontChanged(FONT_DEFAULTS, { ...FONT_DEFAULTS, lineHeight: 1.5 }), true);
   assert.equal(fontChanged(FONT_DEFAULTS, { ...FONT_DEFAULTS, features: { ss01: true } }), true);
 });
 
-test("the dialog offers the bundled font first and keeps a family that is gone", () => {
+test("Settings offers the bundled font first and keeps a family that is gone", () => {
   const installed = [
     { name: "Andale Mono", bold: false, italic: false },
     { name: "Cascadia Code", bold: true, italic: true },

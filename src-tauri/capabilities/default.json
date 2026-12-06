@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Capability for every Twominal window",
   "windows": [
-    "win-*"
+    "win-*",
+    "settings"
   ],
   "permissions": [
     "core:default",

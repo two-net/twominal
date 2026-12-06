@@ -25,6 +25,8 @@ alacritty_terminal = "0.26"
 # Only to name the poller in the pseudo-terminal traits. Already a dependency of alacritty_terminal.
 polling = "3"
 libc = "0.2"
+# Reads the settings file and writes it back with the user's comments and layout (SET-02).
+toml_edit = "0.25"
 
 # The platform layer's macOS services (POR-02). All of these are already dependencies of Tauri.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -44,12 +46,16 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "block2",
     "NSAccessibility",
     "NSAppearance",
     "NSApplication",
     "NSGraphics",
+    "NSOpenPanel",
+    "NSPanel",
     "NSPasteboard",
     "NSResponder",
+    "NSSavePanel",
     "NSWindow",
     "NSWorkspace",
 ] }

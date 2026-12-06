@@ -4,21 +4,8 @@
 /** The font bundled with the app (FNT-02); every window can always load it. */
 export const BUNDLED_FONT = "Cascadia Code";
 
-/** Font sizes in points (USA-06), and the default, as in settings.rs. */
+/** Font sizes in points (USA-06), and the default, as in settings/fields.rs. */
 export const FONT_SIZE = { MIN: 8, MAX: 72, DEFAULT: 13 };
-
-/** Line heights users may choose, as in settings.rs. */
-export const LINE_HEIGHT = { MIN: 1, MAX: 2, STEP: 0.05 };
-
-/** The Font setting's defaults (Appendix C), as in settings.rs. */
-export const FONT_DEFAULTS = Object.freeze({
-  family: BUNDLED_FONT,
-  size: FONT_SIZE.DEFAULT,
-  lineHeight: 1.2,
-  ligatures: true,
-  splitLigaturesAtCursor: true,
-  features: {},
-});
 
 /**
  * The CSS font family list for `family`: the chosen font, then the bundled one and the system's
@@ -49,7 +36,7 @@ export function featureSettings(features) {
 }
 
 /**
- * Reads the Font dialog's features field: tags separated by spaces or commas, each turned off by
+ * Reads the Text settings' features field: tags separated by spaces or commas, each turned off by
  * a leading `-`, e.g. `ss01 zero -calt`. Anything that isn't a tag is left out.
  *
  * @returns {Record<string, boolean>}
@@ -86,34 +73,12 @@ export function zoomedFontSize(size, action, base = FONT_SIZE.DEFAULT) {
   return clampFontSize(size + step);
 }
 
-/**
- * The Font setting as the dialog's fields describe it. Fields still being typed, like an empty
- * size, keep the value from `current`.
- *
- * @param {{family: string, size: string, lineHeight: string, ligatures: boolean, splitLigaturesAtCursor: boolean, features: string}} fields
- * @param {typeof FONT_DEFAULTS} current
- */
-export function fontFromFields(fields, current) {
-  const size = Number.parseFloat(fields.size);
-  const lineHeight = Number.parseFloat(fields.lineHeight);
-  return {
-    family: String(fields.family ?? "").trim() || current.family,
-    size: Number.isFinite(size) ? clampFontSize(size) : current.size,
-    lineHeight: Number.isFinite(lineHeight)
-      ? Math.round(Math.max(LINE_HEIGHT.MIN, Math.min(LINE_HEIGHT.MAX, lineHeight)) * 20) / 20
-      : current.lineHeight,
-    ligatures: Boolean(fields.ligatures),
-    splitLigaturesAtCursor: Boolean(fields.splitLigaturesAtCursor),
-    features: parseFeatures(fields.features),
-  };
-}
-
 /** Whether two Font settings differ in anything that changes how text is drawn. */
 export function fontChanged(a, b) {
   return JSON.stringify(a ?? null) !== JSON.stringify(b ?? null);
 }
 
-/** The families the Font dialog offers: the bundled font first, then the installed ones, and
+/** The families the Text settings offer: the bundled font first, then the installed ones, and
  * the chosen one even if it is no longer installed.
  *
  * @param {{name: string}[]} installed

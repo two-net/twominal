@@ -1,9 +1,13 @@
-//! Keyboard shortcuts. One registry feeds both the menu and the Keyboard Shortcuts sheet (UI-06),
-//! so the sheet always lists what the menu actually does.
+//! Keyboard shortcuts. One registry feeds the menu, the Keyboard Shortcuts sheet (UI-06) and the
+//! Settings window's Keyboard section, so each lists what the menu actually does.
 //!
 //! Only implemented actions are registered; each feature adds its own when it lands. The smart
 //! command line's own keys (Appendix A) are listed too, though the page handles them and they are
 //! no menu items.
+//!
+//! Every menu shortcut can be rebound (SET-05). A binding may not take a key another action has:
+//! another menu item's, a standard macOS item's, or one the smart command line handles, which a
+//! menu item would take from it at the prompt.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +22,7 @@ pub enum Kind {
     /// A standard macOS menu item; listed for completeness.
     Predefined,
     /// A key the smart command line handles on the page; listed, never a menu item, and not
-    /// rebindable until the Settings window can rebind it (SET-05, #18).
+    /// rebindable yet.
     Key,
 }
 
@@ -30,6 +34,8 @@ struct Action {
     kind: Kind,
     /// A `Kind::Key` action's keys, as the sheet shows them.
     keys: Option<&'static str>,
+    /// The same as accelerators, so that no menu item is bound to them.
+    key_accelerators: &'static [&'static str],
 }
 
 const fn custom(
@@ -45,6 +51,7 @@ const fn custom(
         accelerator,
         kind: Kind::Custom,
         keys: None,
+        key_accelerators: &[],
     }
 }
 
@@ -61,10 +68,16 @@ const fn predefined(
         accelerator: Some(accelerator),
         kind: Kind::Predefined,
         keys: None,
+        key_accelerators: &[],
     }
 }
 
-const fn key(id: &'static str, label: &'static str, keys: &'static str) -> Action {
+const fn key(
+    id: &'static str,
+    label: &'static str,
+    keys: &'static str,
+    key_accelerators: &'static [&'static str],
+) -> Action {
     Action {
         id,
         label,
@@ -72,6 +85,7 @@ const fn key(id: &'static str, label: &'static str, keys: &'static str) -> Actio
         accelerator: None,
         kind: Kind::Key,
         keys: Some(keys),
+        key_accelerators,
     }
 }
 
@@ -110,10 +124,13 @@ const ACTIONS: &[Action] = &[
     custom("animations-reduced", "Animations: Reduced", APP, None),
     custom("animations-off", "Animations: Off", APP, None),
     custom("smooth-cursor", "Smooth Cursor Motion", APP, None),
+    custom("settings", "Settings…", APP, Some("CmdOrCtrl+Comma")),
     custom("keyboard-shortcuts", "Keyboard Shortcuts", TABS, Some("CmdOrCtrl+Slash")),
     custom("welcome-tour", "Welcome Tour", TABS, None),
     // Copy and Select All act on the terminal's own selection, which the webview cannot see.
     custom("copy", "Copy", TERMINAL, Some("CmdOrCtrl+C")),
+    // For the Settings window's fields; the terminal has nothing to cut.
+    predefined("cut", "Cut", TERMINAL, "CmdOrCtrl+X"),
     predefined("paste", "Paste", TERMINAL, "CmdOrCtrl+V"),
     custom("select-all", "Select All", TERMINAL, Some("CmdOrCtrl+A")),
     // Vim keys over the scrollback (VIM-10).
@@ -125,34 +142,35 @@ const ACTIONS: &[Action] = &[
     custom("zoom-in", "Bigger", TERMINAL, Some("CmdOrCtrl+Equal")),
     custom("zoom-out", "Smaller", TERMINAL, Some("CmdOrCtrl+Minus")),
     custom("zoom-reset", "Actual Size", TERMINAL, Some("CmdOrCtrl+0")),
+    // Opens Settings ▸ Text.
     custom("font-settings", "Font…", TERMINAL, None),
-    key("accept-suggestion", "Accept Suggestion", "→, End or ⌃F"),
-    key("accept-word", "Accept Next Word of Suggestion", "⌥→"),
-    key("complete", "Complete / Next Candidate", "⇥"),
-    key("previous-candidate", "Previous Candidate", "⇧⇥"),
-    key("history-prefix", "Search History for Typed Text", "↑ / ↓"),
-    key("history-search", "Interactive History Search", "⌃R"),
-    key("new-line", "New Line Without Running", "⌥↩"),
-    key("delete-word", "Delete Previous Word", "⌃W or ⌥⌫"),
-    key("delete-to-line-edge", "Delete to Line Start / End", "⌃U / ⌃K"),
-    key("yank", "Yank", "⌃Y"),
+    key("accept-suggestion", "Accept Suggestion", "→, End or ⌃F", &["Right", "End", "Ctrl+F"]),
+    key("accept-word", "Accept Next Word of Suggestion", "⌥→", &["Alt+Right"]),
+    key("complete", "Complete / Next Candidate", "⇥", &["Tab"]),
+    key("previous-candidate", "Previous Candidate", "⇧⇥", &["Shift+Tab"]),
+    key("history-prefix", "Search History for Typed Text", "↑ / ↓", &["Up", "Down"]),
+    key("history-search", "Interactive History Search", "⌃R", &["Ctrl+R"]),
+    key("new-line", "New Line Without Running", "⌥↩", &["Alt+Enter"]),
+    key("delete-word", "Delete Previous Word", "⌃W or ⌥⌫", &["Ctrl+W", "Alt+Backspace"]),
+    key("delete-to-line-edge", "Delete to Line Start / End", "⌃U / ⌃K", &["Ctrl+U", "Ctrl+K"]),
+    key("yank", "Yank", "⌃Y", &["Ctrl+Y"]),
     // Undo and redo edits of the command line, an abbreviation's expansion included (SCL-51,
     // SCL-60).
     custom("undo", "Undo", COMMAND_LINE, Some("CmdOrCtrl+Z")),
     custom("redo", "Redo", COMMAND_LINE, Some("CmdOrCtrl+Shift+Z")),
-    key("toggle-sudo", "Toggle sudo", "⌥S"),
-    key("edit-in-editor", "Edit Command in Editor", "⌥E"),
-    key("manual", "Manual Page / One-Line Description", "⌥H or F1 / ⌥W"),
-    key("list-directory", "List Directory", "⌥L"),
-    key("directory-history", "Directory Back / Forward (Empty Line)", "⌥← / ⌥→"),
-    key("space-unexpanded", "Space Without Expanding an Abbreviation", "⇧Space"),
+    key("toggle-sudo", "Toggle sudo", "⌥S", &["Alt+S"]),
+    key("edit-in-editor", "Edit Command in Editor", "⌥E", &["Alt+E"]),
+    key("manual", "Manual Page / One-Line Description", "⌥H or F1 / ⌥W", &["Alt+H", "F1", "Alt+W"]),
+    key("list-directory", "List Directory", "⌥L", &["Alt+L"]),
+    key("directory-history", "Directory Back / Forward (Empty Line)", "⌥← / ⌥→", &["Alt+Left", "Alt+Right"]),
+    key("space-unexpanded", "Space Without Expanding an Abbreviation", "⇧Space", &["Shift+Space"]),
     custom("smart-command-line", "Smart Command Line", COMMAND_LINE, None),
     custom("smart-command-line-tab", "Smart Command Line in This Tab", COMMAND_LINE, None),
     // Vim keys edit the command line (VIM-01), in every tab.
     custom("vim-mode", "Vim Mode", COMMAND_LINE, None),
-    // In the Settings window once it exists (SCL-44, #18).
+    // Also in Settings ▸ Command Line (SCL-44).
     custom("clear-history", "Clear History…", COMMAND_LINE, None),
-    // In the Settings window once it exists (SCL-52, #18).
+    // Opens Settings ▸ Command Line, which lists them (SCL-52).
     custom("abbreviations", "Abbreviations…", COMMAND_LINE, None),
     predefined("minimize", "Minimize", APP, "CmdOrCtrl+M"),
     predefined("fullscreen", "Enter Full Screen", APP, "Ctrl+CmdOrCtrl+F"),
@@ -171,6 +189,10 @@ pub struct Binding {
     pub accelerator: Option<String>,
     /// The same in macOS glyphs, e.g. `⇧⌘[`; for a `Kind::Key` action, its keys.
     pub display: Option<String>,
+    /// The default's glyphs, for the Settings window to show what Reset brings back.
+    pub default_display: Option<String>,
+    /// The user changed it from its default.
+    pub customized: bool,
     pub kind: Kind,
 }
 
@@ -179,26 +201,40 @@ pub fn bindings(overrides: &BTreeMap<String, String>) -> Vec<Binding> {
     ACTIONS
         .iter()
         .map(|action| {
-            let accelerator = match (action.kind, overrides.get(action.id)) {
-                (Kind::Custom, Some(custom)) => Some(custom.trim())
-                    .filter(|a| !a.is_empty())
-                    .map(str::to_owned),
-                _ => action.accelerator.map(str::to_owned),
-            };
-            let display = match action.kind {
-                Kind::Key => action.keys.map(str::to_owned),
-                _ => accelerator.as_deref().map(display),
+            let customized = action.kind == Kind::Custom && overrides.contains_key(action.id);
+            let accelerator = effective(action, overrides);
+            let (display, default_display) = match action.kind {
+                Kind::Key => (
+                    action.keys.map(str::to_owned),
+                    action.keys.map(str::to_owned),
+                ),
+                _ => (
+                    accelerator.as_deref().map(display),
+                    action.accelerator.map(display),
+                ),
             };
             Binding {
                 id: action.id,
                 label: action.label,
                 group: action.group,
                 display,
+                default_display,
+                customized,
                 accelerator,
                 kind: action.kind,
             }
         })
         .collect()
+}
+
+/// The accelerator an action is bound to, with the user's override if it has one.
+fn effective(action: &Action, overrides: &BTreeMap<String, String>) -> Option<String> {
+    match (action.kind, overrides.get(action.id)) {
+        (Kind::Custom, Some(custom)) => Some(custom.trim())
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned),
+        _ => action.accelerator.map(str::to_owned),
+    }
 }
 
 /// Looks up the label and accelerator of an action for building its menu item.
@@ -207,6 +243,325 @@ pub fn find<'a>(bindings: &'a [Binding], id: &str) -> &'a Binding {
         .iter()
         .find(|binding| binding.id == id)
         .unwrap_or_else(|| panic!("unknown action {id}"))
+}
+
+/// Whether `id` names a menu action the user can rebind (SET-05).
+pub fn rebindable(id: &str) -> bool {
+    ACTIONS
+        .iter()
+        .any(|action| action.id == id && action.kind == Kind::Custom)
+}
+
+/// A key combination: a key and the modifiers held with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Chord {
+    cmd: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    /// The key's name in `KEYS`, or a letter, digit or function key such as `T`, `1` or `F5`.
+    key: Key,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Named(&'static str),
+    Char(char),
+    Function(u8),
+}
+
+/// Keys by their name in an accelerator, with the other names and glyphs they go by. Letters,
+/// digits and function keys are matched apart.
+const KEYS: &[(&str, &[&str])] = &[
+    ("Comma", &[","]),
+    ("Period", &["."]),
+    ("Slash", &["/"]),
+    ("Backslash", &["\\"]),
+    ("Semicolon", &[";"]),
+    ("Quote", &["'"]),
+    ("Backquote", &["`"]),
+    ("BracketLeft", &["["]),
+    ("BracketRight", &["]"]),
+    ("Minus", &["-"]),
+    ("Equal", &["="]),
+    ("Enter", &["Return", "↩"]),
+    ("Tab", &["⇥"]),
+    ("Space", &[]),
+    ("Backspace", &["⌫"]),
+    ("Delete", &["⌦"]),
+    ("Escape", &["Esc", "⎋"]),
+    ("Up", &["ArrowUp", "↑"]),
+    ("Down", &["ArrowDown", "↓"]),
+    ("Left", &["ArrowLeft", "←"]),
+    ("Right", &["ArrowRight", "→"]),
+    ("Home", &["↖"]),
+    ("End", &["↘"]),
+    ("PageUp", &["⇞"]),
+    ("PageDown", &["⇟"]),
+];
+
+impl Chord {
+    /// Reads `Cmd+Alt+T`, with any of the modifier names menus use (`CmdOrCtrl`, `Option`, …),
+    /// or the glyphs the sheet shows, `⌥⌘T`.
+    fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let glyphs: Vec<char> = text.chars().collect();
+        let glyph_form =
+            !text.contains('+') && glyphs.len() > 1 && matches!(glyphs[0], '⌘' | '⌃' | '⌥' | '⇧');
+        let (modifiers, key): (Vec<String>, &str) = if glyph_form {
+            let count = glyphs
+                .iter()
+                .take_while(|c| matches!(c, '⌘' | '⌃' | '⌥' | '⇧'))
+                .count();
+            let key_start = text
+                .char_indices()
+                .nth(count)
+                .map_or(text.len(), |(i, _)| i);
+            (
+                glyphs[..count].iter().map(char::to_string).collect(),
+                &text[key_start..],
+            )
+        } else {
+            let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
+            let key = parts.pop().unwrap_or_default();
+            (parts.into_iter().map(str::to_owned).collect(), key)
+        };
+
+        let mut chord = Chord {
+            cmd: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: parse_key(key)?,
+        };
+        for modifier in &modifiers {
+            let flag = match modifier.to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "cmdorctrl" | "commandorcontrol" | "cmdorcontrol"
+                | "commandorctrl" | "super" | "meta" | "⌘" => &mut chord.cmd,
+                "ctrl" | "control" | "⌃" => &mut chord.ctrl,
+                "alt" | "option" | "opt" | "⌥" => &mut chord.alt,
+                "shift" | "⇧" => &mut chord.shift,
+                "" => return Err("has an empty part".into()),
+                _ => {
+                    return Err(format!(
+                        "“{modifier}” isn’t a modifier: use Cmd, Ctrl, Alt or Shift"
+                    ))
+                }
+            };
+            *flag = true;
+        }
+        Ok(chord)
+    }
+
+    /// Whether a menu item may have it: with ⌘, ⌃ or ⌥, or a function key. Anything else would
+    /// take a key needed for typing.
+    fn bindable(self) -> bool {
+        self.cmd || self.ctrl || self.alt || matches!(self.key, Key::Function(_))
+    }
+}
+
+fn parse_key(key: &str) -> Result<Key, String> {
+    if key.is_empty() {
+        return Err("names no key".into());
+    }
+    let upper = key.to_ascii_uppercase();
+    let bare = upper
+        .strip_prefix("KEY")
+        .or_else(|| upper.strip_prefix("DIGIT"))
+        .filter(|rest| rest.len() == 1)
+        .unwrap_or(&upper);
+    let mut chars = bare.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_alphanumeric() {
+            return Ok(Key::Char(c));
+        }
+    }
+    if let Some(n) = upper.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()) {
+        if (1..=24).contains(&n) {
+            return Ok(Key::Function(n));
+        }
+    }
+    KEYS.iter()
+        .find(|(name, aliases)| {
+            name.eq_ignore_ascii_case(key) || aliases.iter().any(|a| a.eq_ignore_ascii_case(key))
+        })
+        .map(|(name, _)| Key::Named(name))
+        .ok_or_else(|| format!("“{key}” isn’t a key Twominal knows"))
+}
+
+impl std::fmt::Display for Chord {
+    /// The accelerator in menu syntax, modifiers in one order: `Cmd+Shift+BracketLeft`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (on, name) in [
+            (self.cmd, "Cmd"),
+            (self.ctrl, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.shift, "Shift"),
+        ] {
+            if on {
+                write!(f, "{name}+")?;
+            }
+        }
+        match self.key {
+            Key::Named(name) => f.write_str(name),
+            Key::Char(c) => write!(f, "{c}"),
+            Key::Function(n) => write!(f, "F{n}"),
+        }
+    }
+}
+
+/// Reads an accelerator the user wrote and gives it in one form, e.g. `cmd+opt+t` and `⌥⌘T` both
+/// as `Cmd+Alt+T`. Says what is wrong otherwise.
+pub fn parse(accelerator: &str) -> Result<String, String> {
+    let chord = Chord::parse(accelerator)?;
+    if !chord.bindable() {
+        return Err("needs ⌘, ⌃ or ⌥, unless it is a function key".into());
+    }
+    Ok(chord.to_string())
+}
+
+/// An action that already has a key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Taken {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
+}
+
+/// The action other than `id` that `accelerator` already belongs to, if any: a menu item with
+/// the overrides applied, a standard macOS item, or a key of the smart command line.
+fn taken_by(overrides: &BTreeMap<String, String>, id: &str, chord: Chord) -> Option<Taken> {
+    ACTIONS
+        .iter()
+        .filter(|action| action.id != id)
+        .find_map(|action| {
+            let keys: Vec<String> = match action.kind {
+                Kind::Key => action
+                    .key_accelerators
+                    .iter()
+                    .map(|&k| k.to_owned())
+                    .collect(),
+                _ => effective(action, overrides).into_iter().collect(),
+            };
+            keys.iter()
+                .any(|key| Chord::parse(key).is_ok_and(|other| other == chord))
+                .then_some(Taken {
+                    id: action.id,
+                    label: action.label,
+                    kind: action.kind,
+                })
+        })
+}
+
+/// Why a binding was refused, as the Settings window shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindError {
+    pub message: String,
+    /// Another menu item has the key; binding it again with `replace` unbinds that one.
+    pub conflict: Option<Taken>,
+}
+
+/// The overrides with action `id` bound to `accelerator`: `None` restores its default, `""`
+/// unbinds it. When another menu item has the key, `replace` unbinds that one; without it, the
+/// binding is refused and says which. A key of a standard item or of the smart command line is
+/// never given away.
+pub fn bind(
+    overrides: &BTreeMap<String, String>,
+    id: &str,
+    accelerator: Option<&str>,
+    replace: bool,
+) -> Result<BTreeMap<String, String>, BindError> {
+    let refuse = |message: String| BindError {
+        message,
+        conflict: None,
+    };
+    let Some(action) = ACTIONS.iter().find(|action| action.id == id) else {
+        return Err(refuse(format!("There is no action {id}.")));
+    };
+    if action.kind != Kind::Custom {
+        return Err(refuse(format!("{} can’t be changed.", action.label)));
+    }
+    let wanted = match accelerator.map(str::trim) {
+        None => action.accelerator.map(str::to_owned),
+        Some("") => None,
+        Some(text) => Some(parse(text).map_err(|why| refuse(format!("The shortcut {why}.")))?),
+    };
+    let mut next = overrides.clone();
+    if let Some(wanted) = &wanted {
+        let chord = Chord::parse(wanted).map_err(refuse)?;
+        if let Some(taken) = taken_by(overrides, id, chord) {
+            if taken.kind == Kind::Custom && replace {
+                next.insert(taken.id.to_owned(), String::new());
+            } else {
+                let message = format!("{}.", clash(wanted, &taken));
+                let conflict = (taken.kind == Kind::Custom).then_some(taken);
+                return Err(BindError { message, conflict });
+            }
+        }
+    }
+    let default = action.accelerator.and_then(|a| Chord::parse(a).ok());
+    let wanted_chord = wanted.as_deref().and_then(|a| Chord::parse(a).ok());
+    if wanted_chord == default {
+        next.remove(id);
+    } else {
+        next.insert(id.to_owned(), wanted.unwrap_or_default());
+    }
+    Ok(next)
+}
+
+/// Makes the overrides from the settings file valid (SET-03, SET-05): each one that names no
+/// menu action, isn't an accelerator, or takes another action's key is dropped, so its action
+/// keeps its default. Says what was dropped and why, by action id. Of two overrides that take one
+/// key, the first in order goes.
+pub fn sanitize(overrides: &mut BTreeMap<String, String>) -> Vec<(String, String)> {
+    let mut dropped = Vec::new();
+    let ids: Vec<String> = overrides.keys().cloned().collect();
+    for id in ids {
+        let value = overrides[&id].clone();
+        let problem = if !rebindable(&id) {
+            Some("isn’t a menu action that can be rebound".to_owned())
+        } else if value.trim().is_empty() {
+            overrides.insert(id.clone(), String::new());
+            None
+        } else {
+            match parse(&value) {
+                Ok(canonical) => {
+                    overrides.insert(id.clone(), canonical);
+                    None
+                }
+                Err(why) => Some(why),
+            }
+        };
+        if let Some(problem) = problem {
+            overrides.remove(&id);
+            dropped.push((id, problem));
+        }
+    }
+    // Drop one override at a time, since dropping one brings its default back.
+    loop {
+        let found = overrides.iter().find_map(|(id, value)| {
+            let chord = Chord::parse(value).ok()?;
+            taken_by(overrides, id, chord).map(|taken| (id.clone(), value.clone(), taken))
+        });
+        let Some((id, value, taken)) = found else {
+            break;
+        };
+        overrides.remove(&id);
+        dropped.push((id, clash(&value, &taken)));
+    }
+    dropped
+}
+
+/// Says which action already has `accelerator`.
+fn clash(accelerator: &str, taken: &Taken) -> String {
+    let keys = display(accelerator);
+    match taken.kind {
+        Kind::Custom => format!("{keys} is already {}", taken.label),
+        Kind::Predefined => format!("{keys} is {}, which can’t be changed", taken.label),
+        Kind::Key => format!("{keys} is the command line’s {}", taken.label),
+    }
 }
 
 /// Renders an accelerator in macOS glyphs, modifiers in the standard ⌃⌥⇧⌘ order.
@@ -267,6 +622,10 @@ fn key_glyph(key: &str) -> String {
         "ArrowDown" | "Down" => "↓",
         "ArrowLeft" | "Left" => "←",
         "ArrowRight" | "Right" => "→",
+        "Home" => "↖",
+        "End" => "↘",
+        "PageUp" => "⇞",
+        "PageDown" => "⇟",
         _ => {
             let bare = key
                 .strip_prefix("Key")
@@ -277,7 +636,6 @@ fn key_glyph(key: &str) -> String {
     };
     named.to_owned()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +701,125 @@ mod tests {
         let at = |id: &str| ids.iter().position(|found| *found == id).unwrap();
         assert!(at("accept-suggestion") == 0 && at("yank") < at("undo"));
         assert!(at("redo") < at("toggle-sudo") && at("space-unexpanded") == ids.len() - 1);
+    }
+    #[test]
+    fn accelerators_are_read_in_any_spelling_and_written_in_one() {
+        for (given, canonical) in [
+            ("cmd+opt+t", "Cmd+Alt+T"),
+            ("⌥⌘T", "Cmd+Alt+T"),
+            ("CmdOrCtrl+Shift+BracketLeft", "Cmd+Shift+BracketLeft"),
+            ("⇧⌘[", "Cmd+Shift+BracketLeft"),
+            ("Ctrl+Cmd+F", "Cmd+Ctrl+F"),
+            ("Command+KeyT", "Cmd+T"),
+            ("Cmd+Digit1", "Cmd+1"),
+            (" Control + Option + ArrowUp ", "Ctrl+Alt+Up"),
+            ("Cmd+,", "Cmd+Comma"),
+            ("F5", "F5"),
+            ("Shift+F12", "Shift+F12"),
+        ] {
+            assert_eq!(parse(given).as_deref(), Ok(canonical), "{given}");
+        }
+        for bad in [
+            "T", "Shift+T", "Space", "Hyper+T", "Cmd+Foo", "Cmd+", "", "Cmd++", "F25",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn every_key_twominal_writes_is_one_the_menu_accepts() {
+        let mut keys: Vec<String> = KEYS.iter().map(|(name, _)| (*name).to_owned()).collect();
+        keys.extend(('A'..='Z').chain('0'..='9').map(String::from));
+        keys.extend((1..=24).map(|n| format!("F{n}")));
+        for key in keys {
+            let canonical = parse(&format!("Cmd+Shift+{key}")).unwrap();
+            Accelerator::from_str(&canonical)
+                .unwrap_or_else(|err| panic!("{canonical} does not parse: {err}"));
+            assert!(!display(&canonical).is_empty());
+        }
+        for action in ACTIONS {
+            for key in action.key_accelerators {
+                assert!(Chord::parse(key).is_ok(), "{}: {key}", action.id);
+            }
+        }
+    }
+
+    #[test]
+    fn binding_a_taken_key_names_the_action_that_has_it() {
+        let none = BTreeMap::new();
+        let error = bind(&none, "new-tab", Some("Cmd+W"), false).unwrap_err();
+        assert_eq!(error.message, "⌘W is already Close Tab.");
+        assert_eq!(error.conflict.map(|taken| taken.id), Some("close-tab"));
+
+        let replaced = bind(&none, "new-tab", Some("Cmd+W"), true).unwrap();
+        let bound = bindings(&replaced);
+        assert_eq!(find(&bound, "new-tab").display.as_deref(), Some("⌘W"));
+        assert_eq!(find(&bound, "close-tab").accelerator, None, "unbound");
+
+        let quit = bind(&none, "new-tab", Some("Cmd+Q"), true).unwrap_err();
+        assert_eq!(quit.message, "⌘Q is Quit Twominal, which can’t be changed.");
+        assert_eq!(quit.conflict, None);
+        let history = bind(&none, "find", Some("Ctrl+R"), true).unwrap_err();
+        assert_eq!(
+            history.message,
+            "⌃R is the command line’s Interactive History Search."
+        );
+        assert!(
+            bind(&none, "yank", Some("Cmd+Y"), false).is_err(),
+            "not a menu item"
+        );
+        assert!(bind(&none, "new-tab", Some("T"), false).is_err());
+    }
+
+    #[test]
+    fn binding_resets_unbinds_and_keeps_only_real_changes() {
+        let none = BTreeMap::new();
+        let moved = bind(&none, "new-tab", Some("⌥⌘T"), false).unwrap();
+        assert_eq!(moved.get("new-tab").map(String::as_str), Some("Cmd+Alt+T"));
+        assert!(find(&bindings(&moved), "new-tab").customized);
+
+        let reset = bind(&moved, "new-tab", None, false).unwrap();
+        assert!(reset.is_empty(), "the default needs no override");
+        let same = bind(&none, "new-tab", Some("CmdOrCtrl+T"), false).unwrap();
+        assert!(same.is_empty());
+
+        let unbound = bind(&none, "find", Some(""), false).unwrap();
+        assert_eq!(unbound.get("find").map(String::as_str), Some(""));
+        assert_eq!(find(&bindings(&unbound), "find").accelerator, None);
+        assert_eq!(
+            find(&bindings(&unbound), "find").default_display.as_deref(),
+            Some("⌘F")
+        );
+    }
+
+    #[test]
+    fn overrides_from_the_file_that_clash_or_make_no_sense_are_dropped() {
+        let mut overrides = BTreeMap::from([
+            ("new-tab".to_owned(), "cmd+n".to_owned()),
+            ("new-window".to_owned(), "cmd+t".to_owned()),
+            ("find".to_owned(), "Cmd+W".to_owned()),
+            ("copy-mode".to_owned(), "Hyper+C".to_owned()),
+            ("quit".to_owned(), "Cmd+K".to_owned()),
+            ("bogus".to_owned(), "Cmd+K".to_owned()),
+            ("zoom-in".to_owned(), "Ctrl+R".to_owned()),
+            ("select-all".to_owned(), " ".to_owned()),
+        ]);
+        let dropped = sanitize(&mut overrides);
+        let ids: Vec<&str> = dropped.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["bogus", "copy-mode", "quit", "find", "zoom-in"]);
+        assert_eq!(dropped[3].1, "⌘W is already Close Tab");
+        assert_eq!(
+            dropped[4].1,
+            "⌃R is the command line’s Interactive History Search"
+        );
+        assert_eq!(
+            overrides,
+            BTreeMap::from([
+                ("new-tab".to_owned(), "Cmd+N".to_owned()),
+                ("new-window".to_owned(), "Cmd+T".to_owned()),
+                ("select-all".to_owned(), String::new()),
+            ]),
+            "swapping two keys is fine, and a blank one unbinds"
+        );
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod appearance;
 pub mod clipboard;
+pub mod dialogs;
 pub mod fonts;
 pub mod fs;
 pub mod keyboard;

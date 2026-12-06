@@ -3,7 +3,8 @@
 //! front at launch shows the splash screen; no later window does (SPL-01, SPL-08).
 //!
 //! Each window is one webview with its own tab bar; native window tabbing stays off. Tabs are
-//! owned by the window's frontend, sessions by `Sessions`.
+//! owned by the window's frontend, sessions by `Sessions`. The Settings window (SET-01) is a
+//! window of its own, one at most, and never the target of terminal actions.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use tauri::{
 use crate::keymap::{self, Binding};
 use crate::platform::keyboard::LayoutMap;
 use crate::session::Sessions;
-use crate::settings::{Appearance, Settings, SettingsStore, Theme};
+use crate::settings::{Appearance, Problems, Settings, SettingsStore, Theme};
 use crate::state::{SavedWindow, StateStore, WindowFrame};
 
 /// The tabs a new window opens with.
@@ -56,8 +57,11 @@ impl Windows {
         self.focused.lock().unwrap().clone()
     }
 
+    /// Records the terminal window focused last; the Settings window doesn't count.
     pub fn set_focused(&self, label: &str) {
-        *self.focused.lock().unwrap() = Some(label.to_owned());
+        if is_terminal(label) {
+            *self.focused.lock().unwrap() = Some(label.to_owned());
+        }
     }
 
     pub fn forget(&self, label: &str) {
@@ -219,11 +223,63 @@ fn set_window_theme(window: &WebviewWindow, forced: Option<Theme>) {
     let _ = (window, forced);
 }
 
-/// The window that menu actions go to: the focused one, or the one focused last while
-/// something else, such as the About panel, has focus.
+/// The Settings window's label.
+pub const SETTINGS: &str = "settings";
+
+/// Whether `label` is a terminal window's, rather than the Settings window's.
+fn is_terminal(label: &str) -> bool {
+    label.starts_with("win-")
+}
+
+/// Opens the Settings window (SET-01) at `section`, or brings it to the front there if it is
+/// open already.
+pub fn open_settings(app: &AppHandle, section: Option<&str>) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(SETTINGS) {
+        let _ = window.unminimize();
+        window.show()?;
+        window.set_focus()?;
+        if let Some(section) = section {
+            let _ = app.emit_to(
+                EventTarget::webview_window(SETTINGS),
+                "settings-show-section",
+                section,
+            );
+        }
+        return Ok(());
+    }
+    let store = app.state::<SettingsStore>();
+    let appearance = store.appearance();
+    // The section to start at, before the page's scripts run.
+    let section = format!(
+        "document.documentElement.dataset.section = {};",
+        serde_json::to_string(section.unwrap_or("general")).unwrap_or_default()
+    );
+    let window = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
+        .initialization_script(appearance.init_script())
+        .initialization_script(&section)
+        .background_color(background(&appearance))
+        .title(format!("{} Settings", app.package_info().name))
+        .inner_size(780.0, 580.0)
+        .min_inner_size(620.0, 420.0)
+        .maximizable(false)
+        .center()
+        .build()?;
+    set_window_theme(&window, store.get().theme.forced());
+    Ok(())
+}
+
+/// Whether the Settings window is the one in front.
+pub fn settings_in_front(app: &AppHandle) -> bool {
+    app.get_webview_window(SETTINGS)
+        .is_some_and(|window| window.is_focused().unwrap_or(false))
+}
+
+/// The terminal window that menu actions go to: the focused one, or the one focused last while
+/// something else, such as the About panel or the Settings window, has focus.
 pub fn menu_target(app: &AppHandle) -> Option<String> {
     let open = app.webview_windows();
     open.iter()
+        .filter(|(label, _)| is_terminal(label))
         .find(|(_, window)| window.is_focused().unwrap_or(false))
         .map(|(label, _)| label.clone())
         .or_else(|| {
@@ -326,6 +382,8 @@ pub struct WindowInit {
     keymap: Vec<Binding>,
     keyboard_layout: LayoutMap,
     tour_pending: bool,
+    /// What in the settings file wasn't valid, for the notice (SET-03).
+    settings_problems: Problems,
     /// This window shows the splash screen (SPL-01).
     splash: bool,
     /// The app version, for the splash screen (SPL-10).
@@ -350,10 +408,17 @@ pub fn window_init(
         settings,
         appearance: store.appearance(),
         tour_pending: state.take_tour_pending(),
+        settings_problems: store.problems(),
         splash: windows.take_splash(window.label()),
         version: app.package_info().version.to_string(),
         debug: cfg!(debug_assertions),
     }
+}
+
+/// Opens the Settings window, at `section` if one is given.
+#[tauri::command]
+pub fn settings_open(app: AppHandle, section: Option<String>) -> Result<(), String> {
+    open_settings(&app, section.as_deref()).map_err(|err| err.to_string())
 }
 
 /// Opens a new window starting in the directory of session `cwd_from`.
@@ -408,5 +473,12 @@ mod tests {
             !windows.take_splash("win-2"),
             "a reload doesn't show it again"
         );
+    }
+    #[test]
+    fn the_settings_window_is_never_a_terminal_target() {
+        let windows = Windows::default();
+        windows.set_focused("win-1");
+        windows.set_focused(SETTINGS);
+        assert_eq!(windows.focused().as_deref(), Some("win-1"));
     }
 }

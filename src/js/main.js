@@ -14,15 +14,7 @@ import { CommandLine, indexAtCell, keyAction, nextBoundary } from "./command-lin
 import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
 import { CopyKeys } from "./copy-mode.js";
 import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
-import {
-  abbreviationsDialog,
-  chooseShellDialog,
-  confirmDialog,
-  fontDialog,
-  openDialog,
-  openShortcutsSheet,
-  runningMessage,
-} from "./dialogs.js";
+import { chooseShellDialog, confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
 import { FindBar } from "./find-bar.js";
 import {
   BUNDLED_FONT,
@@ -41,6 +33,7 @@ import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js"
 import { encodeKey, holdInput, optionIsMeta } from "./keys.js";
 import { MOTION, motionLevel, watchVisibility } from "./motion.js";
 import { BUTTON, MOUSE, cellAt, encodeMouse, selectionKind, tracksMouse, wantsReport } from "./mouse.js";
+import { SettingsNotice } from "./notice.js";
 import { OverlayHost } from "./overlays.js";
 import { ScrollTracker } from "./scroll.js";
 import { Splash, splashKey } from "./splash.js";
@@ -52,6 +45,8 @@ const appWindow = currentWindow();
 const init = await invoke("window_init");
 let settings = init.settings;
 let keyboardLayout = init.keyboardLayout;
+/** The menu's shortcuts and the command line's keys, as rebound in Settings (SET-05). */
+let keymap = init.keymap;
 applyAppearance(document.documentElement, init.appearance);
 // Animations and the cursor blink pause while the window can't be seen (ANI-06).
 watchVisibility(document);
@@ -99,8 +94,6 @@ const shortcutsDialog = document.getElementById("shortcuts");
 const tourDialog = document.getElementById("tour");
 const confirmElement = document.getElementById("confirm");
 const chooseShellElement = document.getElementById("choose-shell");
-const fontElement = document.getElementById("font-settings");
-const abbreviationsElement = document.getElementById("abbreviations");
 
 // The font (FNT-01): the Font setting, with this window's zoom on top (TERM-15). Cells are
 // measured in the font itself, once it has loaded.
@@ -626,12 +619,13 @@ function checkLigatures() {
 }
 
 let fontSequence = 0;
-/** The installed monospaced families, fetched once and again whenever the Font dialog opens. */
+/** The installed monospaced families, fetched once, and again for a family not among them. */
 let installedFonts = null;
 
-function fetchInstalledFonts() {
-  installedFonts = invoke("fonts_monospaced").catch(() => []);
-  return installedFonts;
+async function installedFamilies(family) {
+  const fetch = () => (installedFonts = invoke("fonts_monospaced").catch(() => []));
+  const families = await (installedFonts ?? fetch());
+  return families.some((candidate) => candidate.name === family) ? families : fetch();
 }
 
 /**
@@ -649,7 +643,6 @@ async function applyFont() {
   grid = { cols: 0, rows: 0 };
   refit();
   for (const tab of tabs.tabs) tab.view.redraw();
-  fontPreview?.();
   checkBoldFace(sequence);
 }
 
@@ -660,41 +653,10 @@ async function applyFont() {
 async function checkBoldFace(sequence = fontSequence) {
   const family = settings.font.family;
   const synthetic =
-    family !== BUNDLED_FONT && needsSyntheticBold(family, await (installedFonts ?? fetchInstalledFonts()));
+    family !== BUNDLED_FONT && needsSyntheticBold(family, await installedFamilies(family));
   if (sequence !== fontSequence) return;
   if (synthetic) document.documentElement.dataset.bold = "synthetic";
   else delete document.documentElement.dataset.bold;
-}
-
-/** Redraws the open Font dialog's preview, once the font it shows has been applied. */
-let fontPreview = null;
-
-/** Opens the Font dialog (FNT-01); each change applies to every window at once. */
-async function openFontDialog() {
-  if (fontElement.open) return;
-  const families = await fetchInstalledFonts();
-  await fontDialog(fontElement, {
-    font: settings.font,
-    families,
-    apply: (font) => invoke("settings_set_font", { font }).catch((error) => console.warn(error)),
-    preview: (draw) => {
-      fontPreview = () => draw(cell);
-      fontPreview();
-    },
-  });
-  fontPreview = null;
-}
-
-/**
- * Opens the Abbreviations dialog (SCL-52), which stands in for the Settings window's list until
- * it exists (#18). Each abbreviation applies to every window once it is entered.
- */
-function openAbbreviationsDialog() {
-  abbreviationsDialog(abbreviationsElement, {
-    abbreviations: settings.abbreviations ?? [],
-    apply: (abbreviations) =>
-      invoke("settings_set_abbreviations", { abbreviations }).catch((error) => console.warn(error)),
-  });
 }
 
 // Scrollback (TERM-07): a view scrolled back stays put while output arrives, and says so.
@@ -1503,7 +1465,7 @@ function showSearch(tab) {
   overlays.show("history", historyView.element, { anchor: "below", height: layout.height + 1 });
 }
 
-/** Asks before forgetting every command (SCL-44). Settings will offer it too (#18). */
+/** Asks before forgetting every command (SCL-44), as Settings does too. */
 async function clearHistory() {
   const confirmed = await confirmDialog(confirmElement, {
     title: "Clear all history?",
@@ -2343,7 +2305,7 @@ window.addEventListener("focus", () => setWindowFocused(true));
 window.addEventListener("blur", () => setWindowFocused(false));
 setWindowFocused(windowFocused);
 
-for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellElement, fontElement, abbreviationsElement]) {
+for (const dialog of [shortcutsDialog, tourDialog, confirmElement, chooseShellElement]) {
   dialog.addEventListener("close", () => focusTerminal());
 }
 
@@ -2378,11 +2340,9 @@ const runAction = createActionRouter({
   "zoom-in": () => zoom("zoom-in"),
   "zoom-out": () => zoom("zoom-out"),
   "zoom-reset": () => zoom("zoom-reset"),
-  "font-settings": () => openFontDialog(),
   "smart-command-line-tab": () => tabs.active && setTabCommandLine(tabs.active, tabs.active.commandLineOff),
   "clear-history": () => clearHistory(),
-  abbreviations: () => openAbbreviationsDialog(),
-  "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, init.keymap),
+  "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, keymap),
   "welcome-tour": () => openDialog(tourDialog),
 });
 
@@ -2392,6 +2352,16 @@ listenHere("menu-action", (event) => {
 });
 listenAll("appearance-changed", (event) => changeAppearance(document.documentElement, event.payload, document));
 listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
+listenAll("keymap-changed", (event) => (keymap = event.payload));
+
+// Invalid settings (SET-03): every window names them until they are fixed or dismissed.
+const settingsNotice = new SettingsNotice(document.getElementById("settings-notice"), {
+  openSettings: (section) => invoke("settings_open", { section }).catch((error) => console.warn(error)),
+  openFile: () => invoke("settings_open_file").catch((error) => console.warn(error)),
+  dismiss: () => invoke("settings_dismiss_problems").catch((error) => console.warn(error)),
+});
+settingsNotice.show(init.settingsProblems);
+listenAll("settings-problems", (event) => settingsNotice.show(event.payload));
 // A command ran, or was deleted, anywhere: open searches show the history as it now is (SCL-40).
 listenAll("history-changed", () => {
   for (const tab of tabs.tabs) if (tab.search) requestSearch(tab);

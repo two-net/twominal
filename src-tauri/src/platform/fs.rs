@@ -1,5 +1,6 @@
-//! File system access (SI-10): private files for settings, history and state (SEC-02), and
-//! directory reads for completion and path highlighting that never block typing (SCL-09).
+//! File system access (SI-10): private files for settings, history and state (SEC-02), watching
+//! the settings file for edits (SET-02), and directory reads for completion and path highlighting
+//! that never block typing (SCL-09).
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -189,6 +190,144 @@ fn describe(path: &Path) -> (Kind, bool) {
     }
 }
 
+/// Calls `on_change`, from a thread of its own, whenever the file at `path` may have changed:
+/// written in place, replaced by an editor that saves through a new file, created or deleted
+/// (SET-02). A burst of changes, as an editor makes while saving, comes as one call. A symbolic
+/// link is followed to the file it names. The thread waits on the OS and does nothing until
+/// something changes (PERF-08).
+#[cfg(target_os = "macos")]
+pub fn watch_file(path: PathBuf, on_change: impl Fn() + Send + 'static) -> io::Result<()> {
+    use std::os::fd::RawFd;
+
+    /// Opens `path` only to hear of changes to it.
+    fn open_for_events(path: &Path) -> io::Result<RawFd> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: the path is a valid C string for the duration of the call.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    fn register(queue: RawFd, fd: RawFd, fflags: u32) -> io::Result<()> {
+        let change = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one change in, no events out; both pointers are valid for the call.
+        let result =
+            unsafe { libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Waits for events, for at most `limit` if one is given; how many came.
+    fn wait(queue: RawFd, limit: Option<Duration>) -> isize {
+        // SAFETY: `kevent` is plain data, for which all zeroes is a valid value.
+        let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
+        let timeout = limit.map(|limit| libc::timespec {
+            tv_sec: limit.as_secs() as libc::time_t,
+            tv_nsec: limit.subsec_nanos() as libc::c_long,
+        });
+        let timeout_ptr = timeout
+            .as_ref()
+            .map_or(std::ptr::null(), |timeout| timeout as *const libc::timespec);
+        // SAFETY: the event buffer and the timeout outlive the call.
+        unsafe {
+            libc::kevent(
+                queue,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                timeout_ptr,
+            ) as isize
+        }
+    }
+
+    /// Watches the file there now, if there is one; its descriptor, or -1.
+    fn watch_path(queue: RawFd, path: &Path) -> RawFd {
+        let Ok(fd) = open_for_events(path) else {
+            return -1;
+        };
+        let changes = libc::NOTE_WRITE
+            | libc::NOTE_EXTEND
+            | libc::NOTE_ATTRIB
+            | libc::NOTE_DELETE
+            | libc::NOTE_RENAME;
+        if register(queue, fd, changes).is_err() {
+            // SAFETY: `fd` was opened above and is closed once.
+            unsafe { libc::close(fd) };
+            return -1;
+        }
+        fd
+    }
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_owned();
+    // SAFETY: kqueue takes no arguments.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The directory tells when a file is saved by renaming another over it, or is created.
+    let dir_watch = open_for_events(&dir).and_then(|fd| {
+        register(
+            queue,
+            fd,
+            libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME,
+        )
+        .map(|()| fd)
+    });
+    if let Err(err) = dir_watch {
+        // SAFETY: the queue was opened above and is closed once.
+        unsafe { libc::close(queue) };
+        return Err(err);
+    }
+    // Watched before returning, so no change made after it is missed.
+    let mut file = watch_path(queue, &path);
+    std::thread::Builder::new()
+        .name("settings-watch".into())
+        .spawn(move || {
+            loop {
+                if wait(queue, None) < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                while wait(queue, Some(Duration::from_millis(50))) > 0 {}
+                // The file may be another one now: watch whichever is there. Closing a
+                // descriptor removes its events from the queue.
+                if file >= 0 {
+                    // SAFETY: `file` came from `watch_path` and is closed once.
+                    unsafe { libc::close(file) };
+                }
+                file = watch_path(queue, &path);
+                on_change();
+            }
+        })?;
+    Ok(())
+}
+
+/// Files aren't watched on other platforms yet: changes to the settings file apply at the next
+/// launch, or when made in the Settings window.
+#[cfg(not(target_os = "macos"))]
+pub fn watch_file(_path: PathBuf, _on_change: impl Fn() + Send + 'static) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +465,40 @@ mod tests {
         });
         assert_eq!(slow, None);
         assert_eq!(with_deadline(Duration::from_secs(5), || 2), Some(2));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_watched_file_reports_each_way_it_changes() {
+        let dir = std::env::temp_dir().join(format!("twominal-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        fs::write(&path, "a = 1\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        watch_file(path.clone(), move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        let changed = |what: &str| {
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("no change heard after {what}"));
+            while rx.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        };
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"b = 2\n")
+            .unwrap();
+        changed("a write in place");
+        write_private_atomic(&path, b"c = 3\n").unwrap();
+        changed("a new file renamed over it");
+        fs::remove_file(&path).unwrap();
+        changed("deleting it");
+        fs::write(&path, "d = 4\n").unwrap();
+        changed("creating it again");
+        fs::write(&path, "e = 5\n").unwrap();
+        changed("writing the file created again");
     }
 }

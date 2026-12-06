@@ -305,6 +305,12 @@ const LIGHT_MORE: &[(&str, Rgba)] = &[
     ("ansi-15", rgb(0x23262e)),
 ];
 
+/// Whether `name` is a colour token every theme has, such as `term-bg` or `ansi-1`, which the
+/// settings file can override (THM-09).
+pub fn is_token(name: &str) -> bool {
+    DARK.iter().any(|(token, _)| *token == name)
+}
+
 /// Every colour of a theme, by token name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]

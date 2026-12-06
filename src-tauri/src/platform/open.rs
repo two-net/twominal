@@ -37,6 +37,33 @@ pub fn open(target: &str, cwd: &Path, home: &Path) -> Result<(), String> {
     }
 }
 
+/// Opens a text file in the user's default text editor, as `open -t` does, whatever app its
+/// extension would open in.
+pub fn open_text_file(path: &Path) -> Result<(), String> {
+    let opened = std::process::Command::new("/usr/bin/open")
+        .arg("-t")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if opened {
+        Ok(())
+    } else {
+        Err(format!("Couldn’t open {}.", path.display()))
+    }
+}
+
+/// Selects a file in Finder.
+pub fn reveal(path: &Path) -> Result<(), String> {
+    if imp::perform(&Action::Reveal(path.to_owned())) {
+        Ok(())
+    } else {
+        Err(format!("Couldn’t show {}.", path.display()))
+    }
+}
+
 /// Decides what opening `target` should do, without doing it.
 pub fn classify(target: &str, cwd: &Path, home: &Path) -> Result<Action, String> {
     let target = target.trim();

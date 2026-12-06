@@ -26,13 +26,15 @@ use windows::Windows;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The settings file comes first: the splash screen, the menu and history all depend on it.
+    let settings_path = platform::paths::config_dir().join("settings.toml");
     tauri::Builder::default()
         .manage(Sessions::default())
-        .manage(SettingsStore::default())
+        .manage(SettingsStore::load(settings_path.clone()))
         .manage(Windows::default())
         .manage(command_line::completion::Commands::default())
         .manage(command_line::completion::ManPages::default())
-        .setup(|app| {
+        .setup(move |app| {
             let data = app.path().app_data_dir()?;
             app.manage(StateStore::load(data.join("state.json")));
             // Commands run from the smart command line go to its history (SCL-10), which keeps
@@ -56,6 +58,32 @@ pub fn run() {
             app.manage(session::CommandLog(std::sync::Arc::new(
                 move |text, cwd| history.record(text, cwd),
             )));
+
+            // Every component follows the settings, wherever they changed (ARC-06): the menu and
+            // its shortcuts, the windows' appearance, and running sessions.
+            let store = app.state::<SettingsStore>();
+            store.subscribe(menu::settings_changed);
+            store.subscribe(|app, change| {
+                if change.appearance {
+                    windows::apply_appearance(app);
+                }
+            });
+            store.subscribe(|app, change| {
+                let (before, after) = (change.before, change.after);
+                if before.scrollback_lines != after.scrollback_lines
+                    || before.allow_clipboard_writes != after.allow_clipboard_writes
+                {
+                    app.state::<Sessions>()
+                        .set_options(after.scrollback_lines, after.allow_clipboard_writes);
+                }
+            });
+            // Edits to the settings file apply at once (SET-02).
+            let handle = app.handle().clone();
+            if let Err(err) = platform::fs::watch_file(settings_path, move || {
+                handle.state::<SettingsStore>().reload(&handle)
+            }) {
+                eprintln!("Edits to the settings file will apply at the next launch: {err}");
+            }
 
             // The smart command line's shell integration (A-02). Without it, shells start plain.
             let scripts = shell::Scripts::install(data.join("shell-integration"))
@@ -101,6 +129,12 @@ pub fn run() {
         .on_menu_event(menu::handle)
         .on_window_event(|window, event| match event {
             WindowEvent::Focused(true) => window.state::<Windows>().set_focused(window.label()),
+            WindowEvent::Focused(false) | WindowEvent::Destroyed
+                if window.label() == windows::SETTINGS =>
+            {
+                // Left or closed while recording a shortcut: Quit, Hide and the rest act again.
+                menu::keymap_restore(window.app_handle());
+            }
             WindowEvent::Destroyed => {
                 window.state::<Sessions>().close_window(window.label());
                 window.state::<Windows>().forget(window.label());
@@ -159,12 +193,22 @@ pub fn run() {
             session::session_busy_program,
             session::session_close,
             menu::menu_sync_tab,
+            menu::keymap_recording,
+            settings::settings_state,
+            settings::settings_set,
+            settings::settings_restore_defaults,
+            settings::settings_dismiss_problems,
+            settings::settings_open_file,
+            settings::settings_reveal_file,
+            settings::settings_export,
+            settings::settings_import,
+            settings::settings_replace,
             settings::settings_set_shell,
-            settings::settings_set_font,
-            settings::settings_set_abbreviations,
+            settings::keymap_bind,
             state::tour_mark_seen,
             windows::window_init,
             windows::window_open,
+            windows::settings_open,
             windows::window_tabs_changed,
             windows::app_quit,
         ])

@@ -190,6 +190,12 @@ enum WorkerMsg {
         palette: Palette,
         dark: bool,
     },
+    /// The settings changed how much scrollback to keep (TERM-07), or whether programs may write
+    /// the clipboard (SEC-05).
+    Options {
+        scrollback: usize,
+        clipboard_writes: bool,
+    },
     /// A program asked something the session answers itself, or changed a mode it follows
     /// (THM-07, VIM-20, VIM-22). A query that reads the terminal holds up the output after it
     /// until the worker drops the `Resume`.
@@ -794,7 +800,6 @@ impl Sessions {
         }
     }
 
-    /// Ends every session of a window, e.g. when it closes or its page reloads.
     /// Gives every session the colours of the effective theme (THM-02, THM-06).
     pub fn set_palette(&self, palette: Palette, dark: bool) {
         for session in self.sessions.lock().unwrap().values() {
@@ -802,6 +807,18 @@ impl Sessions {
         }
     }
 
+    /// Gives every running session the settings' scrollback length and clipboard access, as new
+    /// ones get them (SET-02).
+    pub fn set_options(&self, scrollback: usize, clipboard_writes: bool) {
+        for session in self.sessions.lock().unwrap().values() {
+            let _ = session.tx.send(WorkerMsg::Options {
+                scrollback,
+                clipboard_writes,
+            });
+        }
+    }
+
+    /// Ends every session of a window, e.g. when it closes or its page reloads.
     pub fn close_window(&self, window: &str) {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, session| {
@@ -1146,6 +1163,20 @@ impl Worker {
                         self.reply(queries::scheme_report(dark));
                     }
                 }
+            }
+            WorkerMsg::Options {
+                scrollback,
+                clipboard_writes,
+            } => {
+                let shared = self.term.clone();
+                let mut term = shared.lock();
+                // Copy mode keeps more history while it is on; it ends here, as the limit
+                // changes under it.
+                self.leave_copy(&mut term);
+                self.scrollback = scrollback;
+                self.clipboard_writes = clipboard_writes;
+                term.set_options(term_config(scrollback, clipboard_writes));
+                self.dirty = true;
             }
             WorkerMsg::Query(request, resume) => {
                 self.answer(request);

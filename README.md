@@ -33,8 +33,9 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `serde`, `serde_json` | Data sent to the frontend and the app state file. |
 | `alacritty_terminal` | Terminal Core: escape-sequence parser, grid, scrollback, reflow and damage tracking, plus the pseudo-terminal and its I/O loop. |
 | `polling` | Names the poller in the pseudo-terminal traits, so the query filter (THM-07, VIM-20, VIM-22) can sit between the pseudo-terminal and the parser, and wake the event loop once a query it held output up for is answered. Already a dependency of `alacritty_terminal`. |
-| `libc` | macOS process queries for window titles (foreground process, its name and directory), and the account's login shell. Already a dependency of Tauri. |
-| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, each window's title bar in a chosen theme, the clipboard, the user's locale, opening links and files, the alert sound, and asking before quitting while programs run. Already dependencies of Tauri. |
+| `libc` | macOS process queries for window titles (foreground process, its name and directory), the account's login shell, and watching the settings file for edits (kqueue). Already a dependency of Tauri. |
+| `toml_edit` | Reads the settings file and writes changes back into it, keeping the user's comments, order and layout. Already a dependency of Tauri, whose own `toml` is built on it. |
+| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, each window's title bar in a chosen theme, the clipboard, the user's locale, opening links and files, the alert sound, asking before quitting while programs run, and the panels for exporting and importing settings. Already dependencies of Tauri. |
 | `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts and which real bold and italic faces each has. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
 | `unicode-width` (tests only) | Checks that the smart command line's cell widths (`src/js/cell-width.js`) match the Terminal Core's, for every character. Already a dependency of `alacritty_terminal`. |
@@ -49,13 +50,74 @@ The default terminal font is [Cascadia Code](https://github.com/microsoft/cascad
 
 | What | Where |
 |---|---|
-| Settings file | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/` |
+| Settings file (`settings.toml`) | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/` |
 | History (`history.jsonl`) and app state | `~/Library/Application Support/com.two.twominal/` |
 | Shell integration scripts | `~/Library/Application Support/com.two.twominal/shell-integration/` |
 
 All are readable by their owner only. Commands from a private tab (⇧⌘N) are kept in none of them, and private tabs don't reopen after a relaunch.
 
 On first launch, Twominal offers to import `~/.zsh_history` (or the one in `$ZDOTDIR`) and `~/.bash_history` into its history. It only reads them.
+
+## Settings
+
+Twominal ▸ Settings… (⌘,) has every setting, in eight sections. Each change applies to every window at once and is saved to `settings.toml` (see Files), which can also be edited by hand: a change applies as soon as the file is saved. The file holds only the settings that differ from their defaults, so taking a line out restores its default, and so does Restore Defaults, for a whole section. A value that isn't valid keeps its default, and a notice names it until it is fixed. Settings ▸ Advanced exports a copy of the file, and imports one.
+
+```toml
+[appearance]
+theme = "dark"
+
+[text]
+font-family = "JetBrains Mono"
+font-size = 14
+
+[command-line.abbreviations]
+gco = "git checkout"
+L = { expansion = "| less", anywhere = true }
+
+[keyboard.shortcuts]
+new-tab = "Cmd+Alt+T"
+find = ""
+```
+
+| Key | Default | Takes |
+|---|---|---|
+| `general.show-splash` | `true` | Show the splash screen at launch. |
+| `general.always-show-tab-bar` | `false` | Show the tab bar with a single tab. |
+| `general.scrollback-lines` | `10000` | Lines of output each tab keeps to scroll back through, 0 to 100,000. |
+| `general.visual-bell` | `true` | Flash the window on a bell. |
+| `general.bell-sound` | `false` | Play the alert sound on a bell. |
+| `appearance.theme` | `"system"` | `"system"`, which follows macOS, `"dark"` or `"light"`. |
+| `appearance.animations` | `"system"` | `"system"`, which is full unless Reduce Motion is on, `"full"`, `"reduced"` or `"off"`. |
+| `appearance.smooth-cursor` | `false` | The cursor glides to where it goes, with full animations. |
+| `appearance.colors.dark` | `{}` | A table of colours that replace the Dark theme's, by token, such as `term-bg = "#000000"`. Each is `#rrggbb` or `#rrggbbaa`; the tokens are listed in `src/styles.css`. |
+| `appearance.colors.light` | `{}` | The same for the Light theme. |
+| `text.font-family` | `"Cascadia Code"` | An installed monospaced font. One that isn't installed falls back to the bundled font. |
+| `text.font-size` | `13` | Points, 8 to 72. |
+| `text.line-height` | `1.2` | Times the font size, 1 to 2 in steps of 0.05. |
+| `text.ligatures` | `true` | Join ligatures, in fonts whose ligatures keep to the grid. |
+| `text.split-ligatures-at-cursor` | `true` | Draw a ligature's characters apart under the cursor. |
+| `text.font-features` | `{}` | A table of OpenType features by tag, each on or off, such as `ss01 = true` or `calt = false`. |
+| `command-line.enabled` | `true` | The smart command line: suggestions, highlighting, completions and history at the prompt. Tabs opened while it is off start without it. |
+| `command-line.completion-menu-rows` | `10` | The most rows the completion menu shows at once, 3 to 40. |
+| `command-line.history-size` | `50000` | Commands kept for suggestions and history search, 100 to 1,000,000. |
+| `command-line.abbreviations` | `{}` | A table of abbreviations by name: the expansion, such as `gco = "git checkout"`, or `{ expansion = "…", description = "…", anywhere = true }`. A name is one word of letters, digits and `_.+,:@%-`, not starting with `-`. |
+| `vim.enabled` | `false` | Vim keys on the command line. |
+| `vim.start-mode` | `"insert"` | The mode each prompt starts in: `"insert"` or `"normal"`. |
+| `vim.clipboard` | `"system"` | Where yank, delete and put keep text: `"system"`, the clipboard, or `"registers"`, Twominal's own. |
+| `vim.escape-keys` | `""` | Two keys that leave Insert mode when typed one after the other, such as `"jk"`, or `""` for none. |
+| `keyboard.left-option-key` | `"meta"` | `"meta"` sends ⌥ combinations to programs as Meta; `"character"` types the special characters ⌥ makes. |
+| `keyboard.right-option-key` | `"character"` | The same for the right Option key. |
+| `keyboard.shortcuts` | `{}` | A table of menu shortcuts by action, such as `new-tab = "Cmd+Alt+T"`; `""` takes an action's shortcut away. The actions are listed below. |
+| `shell.path` | `""` | The shell new tabs run, as an absolute path, such as `"/bin/zsh"`; `""` for the account's login shell. |
+| `shell.when-exits` | `"close"` | `"close"` closes the tab, `"keep"` keeps it, showing how the shell ended. |
+| `advanced.allow-clipboard-writes` | `true` | Programs may write the clipboard, such as Vim's `"+y`, even over SSH. They can never read it. |
+
+A shortcut is written as modifiers and a key joined by `+`, such as `Cmd+Shift+BracketLeft` or `Ctrl+Alt+F5`, with `Cmd`, `Ctrl`, `Alt` (or `Option`) and `Shift`. It needs ⌘, ⌃ or ⌥ unless it is a function key, and can't be a key another action, macOS's own menu items or the smart command line already use. The actions are:
+
+- Windows and tabs: `new-window`, `new-tab`, `new-private-tab`, `close-tab`, `close-window`, `prev-tab`, `next-tab`, `select-tab-1`, `select-tab-2`, `select-tab-3`, `select-tab-4`, `select-tab-5`, `select-tab-6`, `select-tab-7`, `select-tab-8`, `select-tab-9`, `move-tab-left`, `move-tab-right`, `always-show-tab-bar`, `settings`, `keyboard-shortcuts`, `welcome-tour`
+- Application: `theme-system`, `theme-dark`, `theme-light`, `animations-system`, `animations-full`, `animations-reduced`, `animations-off`, `smooth-cursor`
+- Terminal: `copy`, `select-all`, `copy-mode`, `find`, `find-next`, `find-previous`, `zoom-in`, `zoom-out`, `zoom-reset`, `font-settings`
+- Smart command line: `undo`, `redo`, `smart-command-line`, `smart-command-line-tab`, `vim-mode`, `clear-history`, `abbreviations`
 
 ## Shell integration
 
