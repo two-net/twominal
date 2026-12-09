@@ -53,7 +53,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
     beep, foreground_pgid, install_quit_guard, line_editing, locale_identifier, process_cwd,
-    process_group, process_name, shell_pid,
+    process_group, process_name, process_started, shell_pid,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -89,6 +89,10 @@ mod fallback {
         None
     }
 
+    pub fn process_started() -> Option<std::time::SystemTime> {
+        None
+    }
+
     pub fn beep() {}
 
     pub fn install_quit_guard(_allow: impl Fn() -> bool + 'static) -> bool {
@@ -98,5 +102,5 @@ mod fallback {
 #[cfg(not(target_os = "macos"))]
 pub use fallback::{
     beep, foreground_pgid, install_quit_guard, line_editing, locale_identifier, process_cwd,
-    process_group, process_name, shell_pid,
+    process_group, process_name, process_started, shell_pid,
 };

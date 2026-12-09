@@ -40,6 +40,7 @@ use tauri::{AppHandle, State, WebviewWindow};
 use crate::copy_mode::{CopyCommand, CopyMode, Follow, Outcome};
 use crate::directories::DirHistory;
 use crate::editor::{editor_line, EditBuffer};
+use crate::perf;
 use crate::platform::{self, Command, PtySpec};
 use crate::settings::SettingsStore;
 use crate::shell::markers::{Marker, MarkerFilter};
@@ -56,12 +57,20 @@ use crate::title::{TitleState, Titles};
 
 /// Minimum time between two frames of one session.
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+/// How long a frame may go unacknowledged before the next is sent all the same. The page says
+/// when it has drawn each frame, and the next waits for that, so frames never queue up in the
+/// page ahead of typing (PERF-05, PERF-06); this covers a page that stops saying.
+const FRAME_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// How soon after output the foreground process and directory are checked again.
 const ACTIVE_POLL: Duration = Duration::from_millis(250);
 /// How often they are checked while the session is quiet.
 const IDLE_POLL: Duration = Duration::from_secs(1);
-/// How often Find recounts its matches while output arrives.
-const RECOUNT_INTERVAL: Duration = Duration::from_millis(250);
+/// Find counts its matches again once output has stopped for this long…
+const RECOUNT_QUIET: Duration = Duration::from_millis(250);
+/// …or has gone on for this long since the count went out of date.
+const RECOUNT_STALE: Duration = Duration::from_secs(1);
+/// How long a new search counts before it answers; it counts on afterwards (PERF-09).
+const FIND_REPLY_BUDGET: Duration = Duration::from_millis(10);
 /// How long a command waits for the worker to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long looking at a directory ⌥← or ⌥→ might go to may take (SCL-66).
@@ -153,6 +162,8 @@ enum WorkerMsg {
     /// A scroll on the user's behalf, numbered by the page when it wants to see it applied.
     Scroll(Scroll, Option<u32>),
     Visible(bool),
+    /// The page has drawn the last frame sent.
+    FrameShown,
     Focus(bool),
     Select {
         kind: SelectionKind,
@@ -643,6 +654,7 @@ impl Sessions {
             scrollback: options.scrollback,
             restore_history: false,
             last_frame: Instant::now() - FRAME_INTERVAL,
+            frame_in_flight: None,
             next_poll: Instant::now() + ACTIVE_POLL,
             titles: TitleState::default(),
             published: None,
@@ -670,6 +682,7 @@ impl Sessions {
             published_line: None,
             confirm_by: None,
             shell_group: None,
+            turns: perf::Turns::new(id),
             running: true,
         };
         std::thread::Builder::new()
@@ -689,6 +702,12 @@ impl Sessions {
         };
         self.sessions.lock().unwrap().insert(id, session);
         Ok(id)
+    }
+
+    /// Session `id`'s worker, for tests to talk to as the page does.
+    #[cfg(test)]
+    fn worker(&self, id: u64) -> Option<Sender<WorkerMsg>> {
+        Some(self.sessions.lock().unwrap().get(&id)?.tx.clone())
     }
 
     fn send(&self, id: u64, msg: WorkerMsg) -> Result<(), String> {
@@ -837,37 +856,107 @@ struct FindState {
     /// Every match, top to bottom, as of the last count.
     matches: Vec<Match>,
     capped: bool,
-    /// The focused match, kept in step with output, and its place in `matches`.
-    focused: Option<(Match, usize)>,
-    /// Output arrived since the matches were counted.
-    stale: bool,
-    counted: Instant,
+    /// The focused match, kept in step with output, and its place in `matches` once counted.
+    focused: Option<(Match, Option<usize>)>,
+    /// The count under way, a chunk of lines at a time.
+    count: Option<find::Count>,
+    /// A count has finished since the search began.
+    counted: bool,
+    /// Output arrived since the count began: when it last did, and when it first did.
+    stale: Option<(Instant, Instant)>,
 }
 
 impl FindState {
-    fn status(&self) -> FindStatus {
-        FindStatus {
-            index: self.focused.as_ref().map(|(_, index)| index + 1),
-            count: self.matches.len(),
-            capped: self.capped,
+    fn new(regex: RegexSearch, count: find::Count) -> Self {
+        Self {
+            regex,
+            matches: Vec::new(),
+            capped: false,
+            focused: None,
+            count: Some(count),
+            counted: false,
+            stale: None,
         }
     }
 
-    /// Counts the matches again and keeps the focus on the same text, or the match nearest to
-    /// where it was.
-    fn recount<T>(&mut self, term: &Term<T>) {
-        let (matches, capped) = find::all_matches(term, &mut self.regex);
-        self.focused = self.focused.take().and_then(|(old, _)| {
-            let index = matches.iter().position(|found| *found == old).or_else(|| {
-                (0..matches.len())
-                    .min_by_key(|&i| (matches[i].start().line.0 - old.start().line.0).abs())
-            })?;
-            Some((matches[index].clone(), index))
-        });
-        self.matches = matches;
-        self.capped = capped;
-        self.stale = false;
-        self.counted = Instant::now();
+    /// Until the first count finishes, the matches found so far; then the last count's, which
+    /// a count under way replaces once it finishes, so the numbers don't jump about.
+    fn status(&self) -> FindStatus {
+        match (&self.count, self.counted) {
+            (Some(count), false) => {
+                let (found, capped) = count.found();
+                FindStatus {
+                    index: None,
+                    count: found,
+                    capped,
+                    counting: true,
+                }
+            }
+            _ => FindStatus {
+                index: self
+                    .focused
+                    .as_ref()
+                    .and_then(|(_, index)| index.map(|index| index + 1)),
+                count: self.matches.len(),
+                capped: self.capped,
+                counting: false,
+            },
+        }
+    }
+
+    /// Output arrived: the count goes out of date.
+    fn output(&mut self, now: Instant) {
+        let first = self.stale.map_or(now, |(_, first)| first);
+        self.stale = Some((now, first));
+    }
+
+    /// When the matches should be counted again, if they are out of date and not being counted.
+    fn recount_due(&self) -> Option<Instant> {
+        let (last, first) = self.stale.filter(|_| self.count.is_none())?;
+        Some((last + RECOUNT_QUIET).min(first + RECOUNT_STALE))
+    }
+
+    /// Counts the next chunk. In a new search, the match nearest above the bottom of the view is
+    /// focused as the count comes to it, or the first match if all are below: what it returns,
+    /// to scroll to. Once the count is done, its matches replace the last count's, the focus on
+    /// the same text or the match nearest to where it was.
+    fn count_step<T>(&mut self, term: &Term<T>) -> Option<Match> {
+        let count = self.count.as_mut()?;
+        let bottom = Line(term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32);
+        let found = count.step(term, &mut self.regex);
+        let mut newly = None;
+        if !self.counted && self.focused.is_none() {
+            if let Some(nearest) = found
+                .iter()
+                .rev()
+                .find(|found| found.start().line <= bottom)
+            {
+                self.focused = Some((nearest.clone(), None));
+                newly = Some(nearest.clone());
+            }
+        }
+        if count.done() {
+            let (matches, capped) = self.count.take().unwrap().finish();
+            self.focused = match self.focused.take() {
+                Some((old, _)) => {
+                    let index = matches.iter().rposition(|found| *found == old).or_else(|| {
+                        (0..matches.len())
+                            .min_by_key(|&i| (matches[i].start().line.0 - old.start().line.0).abs())
+                    });
+                    index.map(|index| (matches[index].clone(), Some(index)))
+                }
+                // Every match is below the view: the first of them.
+                None if !self.counted => matches.first().map(|found| {
+                    newly = Some(found.clone());
+                    (found.clone(), Some(0))
+                }),
+                None => None,
+            };
+            self.matches = matches;
+            self.capped = capped;
+            self.counted = true;
+        }
+        newly
     }
 
     /// Moves the focused match up by `lines`, as output pushed its text into history.
@@ -907,6 +996,8 @@ struct Worker {
     /// the main screen is back.
     restore_history: bool,
     last_frame: Instant,
+    /// When the last frame was sent, until the page says it has drawn it.
+    frame_in_flight: Option<Instant>,
     next_poll: Instant,
     titles: TitleState,
     published: Option<Titles>,
@@ -951,6 +1042,8 @@ struct Worker {
     confirm_by: Option<Instant>,
     /// The shell's process group, once the shell runs.
     shell_group: Option<i32>,
+    /// How long turns take, while measurements are being recorded.
+    turns: Option<perf::Turns>,
     running: bool,
 }
 
@@ -1010,6 +1103,8 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            let turn = Instant::now();
+            let frames_before = self.last_frame;
             // Take everything already queued before drawing, so bursts become one frame.
             while self.running {
                 match self.rx.try_recv() {
@@ -1029,6 +1124,9 @@ impl Worker {
                 self.ready_if_due();
                 self.poll_if_due();
             }
+            if let Some(turns) = &mut self.turns {
+                turns.add(turn.elapsed(), self.last_frame != frames_before);
+            }
         }
     }
 
@@ -1039,10 +1137,15 @@ impl Worker {
             self.next_poll
         };
         if self.dirty && self.visible {
-            deadline = deadline.min(self.last_frame + FRAME_INTERVAL);
+            deadline = deadline.min(self.frame_due());
         }
-        if let Some(find) = self.find.as_ref().filter(|find| find.stale) {
-            deadline = deadline.min(find.counted + RECOUNT_INTERVAL);
+        if let Some(find) = &self.find {
+            if find.count.is_some() {
+                // A chunk a turn, between whatever else comes.
+                deadline = Instant::now();
+            } else if let Some(due) = find.recount_due() {
+                deadline = deadline.min(due);
+            }
         }
         if let Some(startup) = &self.startup {
             deadline = deadline.min(startup.next_check);
@@ -1098,11 +1201,14 @@ impl Worker {
             }
             WorkerMsg::Visible(visible) => {
                 self.visible = visible;
+                // A tab coming into view shows at once, whatever became of the last frame.
+                self.frame_in_flight = None;
                 if visible {
                     self.force_full = true;
                     self.dirty = true;
                 }
             }
+            WorkerMsg::FrameShown => self.frame_in_flight = None,
             WorkerMsg::Focus(focused) => {
                 if let Some(report) = term_core::focus_report(&self.term.lock(), focused) {
                     let _ = self.pty.send(Msg::Input(report.into()));
@@ -1194,8 +1300,12 @@ impl Worker {
                 let seq = self.tracker.seq();
                 match marker {
                     Marker::Resumed => self.program_finished(),
-                    // A program at the prompt never draws a new one.
-                    Marker::PromptStart => self.editing = None,
+                    Marker::PromptStart => {
+                        // A program at the prompt never draws a new one.
+                        self.editing = None;
+                        // The command may have changed files completion has read.
+                        platform::fs::forget_listings();
+                    }
                     _ => {}
                 }
                 let mut tracker = self.tracker;
@@ -1256,7 +1366,7 @@ impl Worker {
                     self.new_output = true;
                 }
                 if let Some(find) = &mut self.find {
-                    find.stale = true;
+                    find.output(Instant::now());
                 }
             }
             Event::Title(title) => {
@@ -1497,71 +1607,86 @@ impl Worker {
     }
 
     /// Opens or updates Find, focusing the newest match at or above the bottom of the view.
+    /// Starts a search. It counts for a moment, so the nearest match shows at once if it is
+    /// near, and answers; the count goes on a chunk a turn (PERF-09).
     fn find(&mut self, query: &str, case_sensitive: bool) -> FindStatus {
         self.end_copy();
         self.dirty = true;
-        let Some(mut regex) = find::regex(query, case_sensitive) else {
+        let Some(regex) = find::regex(query, case_sensitive) else {
             self.find = None;
             return FindStatus::default();
         };
-        let mut term = self.term.lock();
-        let (matches, capped) = find::all_matches(&term, &mut regex);
-        let bottom = Line(term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32);
-        let index = matches
-            .iter()
-            .rposition(|found| found.start().line <= bottom)
-            .or((!matches.is_empty()).then_some(0));
-        let focused = index.map(|index| (matches[index].clone(), index));
-        if let Some((found, _)) = &focused {
-            term.scroll_to_point(*found.start());
-        }
-        self.offset = term.grid().display_offset();
-        drop(term);
-        let state = FindState {
-            regex,
-            matches,
-            capped,
-            focused,
-            stale: false,
-            counted: Instant::now(),
-        };
-        let status = state.status();
-        self.find = Some(state);
-        status
+        let count = find::Count::new(&self.term.lock());
+        self.find = Some(FindState::new(regex, count));
+        let until = Instant::now() + FIND_REPLY_BUDGET;
+        while self.count_step() && Instant::now() < until {}
+        self.find
+            .as_ref()
+            .map(FindState::status)
+            .unwrap_or_default()
     }
 
-    /// Focuses the next match up (older) or down (newer), wrapping around.
+    /// Counts the next chunk of Find's matches, with the terminal held only meanwhile, and
+    /// scrolls to the first match focused. Whether there is more to count.
+    fn count_step(&mut self) -> bool {
+        let Some(find) = &mut self.find else {
+            return false;
+        };
+        if find.count.is_none() {
+            return false;
+        }
+        let shared = self.term.clone();
+        let mut term = shared.lock();
+        if let Some(found) = find.count_step(&term) {
+            term.scroll_to_point(*found.start());
+            self.offset = term.grid().display_offset();
+        }
+        // Every chunk can change what the find bar shows, and the last one moves no lines.
+        self.dirty = true;
+        find.count.is_some()
+    }
+
+    /// Focuses the next match up (older) or down (newer), wrapping around, once the matches are
+    /// counted, as of now.
     fn find_step(&mut self, up: bool) -> FindStatus {
         let Some(find) = &mut self.find else {
             return FindStatus::default();
         };
-        let mut term = self.term.lock();
-        if find.stale {
-            find.recount(&term);
+        if find.stale.is_some() && find.count.is_none() {
+            find.count = Some(find::Count::new(&self.term.lock()));
+            find.stale = None;
         }
+        while self.count_step() {}
+        let Some(find) = &mut self.find else {
+            return FindStatus::default();
+        };
         let count = find.matches.len();
         if count > 0 {
             let index = match (&find.focused, up) {
-                (Some((_, index)), true) => (index + count - 1) % count,
-                (Some((_, index)), false) => (index + 1) % count,
-                (None, true) => count - 1,
-                (None, false) => 0,
+                (Some((_, Some(index))), true) => (index + count - 1) % count,
+                (Some((_, Some(index))), false) => (index + 1) % count,
+                (_, true) => count - 1,
+                (_, false) => 0,
             };
             let found = find.matches[index].clone();
+            let mut term = self.term.lock();
             term.scroll_to_point(if up { *found.start() } else { *found.end() });
-            find.focused = Some((found, index));
+            find.focused = Some((found, Some(index)));
             self.offset = term.grid().display_offset();
             self.dirty = true;
         }
         find.status()
     }
 
+    /// Counts the next chunk of Find's matches, or starts counting them again once they are out
+    /// of date, after output stops for a moment.
     fn recount_if_due(&mut self) {
         let Some(find) = &mut self.find else { return };
-        if find.stale && find.counted.elapsed() >= RECOUNT_INTERVAL {
-            find.recount(&self.term.lock());
-            self.dirty = true;
+        if find.recount_due().is_some_and(|due| Instant::now() >= due) {
+            find.count = Some(find::Count::new(&self.term.lock()));
+            find.stale = None;
         }
+        self.count_step();
     }
 
     /// The hyperlink or the token under viewport cell `(row, col)`.
@@ -1701,6 +1826,7 @@ impl Worker {
 
     /// Tells the tab once the shell waits for input, after the frame that shows its prompt.
     fn ready_if_due(&mut self) {
+        let frame_due = self.frame_due();
         let Some(startup) = &mut self.startup else {
             return;
         };
@@ -1709,8 +1835,8 @@ impl Worker {
             return;
         }
         if self.dirty && self.visible {
-            // A frame is due first; check again once it is drawn.
-            startup.next_check = self.last_frame + FRAME_INTERVAL;
+            // A frame is due first; `render` brings the check forward once it is drawn.
+            startup.next_check = frame_due;
             return;
         }
         startup.next_check = now + READY_POLL;
@@ -1727,8 +1853,17 @@ impl Worker {
         }
     }
 
+    /// When the next frame may be sent: a moment after the last, once the page has drawn it.
+    fn frame_due(&self) -> Instant {
+        let due = self.last_frame + FRAME_INTERVAL;
+        match self.frame_in_flight {
+            Some(sent) => due.max(sent + FRAME_ACK_TIMEOUT),
+            None => due,
+        }
+    }
+
     fn render_if_due(&mut self) {
-        if self.dirty && self.visible && Instant::now() >= self.last_frame + FRAME_INTERVAL {
+        if self.dirty && self.visible && Instant::now() >= self.frame_due() {
             self.render();
         }
     }
@@ -1774,6 +1909,11 @@ impl Worker {
         self.dirty = false;
         self.force_full = false;
         self.last_frame = Instant::now();
+        self.frame_in_flight = Some(self.last_frame);
+        if let Some(startup) = &mut self.startup {
+            // The prompt may be in this frame.
+            startup.next_check = startup.next_check.min(self.last_frame);
+        }
         (self.sink)(SessionEvent::Frame(Box::new(frame)));
         self.publish_line();
     }
@@ -1914,10 +2054,7 @@ pub async fn session_spawn(
         palette: appearance.colors.terminal(),
         dark: appearance.dark(),
         // Turned off, the smart command line leaves new shells as they are (SCL-06, ARC-04).
-        integration: settings
-            .smart_command_line
-            .then(|| scripts.0.clone())
-            .flatten(),
+        integration: settings.smart_command_line.then(|| scripts.get()).flatten(),
         on_command: Some(log.0.clone()),
         private: private.unwrap_or(false),
     };
@@ -2001,6 +2138,13 @@ pub fn session_set_visible(
     visible: bool,
 ) -> Result<(), String> {
     sessions.send(id, WorkerMsg::Visible(visible))
+}
+
+/// The page has drawn session `id`'s last frame, so the next may come. Not on the main thread,
+/// where typing is handled.
+#[tauri::command]
+pub async fn session_frame_shown(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
+    sessions.send(id, WorkerMsg::FrameShown)
 }
 
 /// Tells a program that asked (mode 1004) that its tab gained or lost focus.
@@ -2171,13 +2315,132 @@ mod tests {
         )
     }
 
+    /// Starts a session whose frames are drawn as soon as they come, as the page draws them.
     fn spawn_with(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
+        let (tx, rx) = mpsc::channel();
+        let worker: Arc<std::sync::OnceLock<Sender<WorkerMsg>>> = Arc::default();
+        let acknowledge = worker.clone();
+        let sink: Sink = Box::new(move |event| {
+            if let (SessionEvent::Frame(_), Some(worker)) = (&event, acknowledge.get()) {
+                let _ = worker.send(WorkerMsg::FrameShown);
+            }
+            let _ = tx.send(event);
+        });
+        let id = sessions.spawn("win-test", options, sink).unwrap();
+        // A frame before this goes unacknowledged; the next comes after `FRAME_ACK_TIMEOUT`.
+        let _ = worker.set(sessions.worker(id).unwrap());
+        rx
+    }
+
+    /// Starts a session whose frames the page never says it has drawn.
+    fn spawn_unacknowledged(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
         let (tx, rx) = mpsc::channel();
         let sink: Sink = Box::new(move |event| {
             let _ = tx.send(event);
         });
         sessions.spawn("win-test", options, sink).unwrap();
         rx
+    }
+
+    /// Waits for the next frame from `rx`, at most `limit`. Whether it came.
+    fn next_frame(rx: &Receiver<SessionEvent>, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(SessionEvent::Frame(_)) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// When each frame came, from `rx`, for `limit`.
+    fn frame_times(rx: &Receiver<SessionEvent>, limit: Duration) -> Vec<Instant> {
+        let until = Instant::now() + limit;
+        let mut times = Vec::new();
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(SessionEvent::Frame(_)) => times.push(Instant::now()),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn a_frame_waits_until_the_page_has_drawn_the_last() {
+        let sessions = Sessions::default();
+        let rx = spawn_unacknowledged(
+            &sessions,
+            options(program(
+                "/bin/sh",
+                &["-c", "while :; do echo x; sleep 0.005; done"],
+            )),
+        );
+        // The first frame comes; while it is unacknowledged, no other does.
+        assert!(
+            next_frame(&rx, Duration::from_secs(5)),
+            "a first frame should come"
+        );
+        let held = frame_times(&rx, FRAME_ACK_TIMEOUT / 2);
+        assert!(held.is_empty(), "{} frames came unacknowledged", held.len());
+        // Once the page has drawn it, the next comes at once.
+        let shown = Instant::now();
+        sessions.send(1, WorkerMsg::FrameShown).unwrap();
+        assert!(
+            next_frame(&rx, FRAME_ACK_TIMEOUT / 2),
+            "{:?}",
+            shown.elapsed()
+        );
+    }
+
+    #[test]
+    fn frames_go_on_when_the_page_never_says_it_drew_them() {
+        let sessions = Sessions::default();
+        let rx = spawn_unacknowledged(
+            &sessions,
+            options(program(
+                "/bin/sh",
+                &["-c", "while :; do echo x; sleep 0.005; done"],
+            )),
+        );
+        let times = frame_times(&rx, FRAME_ACK_TIMEOUT * 4);
+        assert!(times.len() >= 3, "only {} frames came", times.len());
+        for pair in times.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= FRAME_ACK_TIMEOUT - Duration::from_millis(20),
+                "{gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_coming_into_view_draws_at_once() {
+        let sessions = Sessions::default();
+        let rx = spawn_unacknowledged(
+            &sessions,
+            options(program(
+                "/bin/sh",
+                &["-c", "while :; do echo x; sleep 0.005; done"],
+            )),
+        );
+        assert!(
+            next_frame(&rx, Duration::from_secs(5)),
+            "a first frame should come"
+        );
+        // Hidden with a frame unacknowledged, then shown again.
+        sessions.send(1, WorkerMsg::Visible(false)).unwrap();
+        while rx.try_recv().is_ok() {}
+        let shown = Instant::now();
+        sessions.send(1, WorkerMsg::Visible(true)).unwrap();
+        assert!(
+            next_frame(&rx, FRAME_ACK_TIMEOUT / 2),
+            "{:?}",
+            shown.elapsed()
+        );
     }
 
     fn spawn(sessions: &Sessions, program_name: &str, args: &[&str]) -> Receiver<SessionEvent> {
@@ -2736,6 +2999,49 @@ mod tests {
         assert_eq!(step(true).index, Some(2), "wraps around");
         assert_eq!(step(false).index, Some(1));
         assert_eq!(find("").count, 0);
+    }
+
+    #[test]
+    fn find_in_a_long_scrollback_answers_and_counts_on() {
+        // PERF-09: the count goes on in the worker's turns, and frames bring it to the bar.
+        let sessions = Sessions::default();
+        let mut options = options(program(
+            "/bin/sh",
+            &["-c", "seq 1 8000 | sed 's/^/needle /'"],
+        ));
+        options.scrollback = 10_000;
+        let rx = spawn_with(&sessions, options);
+        collect_until_exit(&rx);
+        let status = sessions
+            .request(1, |reply| WorkerMsg::Find {
+                query: "needle".into(),
+                case_sensitive: false,
+                reply,
+            })
+            .unwrap();
+        assert!(status.counting || status.count == 8_000, "{status:?}");
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut last = status;
+        while last.counting {
+            let left = until
+                .checked_duration_since(Instant::now())
+                .expect("still counting");
+            if let Ok(SessionEvent::Frame(frame)) = rx.recv_timeout(left) {
+                if let Some(status) = frame.find {
+                    assert!(status.count <= 8_000, "{status:?}");
+                    last = status;
+                }
+            }
+        }
+        assert_eq!(
+            (last.index, last.count, last.capped),
+            (Some(8_000), 8_000, false),
+            "newest"
+        );
+        let step = sessions
+            .request(1, |reply| WorkerMsg::FindStep { up: true, reply })
+            .unwrap();
+        assert_eq!(step.index, Some(7_999));
     }
 
     /// Runs `sleep` in a shell and checks that only it counts as busy, not the idle shell.
@@ -3482,5 +3788,77 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
             Some("x-custom:thing"),
             "explicit links show their real target; opening decides"
         );
+    }
+
+    /// Arguments that make `yes` print lines of 80 characters.
+    const EIGHTY: &str = "\"$(printf %080d 0)\"";
+
+    /// Options for a program in a window of 80 × 24 with the default scrollback.
+    fn flood_options(script: &str) -> SpawnOptions {
+        let mut options = options(program("/bin/sh", &["-c", script]));
+        options.size = window_size(80, 24, 8.0, 16.0);
+        options.scrollback = 10_000;
+        options
+    }
+
+    /// Takes a session's events, for at most `limit` or until it exits: how many frames came,
+    /// and whether it exited.
+    fn pump(rx: &Receiver<SessionEvent>, limit: Duration) -> (u32, bool) {
+        let until = Instant::now() + limit;
+        let mut frames = 0;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(SessionEvent::Frame(_)) => frames += 1,
+                Ok(SessionEvent::Exited { .. }) => return (frames, true),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        (frames, false)
+    }
+
+    /// AT-16, PERF-05: a program printing 1,000,000 lines of 80 characters finishes within 5 s.
+    #[test]
+    #[ignore = "performance: cargo test --release -- --ignored perf_"]
+    fn perf_a_million_lines_finish_in_time() {
+        use crate::perf::bench::report_once;
+
+        let sessions = Sessions::default();
+        let started = Instant::now();
+        let rx = spawn_with(
+            &sessions,
+            flood_options(&format!("yes {EIGHTY} | head -n 1000000")),
+        );
+        let (frames, exited) = pump(&rx, Duration::from_secs(30));
+        let took = started.elapsed();
+        assert!(exited, "it should finish");
+        report_once(
+            &format!("1,000,000 lines through a pseudo-terminal ({frames} frames)"),
+            took,
+        );
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// PERF-05: input is handled within 100 ms while output floods in: ⌃C stops `yes` that soon.
+    #[test]
+    #[ignore = "performance: cargo test --release -- --ignored perf_"]
+    fn perf_ctrl_c_gets_through_a_flood() {
+        use crate::perf::bench::{report, Stats};
+
+        let sessions = Sessions::default();
+        let mut runs = Vec::new();
+        for id in 1..=5 {
+            let rx = spawn_with(&sessions, flood_options(&format!("exec yes {EIGHTY}")));
+            let (frames, exited) = pump(&rx, Duration::from_secs(1));
+            assert!(frames > 0 && !exited, "it should be flooding");
+            let sent = Instant::now();
+            sessions.send(id, WorkerMsg::Input(vec![0x03])).unwrap();
+            let (_, exited) = pump(&rx, Duration::from_secs(5));
+            assert!(exited, "⌃C should stop it");
+            runs.push(sent.elapsed());
+        }
+        let stats = Stats::of(runs);
+        report("⌃C during a flood until the program has exited", &stats);
+        assert!(stats.max < Duration::from_millis(100), "{stats}");
     }
 }

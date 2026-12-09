@@ -118,6 +118,26 @@ export function fitText(text, width) {
   return `${out}…`;
 }
 
+/** The widths found for each list of candidates, which a menu replaces whole and never changes. */
+const widths = new WeakMap();
+
+/**
+ * The widest name and description among `items`, in cells, measured once for each list: a menu
+ * is laid out again at every move of its selection (PERF-04).
+ */
+function widest(items) {
+  let found = widths.get(items);
+  if (!found) {
+    found = { names: 0, descriptions: 0 };
+    for (const item of items) {
+      found.names = Math.max(found.names, textWidth(item.display));
+      found.descriptions = Math.max(found.descriptions, textWidth(item.description ?? ""));
+    }
+    widths.set(items, found);
+  }
+  return found;
+}
+
 /**
  * Lays out `menu` on a grid `cols` cells wide, showing at most `maxRows` rows of candidates
  * (SCL-36). Candidates run row by row in as many columns as fit, every column as wide as the
@@ -138,8 +158,7 @@ export function layoutMenu(menu, { cols, maxRows }) {
     return { rows: [], columns: 1, width: 0, nameWidth: 0, top: 0, more: 0, height: 1 };
   }
   const room = Math.max(1, cols - COLUMN_SPACING);
-  const names = Math.max(...items.map((item) => textWidth(item.display)));
-  const descriptions = Math.max(...items.map((item) => textWidth(item.description ?? "")));
+  const { names, descriptions } = widest(items);
   let nameWidth = Math.min(names, room);
   let width = Math.min(room, descriptions ? nameWidth + GAP + descriptions : nameWidth);
   // A narrow grid: names give way to a little description, then descriptions to the names.

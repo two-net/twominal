@@ -41,8 +41,9 @@ use matching::{Matcher, Tier};
 pub use options::ManPages;
 
 /// Directories with more entries than this give no candidates, since the ones read might not
-/// be all that match.
-const MAX_ENTRIES: usize = 10_000;
+/// be all that match. Hidden entries count, so a directory of 10,000 files and some hidden ones
+/// still completes (PERF-04).
+const MAX_ENTRIES: usize = 50_000;
 /// Characters a shell treats specially, escaped with a backslash in a completed name.
 const SPECIAL: &str = "'\"\\$`&|;<>()*?[]{}!#~^";
 /// At most this many candidates go to the page; `total` still counts them all.
@@ -997,8 +998,11 @@ mod tests {
     #[test]
     fn a_directory_of_ten_thousand_entries_completes_in_time() {
         let dir = temp_dir("perf");
-        for n in 0..MAX_ENTRIES {
+        for n in 0..10_000 {
             fs::write(dir.join(format!("f{n:05}")), b"").unwrap();
+        }
+        for n in 0..500 {
+            fs::write(dir.join(format!(".hidden{n}")), b"").unwrap();
         }
         let started = std::time::Instant::now();
         let completion = tab_in("cat f01", &dir, None, None).unwrap();
@@ -1248,5 +1252,39 @@ mod tests {
             Some("rename ")
         );
         assert_eq!(only_insert("git -C sub ad", &dir).as_deref(), Some("add "));
+    }
+
+    /// PERF-04: the completion menu within 100 ms for a directory of 10,000 entries, at the 95th
+    /// percentile. Completing and serialising may take half; the rest is for the page.
+    #[test]
+    #[ignore = "performance: cargo test --release -- --ignored perf_"]
+    fn perf_completion_in_a_directory_of_ten_thousand_entries() {
+        use crate::perf::bench::{report, time};
+
+        let dir = temp_dir("perf-p95");
+        for n in 0..10_000 {
+            fs::write(dir.join(format!("f{n:05}")), b"").unwrap();
+        }
+        let mut misses = Vec::new();
+        for line in ["cat ", "cat f", "cat f01", "cat f0123"] {
+            let complete = || {
+                let completion = tab_in(line, &dir, None, None).unwrap();
+                serde_json::to_string(&completion).unwrap();
+            };
+            // Cold: the directory read afresh. Warm: read moments ago, as while typing.
+            let cold = time(10, || {
+                crate::platform::fs::forget_listings();
+                complete();
+            });
+            let warm = time(30, complete);
+            for (stats, when) in [(cold, "read afresh"), (warm, "read moments ago")] {
+                let name = format!("complete {line:?} among 10,000 entries, {when}");
+                report(&name, &stats);
+                if stats.p95 >= Duration::from_millis(50) {
+                    misses.push(name);
+                }
+            }
+        }
+        assert!(misses.is_empty(), "too slow: {misses:?}");
     }
 }

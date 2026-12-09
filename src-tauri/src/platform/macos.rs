@@ -1,12 +1,13 @@
 //! macOS process queries for window titles (UI-03) and close confirmations (TERM-13), whether
-//! the shell waits at its prompt (SPL-03), the user's locale (SI-02), the system beep (TERM-16)
-//! and the quit guard (TERM-13).
+//! the shell waits at its prompt (SPL-03), when the app was launched (PERF-01), the user's locale
+//! (SI-02), the system beep (TERM-16) and the quit guard (TERM-13).
 
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr};
 use std::mem;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{sel, MainThreadMarker};
@@ -41,6 +42,29 @@ pub fn process_name(pid: i32) -> Option<String> {
 /// The current working directory of `pid`. Fails for processes owned by other users.
 pub fn process_cwd(pid: i32) -> Option<PathBuf> {
     cwd_of(pid).or_else(|| group_member(pid).and_then(cwd_of))
+}
+
+/// When this process started, by the kernel's clock: the moment of launch, which the
+/// performance targets count from (PERF-01, PERF-02).
+pub fn process_started() -> Option<SystemTime> {
+    let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
+    let size = mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let pid = std::process::id() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`, which outlives the call.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<c_void>(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let micros = u32::try_from(info.pbi_start_tvusec).ok()?;
+    Some(UNIX_EPOCH + Duration::new(info.pbi_start_tvsec, micros * 1_000))
 }
 
 fn name_of(pid: i32) -> Option<String> {

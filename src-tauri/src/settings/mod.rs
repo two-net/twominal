@@ -433,9 +433,8 @@ impl SettingsStore {
                 }
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if let Err(err) = write_private_atomic(&path, file::HEADER.as_bytes()) {
-                    eprintln!("Couldn’t create {}: {err}", path.display());
-                }
+                // Made in the background, so the first window needn't wait for it (PERF-01).
+                platform::fs::create_private_in_background(path.clone(), file::HEADER.as_bytes());
                 (Settings::default(), Some(file::HEADER.as_bytes().to_vec()))
             }
             Err(err) => {
@@ -1187,6 +1186,13 @@ mod tests {
         let store = SettingsStore::load(path.clone());
         assert_eq!(store.get(), Settings::default());
         assert!(store.problems().problems.is_empty());
+        // Written in the background, so the first window needn't wait for it (PERF-01).
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while fs::read_to_string(&path).ok().as_deref() != Some(file::HEADER)
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(fs::read_to_string(&path).unwrap(), file::HEADER);
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600, "SEC-02");

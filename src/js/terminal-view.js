@@ -233,6 +233,16 @@ export function fitGrid(container, cell) {
   };
 }
 
+/**
+ * Starts the cursor's blink over, lit, if it blinks now. Asking for its animations brings the
+ * style up to date, which drawing the frame does anyway, but not the layout.
+ */
+export function restartBlink(element) {
+  for (const animation of element.getAnimations?.() ?? []) {
+    if (animation.animationName === "cursor-blink") animation.currentTime = 0;
+  }
+}
+
 export class TerminalView {
   /**
    * @param {HTMLElement} parent
@@ -620,9 +630,10 @@ export class TerminalView {
     if (glideFrom) this.glideCursor(glideFrom, previous, cursor);
     // Programs may ask for a steady cursor (TERM-03).
     if (!blink) return;
-    // Restart the blink whenever the cursor moves, so it is visible while typing.
-    if (moved) void element.offsetWidth;
     element.classList.add("blink");
+    // Restart the blink whenever the cursor moves, so it is visible while typing. Restarted in
+    // place: taking the class off and on would need a layout in between, on every frame.
+    if (moved) restartBlink(element);
   }
 
   /** Whether the smooth cursor is on and may move now: full motion only (ANI-07). */

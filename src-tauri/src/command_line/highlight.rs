@@ -601,4 +601,57 @@ mod tests {
             .collect();
         assert_eq!(pairs, ["'héllo 👋'", "\"$x\""]);
     }
+
+    /// PERF-03: each keystroke's highlighting, file system lookups included, well within the
+    /// 20 ms from key press to frame, at the 95th percentile. Also the first keystroke of a new
+    /// session, before the commands on the `PATH` are listed.
+    #[test]
+    #[ignore = "performance: cargo test --release -- --ignored perf_"]
+    fn perf_highlighting_while_typing() {
+        use crate::perf::bench::{report, report_once, Stats};
+        use std::time::Instant;
+
+        let dir = temp_dir("perf");
+        fs::create_dir_all(dir.join("Documents")).unwrap();
+        fs::write(dir.join("Documents/notes.txt"), b"").unwrap();
+        let path_env =
+            "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        let commands = Commands::default();
+        let context = Context {
+            names: None,
+            path_env: Some(path_env),
+            commands: &commands,
+            cwd: Some(&dir),
+            home: &dir,
+            timeout: LOOKUP_TIMEOUT,
+            abbreviations: &[],
+        };
+        let syntax = Syntax::default();
+        // Listing the commands on the PATH takes most of it, and may run past the lookups'
+        // time limit, leaving that one keystroke's command uncoloured.
+        let started = Instant::now();
+        highlight("g", &syntax, &context);
+        report_once(
+            "highlight the first keystroke of a session",
+            started.elapsed(),
+        );
+        let lines = [
+            "git checkout main",
+            "ls -la ~/Documents/notes.txt Documents/missing",
+            "cargo test --release -- --ignored perf_",
+            "gti status",
+            "echo \"hello $USER\" | grep -i hello > out.txt",
+        ];
+        let mut samples = Vec::new();
+        for line in lines {
+            for end in (1..=line.len()).filter(|&end| line.is_char_boundary(end)) {
+                let started = Instant::now();
+                highlight(&line[..end], &syntax, &context);
+                samples.push(started.elapsed());
+            }
+        }
+        let stats = Stats::of(samples);
+        report("highlight while typing", &stats);
+        assert!(stats.p95 < Duration::from_millis(10), "{stats}");
+    }
 }

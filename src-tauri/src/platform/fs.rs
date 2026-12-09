@@ -7,8 +7,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
@@ -33,6 +33,37 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&tmp, path)
+}
+
+/// Writes `bytes` to `path` in the background, unless a file is there by then: the file is the
+/// owner's only, like [`write_private_atomic`]'s (SEC-02). For a new file whose first content
+/// nothing waits for, so writing it delays nothing, and anything written there meanwhile wins.
+pub fn create_private_in_background(path: PathBuf, bytes: &'static [u8]) {
+    let create = move || -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            opened => opened?,
+        };
+        file.write_all(bytes)
+    };
+    let started = std::thread::Builder::new()
+        .name("create-file".into())
+        .spawn(move || {
+            if let Err(err) = create() {
+                eprintln!("Couldn’t create a file: {err}");
+            }
+        });
+    if let Err(err) = started {
+        eprintln!("Couldn’t create a file: {err}");
+    }
 }
 
 /// The app's own directory for temporary files in `temp`, `twominal-<pid>`, readable by the user
@@ -174,6 +205,92 @@ pub fn list_dir_blocking(dir: &Path, max_entries: usize) -> io::Result<Listing> 
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Listing { entries, truncated })
+}
+
+/// Like [`list_dir`], but a listing read moments ago is used again while its directory is
+/// unchanged, so completing or suggesting a path as each key is typed reads a large directory
+/// once (PERF-04).
+pub fn list_dir_cached(
+    dir: PathBuf,
+    max_entries: usize,
+    timeout: Duration,
+) -> io::Result<Arc<Listing>> {
+    with_deadline(timeout, move || list_dir_cached_blocking(&dir, max_entries))
+        .unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into()))
+}
+
+/// Like [`list_dir_cached`] with no time limit of its own, for work already running under one.
+pub fn list_dir_cached_blocking(dir: &Path, max_entries: usize) -> io::Result<Arc<Listing>> {
+    LISTINGS.get(dir, max_entries)
+}
+
+/// Drops the listings read so far: a command has run, and may have changed what they list.
+pub fn forget_listings() {
+    LISTINGS.clear();
+}
+
+static LISTINGS: Listings = Listings::new();
+
+/// How long a listing is used again at most.
+const LISTING_MAX_AGE: Duration = Duration::from_secs(2);
+/// Listings kept at most, the oldest dropped first.
+const LISTINGS_KEPT: usize = 8;
+
+/// Listings read moments ago. One is used again for [`LISTING_MAX_AGE`] while the directory's
+/// modification time is unchanged, which it is not once an entry is added, removed or renamed.
+/// An entry can change kind without that, as with `chmod +x`: the age limit bounds how long
+/// another program's change goes unseen, and [`forget_listings`] drops them all once a command
+/// has run.
+struct Listings(Mutex<Vec<CachedListing>>);
+
+struct CachedListing {
+    dir: PathBuf,
+    max_entries: usize,
+    modified: SystemTime,
+    read: Instant,
+    listing: Arc<Listing>,
+}
+
+impl Listings {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, Vec<CachedListing>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, dir: &Path, max_entries: usize) -> io::Result<Arc<Listing>> {
+        let modified = fs::metadata(dir)?.modified()?;
+        let fresh = |cached: &&CachedListing| {
+            cached.dir == dir
+                && cached.max_entries == max_entries
+                && cached.modified == modified
+                && cached.read.elapsed() < LISTING_MAX_AGE
+        };
+        if let Some(cached) = self.kept().iter().find(fresh) {
+            return Ok(cached.listing.clone());
+        }
+        let read = Instant::now();
+        let listing = Arc::new(list_dir_blocking(dir, max_entries)?);
+        let mut kept = self.kept();
+        kept.retain(|cached| cached.dir != dir || cached.max_entries != max_entries);
+        if kept.len() >= LISTINGS_KEPT {
+            kept.remove(0);
+        }
+        kept.push(CachedListing {
+            dir: dir.to_owned(),
+            max_entries,
+            modified,
+            read,
+            listing: listing.clone(),
+        });
+        Ok(listing)
+    }
+
+    fn clear(&self) {
+        self.kept().clear();
+    }
 }
 
 /// What `path` is, following links, and whether it is an executable file, or `None` if it does
@@ -343,6 +460,51 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_listing_is_read_again_once_its_directory_changes() {
+        let dir = temp_dir("cached");
+        fs::write(dir.join("one"), b"").unwrap();
+        let listings = Listings::new();
+        let first = listings.get(&dir, 100).unwrap();
+        assert!(Arc::ptr_eq(&first, &listings.get(&dir, 100).unwrap()));
+        // A different limit reads its own.
+        assert!(!Arc::ptr_eq(&first, &listings.get(&dir, 1).unwrap()));
+
+        fs::write(dir.join("two"), b"").unwrap();
+        let names = |listing: &Listing| -> Vec<String> {
+            listing
+                .entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&listings.get(&dir, 100).unwrap()), ["one", "two"]);
+
+        // A file made executable leaves its directory as it was, until the listings are dropped.
+        let cached = listings.get(&dir, 100).unwrap();
+        fs::set_permissions(dir.join("one"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!listings.get(&dir, 100).unwrap().entries[0].executable);
+        listings.clear();
+        let read = listings.get(&dir, 100).unwrap();
+        assert!(!Arc::ptr_eq(&cached, &read));
+        assert!(read.entries[0].executable);
+    }
+
+    #[test]
+    fn listings_kept_are_few() {
+        let listings = Listings::new();
+        let dirs: Vec<PathBuf> = (0..=LISTINGS_KEPT)
+            .map(|n| temp_dir(&format!("kept-{n}")))
+            .collect();
+        let first = listings.get(&dirs[0], 10).unwrap();
+        for dir in &dirs[1..] {
+            listings.get(dir, 10).unwrap();
+        }
+        assert_eq!(listings.kept().len(), LISTINGS_KEPT);
+        assert!(!Arc::ptr_eq(&first, &listings.get(&dirs[0], 10).unwrap()));
+        assert!(listings.get(&dirs[0].join("missing"), 10).is_err());
     }
 
     #[test]

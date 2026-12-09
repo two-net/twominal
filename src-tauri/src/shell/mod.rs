@@ -27,7 +27,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::platform::{self, ShellCommand};
 
@@ -79,9 +79,38 @@ impl Scripts {
     }
 }
 
-/// The scripts as installed when the app started, if that worked; sessions start without
-/// integration otherwise.
-pub struct Installed(pub Option<Arc<Scripts>>);
+/// The scripts, installed in the background as the app starts, so the first window need not
+/// wait for the disk (PERF-01). Sessions wait for them, and start without integration if
+/// installing failed.
+pub struct Installed(Arc<OnceLock<Option<Arc<Scripts>>>>);
+
+impl Installed {
+    /// Starts installing the scripts into `dir`.
+    pub fn start(dir: PathBuf) -> Self {
+        let slot = Arc::new(OnceLock::new());
+        let filled = slot.clone();
+        let install = move || {
+            let scripts = Scripts::install(dir)
+                .map_err(|err| eprintln!("The shell integration couldn’t be installed: {err}"))
+                .ok()
+                .map(Arc::new);
+            let _ = filled.set(scripts);
+        };
+        if let Err(err) = std::thread::Builder::new()
+            .name("shell-integration".into())
+            .spawn(install)
+        {
+            eprintln!("The shell integration couldn’t be installed: {err}");
+            let _ = slot.set(None);
+        }
+        Self(slot)
+    }
+
+    /// The scripts once installed, or `None` if that failed.
+    pub fn get(&self) -> Option<Arc<Scripts>> {
+        self.0.wait().clone()
+    }
+}
 
 /// How a session's shell runs, and what the smart command line can do with it.
 pub struct Setup {

@@ -118,6 +118,11 @@ impl Items {
 
 /// Builds the menu and sets it as the app menu.
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
+    rebuild(app)
+}
+
+/// Keeps the menu's state, from before the menu is built, for the windows that ask about it.
+pub fn manage(app: &AppHandle) {
     app.manage(MenuHandles {
         items: Mutex::new(None),
         tab: Mutex::new(TabLine {
@@ -126,7 +131,6 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         }),
         recording: AtomicBool::new(false),
     });
-    rebuild(app)
 }
 
 /// Builds the menu from the settings as they are, and sets it as the app menu.

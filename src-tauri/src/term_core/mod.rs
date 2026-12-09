@@ -1088,4 +1088,40 @@ pub mod test {
         assert_eq!(screen(&mut h), before);
         assert_eq!(h.term.grid().display_offset(), 4);
     }
+
+    /// PERF-05: the Terminal Core's part of printing 1,000,000 lines of 80 characters, fed as the
+    /// session's event loop reads them and drawn as often: a frame after every read, serialised
+    /// as the page receives it. The whole run has 5 s, the pseudo-terminal and the page included.
+    #[test]
+    #[ignore = "performance: cargo test --release -- --ignored perf_"]
+    fn perf_a_million_lines_parse_and_frame() {
+        use crate::perf::bench::report_once;
+        use std::time::{Duration, Instant};
+
+        const LINES: usize = 1_000_000;
+        let config = Config {
+            scrolling_history: 10_000,
+            ..Config::default()
+        };
+        let mut h = Harness::with_config(80, 24, config, VoidListener);
+        let line = [&[b'x'; 80][..], b"\r\n"].concat();
+        // As many whole lines as one read of the event loop takes.
+        let per_read = 64 * 1024 / line.len();
+        let read = line.repeat(per_read);
+        let started = Instant::now();
+        let (mut printed, mut frames, mut json) = (0, 0, 0);
+        while printed < LINES {
+            let lines = per_read.min(LINES - printed);
+            h.feed(&read[..lines * line.len()]);
+            printed += lines;
+            json += serde_json::to_string(&h.frame()).unwrap().len();
+            frames += 1;
+        }
+        let took = started.elapsed();
+        report_once(
+            &format!("1,000,000 lines parsed and framed ({frames} frames, {json} bytes of JSON)"),
+            took,
+        );
+        assert!(took < Duration::from_millis(2_500), "{took:?}");
+    }
 }

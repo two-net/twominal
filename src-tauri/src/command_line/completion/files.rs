@@ -9,7 +9,9 @@ use std::time::Duration;
 use super::matching::{Matcher, Tier};
 use super::{Item, Kind, MAX_ENTRIES};
 use crate::command_line::history::resolve;
-use crate::platform::fs::{list_dir, list_dir_blocking, with_deadline, Entry, Kind as FileKind};
+use crate::platform::fs::{
+    list_dir_cached, list_dir_cached_blocking, with_deadline, Entry, Kind as FileKind,
+};
 
 /// At most this many directories an abbreviated path may stand for.
 const MAX_EXPANSIONS: usize = 32;
@@ -53,9 +55,9 @@ pub fn paths(
         items,
         abbreviated,
     };
-    match list_dir(resolve(dir, cwd, home), MAX_ENTRIES, timeout) {
+    match list_dir_cached(resolve(dir, cwd, home), MAX_ENTRIES, timeout) {
         Ok(listing) if !listing.truncated => Some(found(
-            items(dir, base, listing.entries, filter, false),
+            items(dir, base, &listing.entries, filter, false),
             false,
         )),
         Ok(_) => None,
@@ -65,9 +67,9 @@ pub fn paths(
             let items = with_deadline(timeout, move || {
                 let mut items = Vec::new();
                 for dir in expand(&dir, &cwd, &home) {
-                    if let Ok(listing) = list_dir_blocking(&resolve(&dir, &cwd, &home), MAX_ENTRIES)
-                    {
-                        items.extend(self::items(&dir, &base, listing.entries, filter, true));
+                    let path = resolve(&dir, &cwd, &home);
+                    if let Ok(listing) = list_dir_cached_blocking(&path, MAX_ENTRIES) {
+                        items.extend(self::items(&dir, &base, &listing.entries, filter, true));
                     }
                 }
                 items
@@ -78,10 +80,10 @@ pub fn paths(
     }
 }
 
-fn items(dir: &str, base: &str, entries: Vec<Entry>, filter: Filter, whole: bool) -> Vec<Item> {
+fn items(dir: &str, base: &str, entries: &[Entry], filter: Filter, whole: bool) -> Vec<Item> {
     let hidden = base.starts_with('.');
     entries
-        .into_iter()
+        .iter()
         .filter(|entry| hidden || !entry.name.starts_with('.'))
         .filter(|entry| match filter {
             Filter::All => true,
@@ -106,7 +108,7 @@ fn items(dir: &str, base: &str, entries: Vec<Entry>, filter: Filter, whole: bool
             };
             let kind = if is_dir { Kind::Directory } else { Kind::File };
             Item {
-                key: entry.name,
+                key: entry.name.clone(),
                 value,
                 display,
                 description: description.to_owned(),
@@ -138,15 +140,16 @@ fn expand(dir: &str, cwd: &Path, home: &Path) -> Vec<String> {
                 next.push(literal);
                 continue;
             }
-            let Ok(listing) = list_dir_blocking(&resolve(path, cwd, home), MAX_ENTRIES) else {
+            let Ok(listing) = list_dir_cached_blocking(&resolve(path, cwd, home), MAX_ENTRIES)
+            else {
                 continue;
             };
             let dirs: Vec<String> = listing
                 .entries
-                .into_iter()
+                .iter()
                 .filter(|entry| entry.kind == FileKind::Dir)
                 .filter(|entry| part.starts_with('.') || !entry.name.starts_with('.'))
-                .map(|entry| entry.name)
+                .map(|entry| entry.name.clone())
                 .collect();
             let (_, names) =
                 Matcher::new(part).best(dirs, String::as_str, Tier::PrefixIgnoringCase);

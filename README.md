@@ -23,6 +23,35 @@ node --test tests/js/*.test.js
 
 The JavaScript tests use Node's built-in test runner with no packages. They live outside `src/` because everything in `src/` ships inside the app.
 
+The performance tests are left out of `cargo test`; see [Performance](#performance).
+
+## Performance
+
+The targets of SRS §5.1 are measured in three ways:
+
+```sh
+cd src-tauri && cargo test --release -- --ignored perf_   # the Rust parts, timed
+node tests/perf/measure.mjs                               # the app, launched and measured
+```
+
+`measure.mjs` builds the app, then launches it in a fresh home for each scenario, so your settings, history and shell startup files play no part: `startup`, `flood`, `idle`, `hidden` and `memory`. Name some scenarios to run only those; `--no-build` measures the last build, `--binary PATH` another one. It needs only Node and macOS's own tools. The `hidden` scenario needs permission to script System Events.
+
+With `TWOMINAL_PERF=<file>` set, the app records what it measures in that file: when each stage of the launch finished, key-to-frame times, suggestion, completion and Find times, dropped frames, and frames that reached a hidden window. Without it, nothing is recorded. To measure real use, start the release build with it set, use the app, then run `node tests/perf/measure.mjs --summarize <file>`.
+
+Results on an Apple M2 Pro running macOS 27.2.0, release build:
+
+| Target | Result |
+|---|---|
+| PERF-01: first frame ≤ 300 ms | The window is on screen in the theme's colours at 271 ms (median of 10 launches; slowest 284 ms). The page paints the splash or the grid in it at 324 ms. |
+| PERF-02: prompt accepts input ≤ 1 s | 498 ms (median of 10; slowest 516 ms), with empty shell startup files. |
+| PERF-03: key to frame ≤ 20 ms p95 | Highlighting a typed line takes 0.05 ms (p95). Key to frame is measured with real input (`--summarize`). |
+| PERF-04: suggestions ≤ 50 ms, completion menu ≤ 100 ms | Suggestions take 3.7 ms (p95) with 1,000,000 commands in the history. Completing in a directory of 10,000 files takes 31 ms (p95) when the directory is read afresh, and 2.5 ms when it was read moments before, as while typing. |
+| PERF-05: 1,000,000 lines in ≤ 5 s, input within 100 ms | 1.59 s (AT-16). Meanwhile the page was busy for 19 ms at most, and a keystroke waited 0 ms in the session and on the main thread. ⌃C stops the flood in 1.4 ms (p95). |
+| PERF-06: ≤ 1 % dropped frames | Measured with real input (`--summarize`). |
+| PERF-07: ≤ 200 MB, plus ≤ 30 MB a tab | 108 MB with one tab and a full scrollback; 3.3 MB for each tab more. |
+| PERF-08: idle ≤ 1 % CPU; hidden windows draw nothing | 0.07 % CPU over 30 s with a blinking cursor, across the app and its WebKit processes. No frames are drawn while the window is hidden, though output streams. |
+| PERF-09: Find in 100,000 lines ≤ 300 ms | The first match, half way up, is found in 33 ms at 80 columns and 81 ms at 200 columns, after the find bar's 100 ms pause for typing. Counting every match takes 63 ms and 155 ms, a few milliseconds at a time, so output and typing never wait for it. |
+
 ## Dependencies
 
 Each dependency is kept on purpose (SRS ARC-07):

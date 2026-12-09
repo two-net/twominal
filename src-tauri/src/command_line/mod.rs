@@ -680,4 +680,79 @@ mod tests {
         assert_eq!(byte_offset(line, &utf16, 4), 7);
         assert_eq!(byte_offset(line, &utf16, 9), 7);
     }
+
+    /// A history of `size` different commands run in 100 directories, loaded.
+    fn large_history(dir: &Path, size: usize) -> History {
+        let verbs = [
+            "git checkout",
+            "git commit -m",
+            "cargo test",
+            "npm run",
+            "ls -la",
+            "cd",
+            "vim",
+            "make",
+            "docker run",
+            "kubectl get",
+        ];
+        let mut text = String::new();
+        for n in 0..size {
+            let entry = Entry {
+                cmd: format!("{} item-{n}", verbs[n % verbs.len()]),
+                cwd: Some(format!("/work/project-{}", n % 100)),
+                time: 1_700_000_000 + n as u64,
+                paths: Vec::new(),
+                seq: 0,
+            };
+            text.push_str(&serde_json::to_string(&entry).unwrap());
+            text.push('\n');
+        }
+        let path = dir.join("history.jsonl");
+        fs::write(&path, text).unwrap();
+        let history = History::open(path, size, Box::new(|| ()));
+        history.flush();
+        history
+    }
+
+    /// PERF-04: autosuggestions from the history within 50 ms of the keystroke, at the 95th
+    /// percentile, typing in a directory where none of the history ran, at the default history
+    /// size and at the largest allowed. Suggesting may take half; the rest is for the page.
+    #[test]
+    #[ignore = "performance: cargo test --release -- --ignored perf_"]
+    fn perf_suggestions_from_a_large_history() {
+        use crate::perf::bench::{report, Stats};
+        use std::time::Instant;
+
+        let mut misses = Vec::new();
+        for size in [50_000, 1_000_000] {
+            let dir = temp_dir(&format!("perf-{size}"));
+            let history = large_history(&dir, size);
+            let here = dir.join("here");
+            fs::create_dir_all(&here).unwrap();
+            let commands = Commands::default();
+            let syntax = Syntax::default();
+            let shell = Shell {
+                syntax: &syntax,
+                cwd: Some(&here),
+                home: &dir,
+                path_env: None,
+                names: None,
+            };
+            let mut samples = Vec::new();
+            for typed in ["git checkout item-40", "kubectl get pods", "zz top"] {
+                for end in 1..=typed.len() {
+                    let started = Instant::now();
+                    suggest(&history, &commands, &typed[..end], &shell);
+                    samples.push(started.elapsed());
+                }
+            }
+            let stats = Stats::of(samples);
+            let name = format!("suggest while typing, {size} commands in the history");
+            report(&name, &stats);
+            if stats.p95 >= Duration::from_millis(25) {
+                misses.push(name);
+            }
+        }
+        assert!(misses.is_empty(), "too slow: {misses:?}");
+    }
 }

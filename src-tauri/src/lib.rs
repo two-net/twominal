@@ -5,6 +5,7 @@ mod editor;
 mod keymap;
 mod manpage;
 mod menu;
+mod perf;
 mod platform;
 mod services;
 mod session;
@@ -24,17 +25,69 @@ use settings::SettingsStore;
 use state::StateStore;
 use windows::Windows;
 
+/// What starting up has left to do once the first windows are open: done when the first page
+/// asks for what it needs to start (`window_init`), so that the window and its first frame need
+/// not wait for it (PERF-01), or after two seconds at the latest.
+pub struct PendingSetup(std::sync::Mutex<Option<std::path::PathBuf>>);
+
+/// Finishes starting up, if that is still to do. On the main thread.
+pub fn finish_setup_once(app: &tauri::AppHandle) {
+    let pending = app.state::<PendingSetup>().0.lock().unwrap().take();
+    if let Some(settings_path) = pending {
+        finish_setup(app, settings_path);
+    }
+}
+
+fn finish_setup(app: &tauri::AppHandle, settings_path: std::path::PathBuf) {
+    // The keyboard layout, for Option-as-Meta (TERM-12).
+    let handle = app.clone();
+    let layout = platform::keyboard::watch(move |layout| {
+        handle
+            .state::<Windows>()
+            .set_keyboard_layout(layout.clone());
+        let _ = handle.emit("keyboard-layout-changed", layout);
+    });
+    app.state::<Windows>().set_keyboard_layout(layout);
+
+    if let Err(err) = menu::install(app) {
+        eprintln!("The menu couldn’t be built: {err}");
+    }
+
+    // Every way of quitting asks first while programs run (TERM-13).
+    let handle = app.clone();
+    if !platform::install_quit_guard(move || windows::allow_quit(&handle)) {
+        eprintln!("Quitting won’t ask first: the quit guard couldn’t be installed.");
+    }
+
+    // Edits to the settings file apply at once (SET-02).
+    let handle = app.clone();
+    if let Err(err) = platform::fs::watch_file(settings_path, move || {
+        handle.state::<SettingsStore>().reload(&handle)
+    }) {
+        eprintln!("Edits to the settings file will apply at the next launch: {err}");
+    }
+
+    perf::watch_main_thread(app);
+    perf::mark("setup-finished");
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    perf::mark("main");
     // The settings file comes first: the splash screen, the menu and history all depend on it.
     let settings_path = platform::paths::config_dir().join("settings.toml");
-    tauri::Builder::default()
+    let settings = SettingsStore::load(settings_path.clone());
+    perf::mark("settings");
+    let app = tauri::Builder::default()
+        // The app's own menu replaces it once the first window is open.
+        .enable_macos_default_menu(false)
         .manage(Sessions::default())
-        .manage(SettingsStore::load(settings_path.clone()))
+        .manage(settings)
         .manage(Windows::default())
         .manage(command_line::completion::Commands::default())
         .manage(command_line::completion::ManPages::default())
         .setup(move |app| {
+            perf::mark("setup");
             let data = app.path().app_data_dir()?;
             app.manage(StateStore::load(data.join("state.json")));
             // Commands run from the smart command line go to its history (SCL-10), which keeps
@@ -77,19 +130,10 @@ pub fn run() {
                         .set_options(after.scrollback_lines, after.allow_clipboard_writes);
                 }
             });
-            // Edits to the settings file apply at once (SET-02).
-            let handle = app.handle().clone();
-            if let Err(err) = platform::fs::watch_file(settings_path, move || {
-                handle.state::<SettingsStore>().reload(&handle)
-            }) {
-                eprintln!("Edits to the settings file will apply at the next launch: {err}");
-            }
 
             // The smart command line's shell integration (A-02). Without it, shells start plain.
-            let scripts = shell::Scripts::install(data.join("shell-integration"))
-                .map_err(|err| eprintln!("The shell integration couldn’t be installed: {err}"))
-                .ok();
-            app.manage(shell::Installed(scripts.map(std::sync::Arc::new)));
+            app.manage(shell::Installed::start(data.join("shell-integration")));
+            menu::manage(app.handle());
 
             // Setup runs on the main thread, where the OS appearance can be read and watched.
             let handle = app.handle().clone();
@@ -104,26 +148,19 @@ pub fn run() {
             app.state::<SettingsStore>()
                 .set_os_appearance(app.handle(), os);
 
-            // The keyboard layout, for Option-as-Meta (TERM-12).
-            let handle = app.handle().clone();
-            let layout = platform::keyboard::watch(move |layout| {
-                handle
-                    .state::<Windows>()
-                    .set_keyboard_layout(layout.clone());
-                let _ = handle.emit("keyboard-layout-changed", layout);
-            });
-            app.state::<Windows>().set_keyboard_layout(layout);
-
-            // Every way of quitting asks first while programs run (TERM-13).
-            let handle = app.handle().clone();
-            if !platform::install_quit_guard(move || windows::allow_quit(&handle)) {
-                eprintln!("Quitting won’t ask first: the quit guard couldn’t be installed.");
-            }
-
-            menu::install(app.handle())?;
-            // Reopen the windows of the last quit (TERM-18), or one new window (TERM-01).
+            // Reopen the windows of the last quit (TERM-18), or one new window (TERM-01), as soon
+            // as they can be drawn; the rest of starting up waits (PERF-01).
             let saved = app.state::<StateStore>().saved_windows();
+            perf::mark("open-windows");
             windows::open_at_launch(app.handle(), saved)?;
+            perf::mark("setup-done");
+            app.manage(PendingSetup(std::sync::Mutex::new(Some(settings_path))));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || finish_setup_once(&app));
+            });
             Ok(())
         })
         .on_menu_event(menu::handle)
@@ -154,6 +191,7 @@ pub fn run() {
             services::fonts_monospaced,
             services::open_external,
             services::shells_list,
+            perf::perf_record,
             command_line::command_line_suggest,
             command_line::command_line_complete,
             command_line::command_line_expand,
@@ -179,6 +217,7 @@ pub fn run() {
             session::session_resize,
             session::session_scroll,
             session::session_set_visible,
+            session::session_frame_shown,
             session::session_focus,
             session::session_select,
             session::session_select_extend,
@@ -213,21 +252,22 @@ pub fn run() {
             windows::app_quit,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| match event {
-            // Like other Mac apps, keep running when the last window closes.
-            RunEvent::ExitRequested {
-                code: None, api, ..
-            } => api.prevent_exit(),
-            // Usually saved already, when the quit was allowed.
-            RunEvent::Exit => windows::save_for_relaunch(app),
-            #[cfg(target_os = "macos")]
-            RunEvent::Reopen {
-                has_visible_windows: false,
-                ..
-            } => {
-                let _ = windows::open(app, None);
-            }
-            _ => {}
-        });
+        .expect("error while building tauri application");
+    perf::mark("built");
+    app.run(|app, event| match event {
+        // Like other Mac apps, keep running when the last window closes.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
+        // Usually saved already, when the quit was allowed.
+        RunEvent::Exit => windows::save_for_relaunch(app),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            let _ = windows::open(app, None);
+        }
+        _ => {}
+    });
 }

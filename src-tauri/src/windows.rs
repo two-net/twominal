@@ -108,6 +108,11 @@ pub fn open_at_launch(app: &AppHandle, saved: Vec<SavedWindow>) -> tauri::Result
 /// Shows the splash layer from the page's first frame, before any of its scripts run.
 const SPLASH_SCRIPT: &str = "document.documentElement.dataset.splash = \"\";";
 
+/// Notes when the page draws its first frame, for the performance log (PERF-01). Only while
+/// measurements are being recorded.
+const FIRST_FRAME_SCRIPT: &str =
+    "requestAnimationFrame((time) => { window.__twominalFirstFrame = time; });";
+
 /// Opens a window whose first tab starts in `cwd`, or in the home directory. Never with the
 /// splash screen (SPL-08).
 pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindow> {
@@ -157,12 +162,16 @@ fn open_with(
             .position(frame.x, frame.y)
             .inner_size(frame.width.max(360.0), frame.height.max(200.0));
     }
+    if crate::perf::enabled() {
+        builder = builder.initialization_script(FIRST_FRAME_SCRIPT);
+    }
     if splash {
         // In the page's first frame, already in the effective theme (SPL-02).
         builder = builder.initialization_script(SPLASH_SCRIPT);
         *windows.splash.lock().unwrap() = Some(label.clone());
     }
     let window = builder.build()?;
+    crate::perf::mark("window-built");
     set_window_theme(&window, store.get().theme.forced());
     // A new window becomes key; its focus event can arrive before it is registered.
     windows.set_focused(&label);
@@ -389,6 +398,8 @@ pub struct WindowInit {
     /// The app version, for the splash screen (SPL-10).
     version: String,
     debug: bool,
+    /// Measurements are being recorded (`TWOMINAL_PERF`), so the page records its own.
+    perf: bool,
 }
 
 /// Everything a window's frontend needs to start.
@@ -400,6 +411,8 @@ pub fn window_init(
     store: State<'_, SettingsStore>,
     state: State<'_, StateStore>,
 ) -> WindowInit {
+    // The first page to ask finishes starting up, the keyboard layout included.
+    crate::finish_setup_once(&app);
     let settings = store.get();
     WindowInit {
         restore: windows.restore.lock().unwrap().remove(window.label()),
@@ -412,6 +425,7 @@ pub fn window_init(
         splash: windows.take_splash(window.label()),
         version: app.package_info().version.to_string(),
         debug: cfg!(debug_assertions),
+        perf: crate::perf::enabled(),
     }
 }
 

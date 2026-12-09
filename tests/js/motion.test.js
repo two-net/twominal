@@ -137,6 +137,21 @@ test("every animation and transition in the styles lasts 100–300 ms (ANI-02)",
   assert.ok(checked > 10, `checked ${checked} durations`);
 });
 
+test("the cursor blinks every 1.1 s, fifty blinks to an iteration (PERF-08)", () => {
+  // Lit at even percentages and dimmed at odd ones, so each blink is 2% of the cycle.
+  const stops = (opacity) =>
+    rules
+      .filter((rule) => rule.declarations.some(([property, value]) => property === "opacity" && value === opacity))
+      .flatMap((rule) => rule.selector.split(",").map((stop) => stop.trim()))
+      .filter((stop) => /^\d+%$/.test(stop))
+      .map((stop) => Number.parseInt(stop, 10));
+  const lit = stops("1").filter((stop) => stop % 2 === 0);
+  const dimmed = stops("0.15");
+  assert.deepEqual(lit, Array.from({ length: 51 }, (_, i) => i * 2));
+  assert.deepEqual(dimmed, Array.from({ length: 50 }, (_, i) => i * 2 + 1));
+  assert.equal(timeMs("var(--blink-cycle)") / 50, 1100);
+});
+
 test("the stylesheet's motion tokens match motion.js", () => {
   assert.equal(timeMs("var(--motion-enter)"), MOTION.ENTER_MS);
   assert.equal(timeMs("var(--motion-leave)"), MOTION.LEAVE_MS);

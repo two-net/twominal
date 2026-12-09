@@ -142,6 +142,10 @@ test("find shows where it stands", () => {
   assert.equal(statusText({ index: null, count: 0, capped: false }, "x"), "No results");
   assert.equal(statusText({ index: 3, count: 17, capped: false }, "x"), "3 of 17");
   assert.equal(statusText({ index: 1, count: 10000, capped: true }, "x"), "1 of 10,000+");
+  // Still counting: what is found so far.
+  assert.equal(statusText({ index: null, count: 0, capped: false, counting: true }, "x"), "Searching…");
+  assert.equal(statusText({ index: null, count: 1, capped: false, counting: true }, "x"), "1 match…");
+  assert.equal(statusText({ index: null, count: 1200, capped: false, counting: true }, "x"), "1,200 matches…");
   assert.equal(statusText({ index: null, count: 4, capped: false }, "x"), "4 matches");
 });
 

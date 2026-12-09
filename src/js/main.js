@@ -35,14 +35,22 @@ import { MOTION, motionLevel, watchVisibility } from "./motion.js";
 import { BUTTON, MOUSE, cellAt, encodeMouse, selectionKind, tracksMouse, wantsReport } from "./mouse.js";
 import { SettingsNotice } from "./notice.js";
 import { OverlayHost } from "./overlays.js";
+import { perf, startRecording } from "./perf.js";
 import { ScrollTracker } from "./scroll.js";
 import { Splash, splashKey } from "./splash.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
 import { MODE, TerminalView, exitMessage, failureReason, fitGrid, measureCell } from "./terminal-view.js";
 import { Vim } from "./vim.js";
 
+const scriptStart = performance.now();
 const appWindow = currentWindow();
 const init = await invoke("window_init");
+// Measurements, only when the app records them (TWOMINAL_PERF).
+if (init.perf) {
+  startRecording((entries) => invoke("perf_record", { entries }).catch(() => {}));
+  perf.mark("script", scriptStart);
+  perf.mark("init");
+}
 let settings = init.settings;
 let keyboardLayout = init.keyboardLayout;
 /** The menu's shortcuts and the command line's keys, as rebound in Settings (SET-05). */
@@ -105,6 +113,7 @@ await loadFont(document.fonts, fontStack(settings.font.family), fontSize());
 checkLigatures();
 let cell = measureCell(views);
 let grid = fitGrid(views, cell);
+perf.mark("font");
 let windowFocused = document.hasFocus();
 
 const tabs = new TabModel();
@@ -274,8 +283,12 @@ async function startSession(tab) {
     return;
   }
   tab.session = id;
-  if (tabs.activeId !== tab.id) invoke("session_set_visible", { id, visible: false });
-  else reportFocus(tab, windowFocused);
+  perf.mark("spawned", undefined, { tab: tab.id });
+  // A session starts out drawing; one that shouldn't stops now.
+  tab.drawing = true;
+  syncDrawing(tab);
+  if (tab.frameOwed) acknowledgeFrame(tab);
+  if (tabs.activeId === tab.id) reportFocus(tab, windowFocused);
   if (grid !== asked) resizeSession(tab);
   sendPending(tab);
   reportTabs();
@@ -347,6 +360,7 @@ async function chooseShell(tab) {
 function onSessionEvent(tab, event) {
   switch (event.type) {
     case "frame":
+      perf.frame(document.hidden);
       tab.view.applyFrame(event, copyFrame(tab, event));
       if (tab === tabs.active) {
         // In the same task as the frame, so a scrolled line hands over without a jump.
@@ -358,6 +372,8 @@ function onSessionEvent(tab, event) {
         showCopyLink(tab);
       }
       resolveFirstFrame();
+      if (tab === tabs.active) perf.drawn();
+      acknowledgeFrame(tab);
       break;
     case "title":
       tab.title = event.tab;
@@ -369,6 +385,7 @@ function onSessionEvent(tab, event) {
       ring(tab);
       break;
     case "ready":
+      perf.mark("ready", undefined, { tab: tab.id });
       tab.ready = true;
       tab.view.hideStarting();
       sendPending(tab);
@@ -411,6 +428,34 @@ function onSessionEvent(tab, event) {
   }
 }
 
+// Each session sends its next frame once the page has drawn the last, so frames never queue up
+// here ahead of typing (PERF-05, PERF-06). Drawn means the next animation frame has come: what
+// the frame changed is painted with it.
+function acknowledgeFrame(tab) {
+  if (tab.acknowledging) return;
+  tab.acknowledging = true;
+  requestAnimationFrame(() => {
+    tab.acknowledging = false;
+    tab.frameOwed = !tab.session;
+    if (tab.session && !tab.exited) invoke("session_frame_shown", { id: tab.session }).catch(() => {});
+  });
+}
+
+// Only the active tab's session draws, and only while the window can be seen: hidden windows,
+// minimized or fully covered, do no rendering work (PERF-08, ANI-06). A session shown again
+// draws all of its view at once.
+function syncDrawing(tab) {
+  if (!tab?.session) return;
+  const drawing = tab === tabs.active && !document.hidden;
+  if (tab.drawing === drawing) return;
+  tab.drawing = drawing;
+  invoke("session_set_visible", { id: tab.session, visible: drawing });
+}
+
+document.addEventListener("visibilitychange", () => {
+  for (const tab of tabs.tabs) syncDrawing(tab);
+});
+
 /** Brings the window in line with the active tab after it changed from `previous`. */
 function showActive(previous = null) {
   const tab = tabs.active;
@@ -421,7 +466,7 @@ function showActive(previous = null) {
     previous.view.hide();
     previous.view.setLink(null);
     if (previous.session) {
-      invoke("session_set_visible", { id: previous.session, visible: false });
+      syncDrawing(previous);
       if (windowFocused) reportFocus(previous, false);
       if (findBar.isOpen) invoke("session_find_close", { id: previous.session });
     }
@@ -431,7 +476,7 @@ function showActive(previous = null) {
     tab.view.show();
     tab.bell = false;
     if (tab.session && previous !== tab) {
-      invoke("session_set_visible", { id: tab.session, visible: true });
+      syncDrawing(tab);
       if (windowFocused) reportFocus(tab, true);
       if (findBar.isOpen) findBar.search();
     }
@@ -741,6 +786,7 @@ function onKeydown(event) {
     cancelComposition();
   }
   const tab = tabs.active;
+  perf.keyDown(event, destination(tab) === "commandLine" ? "commandLine" : "program");
   const mode = { ...programKeys(tab), optionAsMeta, layout: keyboardLayout };
   // Any key but a modifier closes a note or listing under the line, then acts.
   if (tab && !MODIFIER_KEYS.has(event.key)) closeInfo(tab);
@@ -867,6 +913,25 @@ input.addEventListener("keyup", (event) => {
   if (event.code in optionDown) optionDown[event.code] = false;
 });
 
+// While nothing is being typed, the input holds one character, selected: a selection, where an
+// empty input would have a caret. WebKit fades a caret in and out with a rendering update on
+// every display refresh, even in an invisible input, which alone took an idle window to 3% CPU
+// (PERF-08). Typing replaces the character, so the input still takes every kind of typing:
+// input methods, dead keys, the character viewer and dictation. A private-use character, which
+// no keyboard types.
+const RESTING = "\uE000";
+
+/** Empties the input, leaving the resting character selected. */
+function rest() {
+  input.value = RESTING;
+  input.setSelectionRange(0, RESTING.length);
+}
+
+/** What has been typed into the input. */
+function typedText() {
+  return input.value.replaceAll(RESTING, "");
+}
+
 let composing = false;
 // Keys pressed since the composition began; the first one began it.
 let composeKeydowns = 0;
@@ -888,14 +953,14 @@ function cancelComposition() {
   discarding = true;
   input.blur();
   input.focus();
-  input.value = "";
+  rest();
   composing = false;
   discarding = false;
 }
 
 function flushInput() {
-  const text = input.value;
-  input.value = "";
+  const text = typedText();
+  rest();
   typeText(tabs.active, text);
 }
 
@@ -969,6 +1034,7 @@ function editsCommandLine(tab) {
 function showCommandLine(tab) {
   const editing = editsCommandLine(tab);
   tab.view.setCommandLine(editing ? tab.commandLine : null, { shape: editing ? tab.vim?.shape : null });
+  if (editing && tab === tabs.active) perf.drawn();
   const vimMode = editing && tab.vim ? tab.vim.indicator : null;
   if (tab.indicators.vimMode !== vimMode) {
     tab.indicators.vimMode = vimMode;
@@ -1049,12 +1115,14 @@ function requestSuggestion(tab) {
     tab.commandLine.suggest(null);
     return;
   }
+  const since = perf.since();
   invoke("command_line_suggest", { session: tab.session, text })
     .then((command) => {
       const current = request === tab.suggestions && tab.line.seq === seq && tab.commandLine.text === text;
       if (!current || !editsCommandLine(tab) || quiet()) return;
       tab.commandLine.suggest(command);
       showCommandLine(tab);
+      if (command) perf.replied("suggestion", since);
     })
     .catch((error) => console.warn(error));
 }
@@ -1070,6 +1138,7 @@ function requestHighlight(tab) {
   const { seq } = tab.line;
   const request = ++tab.highlights;
   if (!text.trim()) return;
+  const since = perf.since();
   invoke("command_line_highlight", { session: tab.session, text })
     .then((highlight) => {
       const current = request > tab.highlightShown && tab.line.seq === seq;
@@ -1077,6 +1146,7 @@ function requestHighlight(tab) {
       tab.highlightShown = request;
       tab.commandLine.highlight(highlight, text);
       showCommandLine(tab);
+      perf.replied("highlight", since);
     })
     .catch((error) => console.warn(error));
 }
@@ -1101,6 +1171,8 @@ function requestCompletion(tab, { filtering = false } = {}) {
   const { text, cursor } = tab.commandLine;
   const { seq } = tab.line;
   const request = ++tab.completions;
+  // Tab is timed from its own press; filtering, from the key that changed the word.
+  const since = filtering ? perf.since() : performance.now();
   invoke("command_line_complete", { session: tab.session, text, cursor })
     .then((completion) => {
       const line = tab.commandLine;
@@ -1113,6 +1185,7 @@ function requestCompletion(tab, { filtering = false } = {}) {
         else {
           tab.completion.update(completion);
           showCompletion(tab);
+          perf.replied("completion-filter", since);
         }
       } else if (completion?.insert != null) {
         editCommandLine(tab, (line) => line.replace(completion.start, completion.end, completion.insert));
@@ -1122,6 +1195,7 @@ function requestCompletion(tab, { filtering = false } = {}) {
         tab.commandLine.suggest(null);
         showCommandLine(tab);
         showCompletion(tab);
+        perf.replied("completion", since);
       } else if (!completion?.candidates.length) {
         // Nothing to complete it with, as a shell would say.
         ring(tab);
@@ -2097,6 +2171,7 @@ area.addEventListener(
     const tab = tabs.active;
     if (!tab?.session) return;
     event.preventDefault();
+    perf.busy("scroll");
     const mode = tab.view.mode;
     // In copy mode the scrollback scrolls, whatever the program asked for.
     const toProgram = !tab.copy && tracksMouse(mode) && !event.shiftKey;
@@ -2401,10 +2476,10 @@ if (splash) splashTab = tabs.active;
 checkBoldFace();
 
 // Typed before this script ran: the focused input kept it.
-if (input.value) {
+if (typedText()) {
   splash?.dismiss();
   flushInput();
-}
+} else rest();
 
 // The tour comes after the splash screen (UI-07), then the offer to import the shell's history
 // (SCL-46).

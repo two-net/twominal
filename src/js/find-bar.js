@@ -1,16 +1,22 @@
 // Find (TERM-10): a bar over the terminal that searches the active tab's scrollback. The
 // session does the searching and highlighting; the bar holds the query and shows where it stands.
 
+import { perf } from "./perf.js";
+
 /**
- * The bar's count: "3 of 17", "No results", or nothing while the query is empty.
+ * The bar's count: "3 of 17", "No results", "Searching…" or "12 matches…" while a long
+ * scrollback is counted, or nothing while the query is empty.
  *
- * @param {{index: number|null, count: number, capped: boolean} | null} status
+ * @param {{index: number|null, count: number, capped: boolean, counting?: boolean} | null} status
  * @param {string} query
  */
 export function statusText(status, query) {
   if (!query || !status) return "";
+  // A long scrollback is counted a little at a time (PERF-09): what is found so far.
+  if (status.counting && status.count === 0) return "Searching…";
   if (status.count === 0) return "No results";
   const count = status.count.toLocaleString("en-US") + (status.capped ? "+" : "");
+  if (status.counting) return `${count} ${status.count === 1 ? "match" : "matches"}…`;
   return status.index ? `${status.index} of ${count}` : `${count} matches`;
 }
 
@@ -44,6 +50,10 @@ export class FindBar {
     this.isOpen = false;
     this.status = null;
     this.timer = 0;
+    /** When the query was last typed, for timing the results (PERF-09). */
+    this.typedAt = null;
+    // When the query whose first results are still to come was typed, for the recorder.
+    this.awaitingSince = null;
 
     this.element = document.createElement("div");
     this.element.className = "find-bar";
@@ -68,7 +78,10 @@ export class FindBar {
     const close = this.button("×", "Close", () => this.close());
 
     this.element.append(this.field, this.count, this.caseButton, up, down, close);
-    this.field.addEventListener("input", () => this.scheduleSearch());
+    this.field.addEventListener("input", () => {
+      this.typedAt = performance.now();
+      this.scheduleSearch();
+    });
     this.field.addEventListener("keydown", (event) => {
       const action = fieldKeyAction(event);
       if (!action) return;
@@ -131,8 +144,13 @@ export class FindBar {
     clearTimeout(this.timer);
     this.query = this.field.value;
     const query = this.query;
+    const typedAt = this.typedAt;
+    this.typedAt = null;
     const status = await this.handlers.search(query, this.caseSensitive);
-    if (query === this.query) this.setStatus(status);
+    if (query !== this.query) return;
+    // The first results may come with a later frame, while the count goes on (PERF-09).
+    this.awaitingSince = query ? typedAt : null;
+    this.setStatus(status);
   }
 
   /** Moves to the match above (older) or below (newer). Opens the bar if it is closed. */
@@ -146,6 +164,11 @@ export class FindBar {
   setStatus(status) {
     this.status = status;
     this.count.textContent = statusText(status, this.query);
-    this.element.classList.toggle("no-results", Boolean(this.query && status && status.count === 0));
+    const none = Boolean(this.query && status && status.count === 0 && !status.counting);
+    this.element.classList.toggle("no-results", none);
+    if (this.awaitingSince !== null && status && (status.count > 0 || !status.counting)) {
+      perf.replied("find", this.awaitingSince);
+      this.awaitingSince = null;
+    }
   }
 }
