@@ -58,8 +58,8 @@ use crate::title::{TitleState, Titles};
 /// Minimum time between two frames of one session.
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 /// How long a frame may go unacknowledged before the next is sent all the same. The page says
-/// when it has drawn each frame, and the next waits for that, so frames never queue up in the
-/// page ahead of typing (PERF-05, PERF-06); this covers a page that stops saying.
+/// when it has taken each frame in, and the next waits for that, so frames never queue up in
+/// the page ahead of typing (PERF-05, PERF-06); this covers a page that stops saying.
 const FRAME_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// How soon after output the foreground process and directory are checked again.
 const ACTIVE_POLL: Duration = Duration::from_millis(250);
@@ -162,7 +162,7 @@ enum WorkerMsg {
     /// A scroll on the user's behalf, numbered by the page when it wants to see it applied.
     Scroll(Scroll, Option<u32>),
     Visible(bool),
-    /// The page has drawn the last frame sent.
+    /// The page has taken in the last frame sent.
     FrameShown,
     Focus(bool),
     Select {
@@ -996,7 +996,7 @@ struct Worker {
     /// the main screen is back.
     restore_history: bool,
     last_frame: Instant,
-    /// When the last frame was sent, until the page says it has drawn it.
+    /// When the last frame was sent, until the page says it has taken it in.
     frame_in_flight: Option<Instant>,
     next_poll: Instant,
     titles: TitleState,
@@ -1853,7 +1853,7 @@ impl Worker {
         }
     }
 
-    /// When the next frame may be sent: a moment after the last, once the page has drawn it.
+    /// When the next frame may be sent: a moment after the last, once the page has taken it in.
     fn frame_due(&self) -> Instant {
         let due = self.last_frame + FRAME_INTERVAL;
         match self.frame_in_flight {
@@ -2140,8 +2140,8 @@ pub fn session_set_visible(
     sessions.send(id, WorkerMsg::Visible(visible))
 }
 
-/// The page has drawn session `id`'s last frame, so the next may come. Not on the main thread,
-/// where typing is handled.
+/// The page has taken in session `id`'s last frame, so the next may come. Not on the main
+/// thread, where typing is handled.
 #[tauri::command]
 pub async fn session_frame_shown(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
     sessions.send(id, WorkerMsg::FrameShown)
@@ -2315,7 +2315,7 @@ mod tests {
         )
     }
 
-    /// Starts a session whose frames are drawn as soon as they come, as the page draws them.
+    /// Starts a session whose frames are taken in as soon as they come, as the page takes them.
     fn spawn_with(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
         let (tx, rx) = mpsc::channel();
         let worker: Arc<std::sync::OnceLock<Sender<WorkerMsg>>> = Arc::default();
@@ -2332,7 +2332,7 @@ mod tests {
         rx
     }
 
-    /// Starts a session whose frames the page never says it has drawn.
+    /// Starts a session whose frames the page never says it has taken in.
     fn spawn_unacknowledged(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
         let (tx, rx) = mpsc::channel();
         let sink: Sink = Box::new(move |event| {
@@ -2370,7 +2370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_waits_until_the_page_has_drawn_the_last() {
+    fn a_frame_waits_until_the_page_has_taken_in_the_last() {
         let sessions = Sessions::default();
         let rx = spawn_unacknowledged(
             &sessions,
@@ -2386,7 +2386,7 @@ mod tests {
         );
         let held = frame_times(&rx, FRAME_ACK_TIMEOUT / 2);
         assert!(held.is_empty(), "{} frames came unacknowledged", held.len());
-        // Once the page has drawn it, the next comes at once.
+        // Once the page has taken it in, the next comes at once.
         let shown = Instant::now();
         sessions.send(1, WorkerMsg::FrameShown).unwrap();
         assert!(

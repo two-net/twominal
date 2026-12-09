@@ -278,15 +278,18 @@ pub fn frame<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Frame {
     let content = term.renderable_content();
     let cursor = match content.cursor.shape {
         CursorShape::Hidden => None,
-        shape => point_to_viewport(offset, content.cursor.point).map(|point| {
-            let shape = match shape {
-                CursorShape::Underline => 1,
-                CursorShape::Beam => 2,
-                CursorShape::HollowBlock => 3,
-                _ => 0,
-            };
-            Cursor(point.line, point.column.0, shape, blink)
-        }),
+        // Scrolled back, the cursor may be below the view: then there is none to draw.
+        shape => point_to_viewport(offset, content.cursor.point)
+            .filter(|point| point.line < rows)
+            .map(|point| {
+                let shape = match shape {
+                    CursorShape::Underline => 1,
+                    CursorShape::Beam => 2,
+                    CursorShape::HollowBlock => 3,
+                    _ => 0,
+                };
+                Cursor(point.line, point.column.0, shape, blink)
+            }),
     };
     let selection = content
         .selection
@@ -1074,6 +1077,23 @@ pub mod test {
         assert_eq!(text(&frame, 0), "0");
         assert_eq!(frame.above, None, "nothing above the oldest line");
         assert_eq!(runs_text(&frame.below).as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn a_view_scrolled_back_past_the_cursor_has_none() {
+        // The page lays out the command line from the cursor: one far below the view moved the
+        // grid that far up, out of sight, as when Find scrolled to a match in a long scrollback.
+        let mut h = Harness::new(10, 3);
+        for n in 0..10 {
+            h.feed(format!("{n}\r\n").as_bytes());
+        }
+        assert_eq!(h.frame().cursor.map(|cursor| cursor.0), Some(2));
+        h.term.scroll_display(Scroll::Delta(1));
+        assert_eq!(h.frame().cursor, None, "a row below the view");
+        h.term.scroll_display(Scroll::Delta(5));
+        assert_eq!(h.frame().cursor, None);
+        h.term.scroll_display(Scroll::Bottom);
+        assert_eq!(h.frame().cursor.map(|cursor| cursor.0), Some(2));
     }
 
     #[test]

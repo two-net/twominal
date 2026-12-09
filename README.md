@@ -42,15 +42,15 @@ Results on an Apple M2 Pro running macOS 27.2.0, release build:
 
 | Target | Result |
 |---|---|
-| PERF-01: first frame ≤ 300 ms | The window is on screen in the theme's colours at 271 ms (median of 10 launches; slowest 284 ms). The page paints the splash or the grid in it at 324 ms. |
-| PERF-02: prompt accepts input ≤ 1 s | 498 ms (median of 10; slowest 516 ms), with empty shell startup files. |
-| PERF-03: key to frame ≤ 20 ms p95 | Highlighting a typed line takes 0.05 ms (p95). Key to frame is measured with real input (`--summarize`). |
-| PERF-04: suggestions ≤ 50 ms, completion menu ≤ 100 ms | Suggestions take 3.7 ms (p95) with 1,000,000 commands in the history. Completing in a directory of 10,000 files takes 31 ms (p95) when the directory is read afresh, and 2.5 ms when it was read moments before, as while typing. |
-| PERF-05: 1,000,000 lines in ≤ 5 s, input within 100 ms | 1.59 s (AT-16). Meanwhile the page was busy for 19 ms at most, and a keystroke waited 0 ms in the session and on the main thread. ⌃C stops the flood in 1.4 ms (p95). |
-| PERF-06: ≤ 1 % dropped frames | Measured with real input (`--summarize`). |
-| PERF-07: ≤ 200 MB, plus ≤ 30 MB a tab | 108 MB with one tab and a full scrollback; 3.3 MB for each tab more. |
-| PERF-08: idle ≤ 1 % CPU; hidden windows draw nothing | 0.07 % CPU over 30 s with a blinking cursor, across the app and its WebKit processes. No frames are drawn while the window is hidden, though output streams. |
-| PERF-09: Find in 100,000 lines ≤ 300 ms | The first match, half way up, is found in 33 ms at 80 columns and 81 ms at 200 columns, after the find bar's 100 ms pause for typing. Counting every match takes 63 ms and 155 ms, a few milliseconds at a time, so output and typing never wait for it. |
+| PERF-01: first frame ≤ 300 ms | The window is on screen in the theme's colours at 267 ms (median of 10 launches; slowest 284 ms). The page paints the splash or the grid in it at 327 ms. |
+| PERF-02: prompt accepts input ≤ 1 s | 497 ms (median of 10; slowest 501 ms), with empty shell startup files. |
+| PERF-03: key to frame ≤ 20 ms p95 | Typed into zsh, a key's echo is drawn in 19 ms (p95 of 408 keys; median 13 ms), on a 60 Hz display. At the smart command line the key is drawn in 19 ms, and its highlighting in 19 ms to 20 ms (p95 of about 400 keys, over two runs). Highlighting a typed line takes 0.05 ms (p95) of that. |
+| PERF-04: suggestions ≤ 50 ms, completion menu ≤ 100 ms | Suggestions take 3.7 ms (p95) with 1,000,000 commands in the history. Completing in a directory of 10,000 files takes 31 ms (p95) when the directory is read afresh, and 2.5 ms when it was read moments before, as while typing. With real input, a suggestion was drawn 18 ms (p95) after the key, and the menu for a directory of 10,300 files 11 ms after Tab. |
+| PERF-05: 1,000,000 lines in ≤ 5 s, input within 100 ms | 1.64 s (AT-16). Meanwhile the page was busy for 18 ms at most, and a keystroke waited 0 ms in the session and on the main thread. ⌃C stops the flood in 1.4 ms (p95). |
+| PERF-06: ≤ 1 % dropped frames | With real input: 3 of 1,046 frames late while animating (0.29 %), 3 of 2,360 while output streamed (0.13 %), and none of 115 while scrolling. |
+| PERF-07: ≤ 200 MB, plus ≤ 30 MB a tab | 110 MB with one tab and a full scrollback; 2.4 MB for each tab more. |
+| PERF-08: idle ≤ 1 % CPU; hidden windows draw nothing | 0.03 % CPU over 30 s with a blinking cursor, across the app and its WebKit processes. No frames are drawn while the window is hidden, though output streams. |
+| PERF-09: Find in 100,000 lines ≤ 300 ms | The first match, half way up, is found in 33 ms at 80 columns and 81 ms at 200 columns, after the find bar's 100 ms pause for typing. Counting every match takes 63 ms and 155 ms, a few milliseconds at a time, so output and typing never wait for it. With real input, the match was drawn 170 ms after the last key, the pause included. |
 
 ## Dependencies
 

@@ -428,17 +428,12 @@ function onSessionEvent(tab, event) {
   }
 }
 
-// Each session sends its next frame once the page has drawn the last, so frames never queue up
-// here ahead of typing (PERF-05, PERF-06). Drawn means the next animation frame has come: what
-// the frame changed is painted with it.
+// Each session sends its next frame once the page has taken in the last, so frames never queue
+// up here ahead of typing (PERF-05, PERF-06). Said as soon as the frame is in the page, not once
+// it is painted: waiting for the paint held each echo of a key back a display refresh (PERF-03).
 function acknowledgeFrame(tab) {
-  if (tab.acknowledging) return;
-  tab.acknowledging = true;
-  requestAnimationFrame(() => {
-    tab.acknowledging = false;
-    tab.frameOwed = !tab.session;
-    if (tab.session && !tab.exited) invoke("session_frame_shown", { id: tab.session }).catch(() => {});
-  });
+  tab.frameOwed = !tab.session;
+  if (tab.session && !tab.exited) invoke("session_frame_shown", { id: tab.session }).catch(() => {});
 }
 
 // Only the active tab's session draws, and only while the window can be seen: hidden windows,
@@ -1090,10 +1085,15 @@ function editCommandLine(tab, change) {
   // Typing returns the view to the bottom (TERM-07).
   if (scroll.active) resetScroll();
   if (tab.view.offset > 0) invoke("session_scroll", { id: tab.session, delta: 0, toBottom: true });
-  showCommandLine(tab);
-  if (tab.commandLine.text !== before) {
-    requestSuggestion(tab);
+  // Asked before the line is drawn, so the answers have longest to come before the frame that
+  // shows the key, and come in that frame (PERF-03).
+  const changed = tab.commandLine.text !== before;
+  if (changed) {
     requestHighlight(tab);
+    requestSuggestion(tab);
+  }
+  showCommandLine(tab);
+  if (changed) {
     if (tab.completion) requestCompletion(tab, { filtering: true });
     if (tab.search) requestSearch(tab);
   }
