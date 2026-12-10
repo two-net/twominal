@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Twominal's app icon: the splash logo (src/index.html) on Apple's macOS icon grid. The body
+       fills the 824 px continuous-corner squircle at 100–924 with no shadow, as macOS draws its
+       own; the prompt and cursor are the splash's, scaled by 824/60. Colours are the Dark theme's
+       (src-tauri/src/settings/theme.rs). Generate the icons from it as the README says. -->
+  <defs>
+    <path id="body" d="M383.41 100 L640.59 100 C722.19 100 763 100 799.79 112.14 C854.88 134.01 889.99 169.12 911.86 224.21 C924 261 924 301.81 924 383.41 L924 640.59 C924 722.19 924 763 911.86 799.79 C889.99 854.88 854.88 889.99 799.79 911.86 C763 924 722.19 924 640.59 924 L383.41 924 C301.81 924 261 924 224.21 911.86 C169.12 889.99 134.01 854.88 112.14 799.79 C100 763 100 722.19 100 640.59 L100 383.41 C100 301.81 100 261 112.14 224.21 C134.01 169.12 169.12 134.01 224.21 112.14 C261 100 301.81 100 383.41 100 Z" />
+    <clipPath id="inside">
+      <use href="#body" />
+    </clipPath>
+    <linearGradient id="tile" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2a2e38" />
+      <stop offset="1" stop-color="#14161b" />
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16" />
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.04" />
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.07" />
+    </linearGradient>
+    <linearGradient id="prompt" x1="0" y1="361" x2="0" y2="663" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#c9cdd6" />
+      <stop offset="1" stop-color="#a3a8b5" />
+    </linearGradient>
+    <linearGradient id="cursor" x1="0" y1="333.5" x2="0" y2="690.6" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f4c463" />
+      <stop offset="1" stop-color="#e0a238" />
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="28" />
+    </filter>
+  </defs>
+
+  <use href="#body" fill="url(#tile)" />
+
+  <g clip-path="url(#inside)">
+    <!-- The cursor's light on the tile. -->
+    <rect x="539.5" y="333.5" width="164.8" height="357.1" rx="20.6" fill="#e8b04a" opacity="0.32" filter="url(#glow)" />
+    <!-- A hairline edge, for the splash tile's outline: twice as wide, half of it clipped away. -->
+    <use href="#body" fill="none" stroke="url(#edge)" stroke-width="10" />
+  </g>
+
+  <path d="M319.7 360.9 L470.8 512 L319.7 663.1" fill="none" stroke="url(#prompt)" stroke-width="68.7" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="539.5" y="333.5" width="164.8" height="357.1" rx="20.6" fill="url(#cursor)" />
+</svg>

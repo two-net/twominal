@@ -237,6 +237,17 @@ Gzipped manual pages are read with the system's `gzip` rather than a decompressi
 
 The default terminal font is [Cascadia Code](https://github.com/microsoft/cascadia-code) v2407.24 (FNT-02), in `src/fonts/`: the variable upright and italic faces from the release's `woff2/` folder, about 380 KB together. It is licensed under the SIL Open Font License 1.1 with the Reserved Font Name "Cascadia Code" (`src/fonts/CascadiaCode-LICENSE.txt`), so the files must ship exactly as released: subsetting or otherwise changing them would mean renaming the font.
 
+## App icon
+
+The app icon is the splash's logo, a prompt and a block cursor on a dark tile, in the Dark theme's colours. `src-tauri/icons/app-icon.svg` is its source: the logo of `src/index.html` scaled onto Apple's macOS icon grid, its body filling the 824 px squircle of a 1024 px canvas with no shadow of its own, so macOS 26 shows it as it is rather than inside a grey tile. Every file in `src-tauri/icons/` is made from it:
+
+```sh
+cd src-tauri && cargo tauri icon icons/app-icon.svg
+rm -r icons/android icons/ios icons/64x64.png    # made too, but not used
+```
+
+It is a plain `.icns`, without macOS 26's dark, tinted and clear variants: those need an Icon Composer `.icon` compiled by `actool`, which comes with Xcode, not with the command-line tools the build needs.
+
 ## Files
 
 | What | Where |
