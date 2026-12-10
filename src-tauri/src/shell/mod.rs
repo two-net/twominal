@@ -70,6 +70,8 @@ impl Scripts {
             let path = dir.join(name);
             if fs::read(&path).ok().as_deref() != Some(content.as_bytes()) {
                 platform::fs::write_private_atomic(&path, content.as_bytes())?;
+            } else {
+                platform::fs::keep_private(&path);
             }
         }
         for sub in ["", "zsh", "bash"] {

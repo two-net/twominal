@@ -14,7 +14,15 @@ import { CommandLine, indexAtCell, keyAction, nextBoundary } from "./command-lin
 import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
 import { CopyKeys } from "./copy-mode.js";
 import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
-import { chooseShellDialog, confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
+import {
+  chooseShellDialog,
+  confirmDialog,
+  openDialog,
+  openShortcutsSheet,
+  pasteQuestion,
+  runningMessage,
+} from "./dialogs.js";
+import { linkLabel, linkText } from "./link-label.js";
 import { FindBar } from "./find-bar.js";
 import { Guard, reporter } from "./guard.js";
 import {
@@ -514,6 +522,9 @@ function onSessionEvent(tab, event) {
       }
       break;
     }
+    case "confirmPaste":
+      confirmPaste(tab, event.text, event.lines);
+      break;
     case "failed":
       fail(tab, { failed: true });
       break;
@@ -1250,7 +1261,10 @@ function cancelComposition() {
 function flushInput() {
   const text = typedText();
   rest();
-  typeText(tabs.active, text);
+  // Return is a key, handled before it reaches the input, so a line break here was put in
+  // whole, as by a service: it goes the way a paste does, never run on its own (SEC-04).
+  if (/[\r\n]/.test(text)) pasteText(tabs.active, text);
+  else typeText(tabs.active, text);
 }
 
 /** Text typed in `tab`: to copy mode while it is on, into its command line while it edits, else to the shell. */
@@ -1303,6 +1317,17 @@ function pasteText(tab, text) {
     // Should the line fail, the paste goes to the shell after it, still bracketed (REL-04).
     if (!pasted) pasteToShell(tab, text);
   } else pasteToShell(tab, text);
+}
+
+/**
+ * Asks before a paste the session held back: its program never asked for bracketed paste, so
+ * each line would run as it arrived (SEC-04). Sent once the user says so.
+ */
+async function confirmPaste(tab, text, lines) {
+  const confirmed = await confirmDialog(confirmElement, pasteQuestion(lines));
+  if (confirmed && tab.session && !tab.exited && !tab.failed) {
+    invoke("session_paste", { id: tab.session, text, confirmed: true });
+  }
 }
 
 function pasteToShell(tab, text) {
@@ -2459,7 +2484,8 @@ function showCopyLink(tab) {
   }
   tab.view.setLink(status.link ?? null);
   const rect = tab.view.cursorElement.getBoundingClientRect();
-  showTooltip(status.target, { x: rect.left, y: rect.top });
+  showTarget(status.target, null, { x: rect.left, y: rect.top });
+  afterPaint(() => announcer.say(`Link: ${linkText(status.target)}`));
 }
 
 // Keys typed while focus is elsewhere in the window still reach the shell, and so does ⌘V.
@@ -2814,12 +2840,46 @@ function showLink(tab, link) {
     linkTarget.hidden = true;
     return;
   }
-  showTooltip(link.target);
+  showTarget(link.target, link.refused ?? (link.reveals ? "⌘-click shows it in the Finder" : null));
 }
 
-/** Shows `text` in the link bubble, beside `at`: the pointer, or copy mode's cursor. */
+/**
+ * Shows a link's real target in the bubble, beside `at`, and below it `note`: what opening it
+ * does, or why it doesn't open (SEC-06). Characters a reader couldn't see are named, and only
+ * the middle of a long target is left out.
+ */
+function showTarget(target, note, at = pointer) {
+  const label = document.createElement("div");
+  label.className = "link-label";
+  for (const part of linkLabel(target)) {
+    if (part.text !== undefined) {
+      label.append(part.text);
+      continue;
+    }
+    const mark = document.createElement("span");
+    mark.className = part.hidden ? "link-hidden" : "link-elided";
+    mark.textContent = part.hidden ?? "…";
+    label.append(mark);
+  }
+  const parts = [label];
+  if (note) {
+    const said = document.createElement("div");
+    said.className = "link-note";
+    said.textContent = note;
+    parts.push(said);
+  }
+  linkTarget.replaceChildren(...parts);
+  placeTooltip(at);
+}
+
+/** Shows `text`, such as why a link didn't open, in the link bubble. */
 function showTooltip(text, at = pointer) {
   linkTarget.textContent = text;
+  placeTooltip(at);
+}
+
+/** Puts the link bubble beside `at`: the pointer, or copy mode's cursor. */
+function placeTooltip(at) {
   linkTarget.hidden = false;
   const areaRect = area.getBoundingClientRect();
   const width = linkTarget.offsetWidth;
@@ -2850,7 +2910,14 @@ function openLinkAt(at) {
     hoverLink(at);
     return;
   }
-  invoke("open_external", { target: link.target, cwdFrom: tab.session }).catch((error) => showTooltip(String(error)));
+  // Its bubble says why it doesn't open.
+  if (link.refused) return;
+  // Only the target shown opens. One that changed since is shown instead.
+  invoke("session_open_link", { id: tab.session, row: at.row, col: at.col, shown: link.target })
+    .then((changed) => {
+      if (changed && metaDown && tab === tabs.active) showLink(tab, changed);
+    })
+    .catch((error) => showTooltip(String(error)));
 }
 
 function setWindowFocused(focused) {

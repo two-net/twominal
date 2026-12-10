@@ -125,6 +125,13 @@ pub fn run() {
                     windows::apply_appearance(app);
                 }
             });
+            // Secure Keyboard Entry (SEC-07), changed on the main thread, where it is held.
+            store.subscribe(|app, change| {
+                let on = change.after.secure_keyboard_entry;
+                if change.before.secure_keyboard_entry != on {
+                    let _ = app.run_on_main_thread(move || platform::secure_input::set(on));
+                }
+            });
             store.subscribe(|app, change| {
                 let (before, after) = (change.before, change.after);
                 if before.scrollback_lines != after.scrollback_lines
@@ -151,6 +158,9 @@ pub fn run() {
             });
             app.state::<SettingsStore>()
                 .set_os_appearance(app.handle(), os);
+            // Held only while Twominal is in front, which it follows from here (SEC-07).
+            platform::secure_input::set(app.state::<SettingsStore>().get().secure_keyboard_entry);
+            platform::secure_input::watch();
 
             // Reopen the windows of the last quit (TERM-18), or one new window (TERM-01), as soon
             // as they can be drawn; the rest of starting up waits (PERF-01).
@@ -220,7 +230,6 @@ pub fn run() {
             services::clipboard_read_text,
             services::clipboard_write_text,
             services::fonts_monospaced,
-            services::open_external,
             services::shells_list,
             services::report_failure,
             services::report_reveal,
@@ -263,6 +272,7 @@ pub fn run() {
             session::session_find_step,
             session::session_find_close,
             session::session_link_at,
+            session::session_open_link,
             session::session_busy_program,
             session::session_close,
             menu::menu_sync_tab,
@@ -298,6 +308,7 @@ pub fn run() {
             code: None, api, ..
         } => api.prevent_exit(),
         RunEvent::Exit => {
+            platform::secure_input::release();
             // Usually saved already, when the quit was allowed.
             windows::save_for_relaunch(app);
             // Commands still on their way to the history file are saved first (REL-03).

@@ -6,7 +6,6 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::platform;
-use crate::session::Sessions;
 use crate::settings::SettingsStore;
 
 /// Copies the user's selection as plain text.
@@ -31,22 +30,6 @@ pub fn clipboard_read_text() -> String {
 #[tauri::command]
 pub async fn fonts_monospaced() -> Vec<platform::fonts::Family> {
     platform::fonts::monospaced_families()
-}
-
-/// Opens a link or file path with its default app. Relative paths start in the working
-/// directory of session `cwd_from`, else the home directory. Callers show the target first and
-/// open it only on ⌘-click (SEC-06).
-#[tauri::command]
-pub async fn open_external(
-    sessions: State<'_, Sessions>,
-    target: String,
-    cwd_from: Option<u64>,
-) -> Result<(), String> {
-    let home = platform::home_dir();
-    let cwd = cwd_from
-        .and_then(|id| sessions.cwd(id))
-        .unwrap_or_else(|| home.clone());
-    platform::open::open(&target, &cwd, &home)
 }
 
 /// Plays the system alert sound for a bell, when the user turned bell sounds on (TERM-16).

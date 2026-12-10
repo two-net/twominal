@@ -178,6 +178,15 @@ impl PromptTracker {
         }
     }
 
+    /// A program reads a line the terminal doesn't echo, such as a password, while the shell
+    /// seemed to wait at its prompt: the line isn't the smart command line's after all (SEC-03).
+    /// The next prompt is.
+    pub fn hidden_input(&mut self) {
+        if matches!(self.state, State::Prompt | State::Native) {
+            self.state = State::Busy;
+        }
+    }
+
     /// The shell has waited for input a while without a marker: its integration did not load,
     /// e.g. because a startup file replaced it.
     pub fn give_up(&mut self) {
@@ -351,6 +360,23 @@ mod tests {
         assert_eq!(tracker.state(), State::Busy);
         tracker.marker(B, front);
         assert_eq!((tracker.state(), tracker.seq()), (State::Prompt, 2));
+    }
+
+    #[test]
+    fn a_line_read_without_echo_is_never_ours() {
+        // SEC-03: as a password prompt a hook runs at the prompt, or a background program.
+        let mut tracker = at_prompt();
+        tracker.hidden_input();
+        assert_eq!(tracker.state(), State::Busy);
+        tracker.marker(B, front);
+        assert_eq!(tracker.state(), State::Busy, "not until a new prompt");
+        prompt(&mut tracker, 0);
+        assert_eq!((tracker.state(), tracker.seq()), (State::Prompt, 2));
+
+        let mut tracker = at_prompt();
+        tracker.input(b"x", front);
+        tracker.hidden_input();
+        assert_eq!(tracker.state(), State::Busy);
     }
 
     #[test]

@@ -14,9 +14,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tauri::webview::NewWindowResponse;
 use tauri::window::Color;
 use tauri::{
-    AppHandle, Emitter, EventTarget, Manager, State, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, EventTarget, Manager, State, Url, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
@@ -232,6 +233,8 @@ fn open_labelled(
     let store = app.state::<SettingsStore>();
     let appearance = store.appearance();
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .on_navigation(navigation_guard(app))
+        .on_new_window(|_, _| NewWindowResponse::Deny)
         .initialization_script(appearance.init_script())
         .background_color(background(&appearance))
         .title(&app.package_info().name)
@@ -344,6 +347,8 @@ pub fn open_settings(app: &AppHandle, section: Option<&str>) -> tauri::Result<()
         serde_json::to_string(section.unwrap_or("general")).unwrap_or_default()
     );
     let window = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
+        .on_navigation(navigation_guard(app))
+        .on_new_window(|_, _| NewWindowResponse::Deny)
         .initialization_script(appearance.init_script())
         .initialization_script(&section)
         .background_color(background(&appearance))
@@ -781,9 +786,53 @@ pub fn app_quit(app: AppHandle, windows: State<'_, Windows>) {
     app.exit(0);
 }
 
+/// Keeps a window's page on the app's own pages, and so everything shown or typed in it on the
+/// Mac (SEC-01): nothing a page holds can send it somewhere else, nor open a window that would.
+fn navigation_guard(app: &AppHandle) -> impl Fn(&Url) -> bool + Send + 'static {
+    // `cargo tauri dev` may serve the pages from a server of its own.
+    let dev = app
+        .config()
+        .build
+        .dev_url
+        .clone()
+        .filter(|_| tauri::is_dev());
+    move |url| stays_in_app(url, dev.as_ref())
+}
+
+fn stays_in_app(url: &Url, dev: Option<&Url>) -> bool {
+    (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+        || dev.is_some_and(|dev| url.origin() == dev.origin())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_never_leave_the_app() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        assert!(stays_in_app(&url("tauri://localhost/index.html"), None));
+        assert!(stays_in_app(
+            &url("tauri://localhost/settings.html#text"),
+            None
+        ));
+        for elsewhere in [
+            "https://example.com/",
+            "http://localhost/",
+            "tauri://example.com/",
+            "file:///etc/passwd",
+            "about:blank",
+            "data:text/html,hi",
+        ] {
+            assert!(!stays_in_app(&url(elsewhere), None), "SEC-01: {elsewhere}");
+        }
+        let dev = url("http://localhost:1430/");
+        assert!(stays_in_app(
+            &url("http://localhost:1430/index.html"),
+            Some(&dev)
+        ));
+        assert!(!stays_in_app(&url("http://localhost:1431/"), Some(&dev)));
+    }
 
     #[test]
     fn the_splash_shows_once_and_only_in_its_window() {

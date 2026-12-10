@@ -78,6 +78,22 @@ If the smart command line fails, the shell's own line editor takes over for the 
 
 Crash reports are kept on this Mac only, and never sent anywhere (REL-05). They go in `~/Library/Logs/Twominal/`, which keeps the newest 20. Each holds what failed and where, with the app's and macOS's versions. It may hold text from the moment of the failure, such as a file name in an error message, but never the line you were typing. Reports are yours to read, delete or send. In a tab that failed, Show Report reveals the newest in the Finder, and Console.app lists them under Log Reports. Crashes in native code are reported by macOS itself, in `~/Library/Logs/DiagnosticReports/`.
 
+## Privacy and security
+
+Nothing you type, see or keep in Twominal leaves your Mac (SRS §5.4, SEC-01). It has no network code of its own: no updater, no analytics, and no crash reports sent anywhere. Its pages may talk to the app alone, as their content security policy says, and can neither leave the app's own pages nor open windows. Programs you run in it, such as `ssh`, use the network as they always do. `tests/js/privacy.test.js` keeps it so.
+
+The settings file, the history, the app state and the shell integration scripts, and their folders, can be read and written by you alone (SEC-02; see [Files](#files)). Twominal writes them so, and puts them right whenever it reads them: one an editor saved anew, or one opened up with `chmod`, is made private again, the settings file at once and the others at the next launch.
+
+While a program reads what you type without showing it, as `sudo`, `ssh` and `read -s` do for a password, the smart command line stays out of the way (SEC-03). Every key goes to the program, and nothing is suggested, coloured or kept (AT-10). Twominal knows it from the terminal's own settings, echo off while a whole line is read, so this holds even for a password asked for at the prompt, as by a shell hook or a program in the background.
+
+A paste never runs on its own (SEC-04). At the prompt, the smart command line takes it, every line, for you to look over before ↩. Elsewhere it goes to the program as a bracketed paste, which the program takes as text. A program that never asked for bracketed paste, such as macOS's own bash, would run each line as it arrived, so Twominal first asks about a paste with a line break in it: "Paste 3 lines?". Such a paste is text alone: control characters other than tab are left out, so it can't press a key that runs or edits the line. Text put in by a service, or dropped, goes the same way.
+
+Programs may write the clipboard, as Vim's `"+y` does, unless `advanced.allow-clipboard-writes` is off, and can never read it (SEC-05). Nothing a program sets comes back to it as if typed: Twominal never reports a window title, and its answers to a program's questions are codes, never the program's own text.
+
+With ⌘ held, the link under the pointer is underlined and its real target shown (SEC-06): for a link a program made (OSC 8), the address it leads to rather than its text. A character you couldn't see, such as one that reverses the text after it, is named in its place, as `U+202E`, and a long address loses only its middle, never its host. The bubble says when the link is shown in the Finder rather than opened, as an app or a program is, or why it doesn't open: only web, mail, FTP and file links open, never `javascript:` or `data:` ones. ⌘-click opens what was shown and nothing else; a link that changed since is shown instead. A plain click never opens anything. From the keyboard, `gx` in copy mode shows the target, which VoiceOver reads, and a second `gx` or ↩ opens it.
+
+Twominal ▸ Secure Keyboard Entry (`keyboard.secure-entry`, off by default) keeps other apps from watching the keys you type into Twominal (SEC-07). As in Terminal, it holds only while Twominal is in front, because apps that use your typing, such as text expanders and keyboard utilities, pause everywhere while it holds.
+
 ## Accessibility
 
 Twominal needs no setting up: on first launch it follows the Mac's light or dark appearance and Reduce Motion, draws ligatures in its bundled font, and the smart command line is on (SRS §5.3, USA-03).
@@ -133,7 +149,7 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `unicode-width` (tests only) | Checks that the smart command line's cell widths (`src/js/cell-width.js`) match the Terminal Core's, for every character. Already a dependency of `alacritty_terminal`. |
 | `libfuzzer-sys` (fuzzing only) | Runs the Terminal Core under libFuzzer (REL-01). A dependency only of the fuzz crate in `src-tauri/fuzz/`, which is a workspace of its own, so the app never builds it. |
 
-Gzipped manual pages are read with the system's `gzip` rather than a decompression crate. The keyboard layout, which Option-as-Meta needs, is read from the Carbon framework directly rather than through a crate.
+Gzipped manual pages are read with the system's `gzip` rather than a decompression crate. The keyboard layout, which Option-as-Meta needs, is read from the Carbon framework directly rather than through a crate, and Secure Keyboard Entry is turned on and off there too.
 
 ## Bundled font
 
@@ -148,7 +164,7 @@ The default terminal font is [Cascadia Code](https://github.com/microsoft/cascad
 | Shell integration scripts | `~/Library/Application Support/com.two.twominal/shell-integration/` |
 | Crash reports (`crash-…txt`, and `page-…txt` for failures the page caught) | `~/Library/Logs/Twominal/` |
 
-All are readable by their owner only. Commands from a private tab (⇧⌘N) are kept in none of them, and private tabs don't reopen after a relaunch.
+All are readable by their owner only, and kept so (see [Privacy and security](#privacy-and-security)). Commands from a private tab (⇧⌘N) are kept in none of them, and private tabs don't reopen after a relaunch.
 
 On first launch, Twominal offers to import `~/.zsh_history` (or the one in `$ZDOTDIR`) and `~/.bash_history` into its history. It only reads them.
 
@@ -202,6 +218,7 @@ find = ""
 | `vim.escape-keys` | `""` | Two keys that leave Insert mode when typed one after the other, such as `"jk"`, or `""` for none. |
 | `keyboard.left-option-key` | `"meta"` | `"meta"` sends ⌥ combinations to programs as Meta; `"character"` types the special characters ⌥ makes. |
 | `keyboard.right-option-key` | `"character"` | The same for the right Option key. |
+| `keyboard.secure-entry` | `false` | Secure Keyboard Entry: while Twominal is in front, other apps can't watch what you type in it. |
 | `keyboard.shortcuts` | `{}` | A table of menu shortcuts by action, such as `new-tab = "Cmd+Alt+T"`; `""` takes an action's shortcut away. The actions are listed below. |
 | `shell.path` | `""` | The shell new tabs run, as an absolute path, such as `"/bin/zsh"`; `""` for the account's login shell. |
 | `shell.when-exits` | `"close"` | `"close"` closes the tab, `"keep"` keeps it, showing how the shell ended. |
@@ -210,7 +227,7 @@ find = ""
 A shortcut is written as modifiers and a key joined by `+`, such as `Cmd+Shift+BracketLeft` or `Ctrl+Alt+F5`, with `Cmd`, `Ctrl`, `Alt` (or `Option`) and `Shift`. It needs ⌘, ⌃ or ⌥ unless it is a function key, and can't be a key another action, macOS's own menu items or the smart command line already use. The actions are:
 
 - Windows and tabs: `new-window`, `new-tab`, `new-private-tab`, `close-tab`, `close-window`, `show-prev-tab`, `show-next-tab`, `move-tab-to-new-window`, `merge-all-windows`, `prev-tab`, `next-tab`, `select-tab-1`, `select-tab-2`, `select-tab-3`, `select-tab-4`, `select-tab-5`, `select-tab-6`, `select-tab-7`, `select-tab-8`, `select-tab-9`, `move-tab-left`, `move-tab-right`, `always-show-tab-bar`, `settings`, `hide-settings-notice`, `keyboard-shortcuts`, `welcome-tour`
-- Application: `theme-system`, `theme-dark`, `theme-light`, `animations-system`, `animations-full`, `animations-reduced`, `animations-off`, `smooth-cursor`
+- Application: `secure-keyboard-entry`, `theme-system`, `theme-dark`, `theme-light`, `animations-system`, `animations-full`, `animations-reduced`, `animations-off`, `smooth-cursor`
 - Terminal: `copy`, `select-all`, `copy-mode`, `find`, `find-next`, `find-previous`, `zoom-in`, `zoom-out`, `zoom-reset`, `font-settings`, `scroll-to-top`, `scroll-to-bottom`, `page-up`, `page-down`, `line-up`, `line-down`
 - Smart command line: `undo`, `redo`, `smart-command-line`, `smart-command-line-tab`, `vim-mode`, `clear-history`, `abbreviations`
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createActionRouter, tabIndexFor } from "../../src/js/actions.js";
-import { runningMessage, sheetGroups, shellOptions } from "../../src/js/dialogs.js";
+import { pasteQuestion, runningMessage, sheetGroups, shellOptions } from "../../src/js/dialogs.js";
 import { fieldKeyAction, statusText } from "../../src/js/find-bar.js";
 import { clampFontSize, FONT_SIZE, zoomedFontSize } from "../../src/js/fonts.js";
 import { indicatorItems } from "../../src/js/indicators.js";
@@ -181,6 +181,16 @@ test("in the find field, return goes up to older output and shift-return down", 
   assert.equal(fieldKeyAction({ key: "Escape", shiftKey: false }), "close");
   assert.equal(fieldKeyAction({ key: "a", shiftKey: false }), null);
   assert.equal(fieldKeyAction({ key: "Enter", shiftKey: false, isComposing: true }), null);
+});
+
+test("a paste that would run line by line is asked about by its lines (SEC-04)", () => {
+  assert.deepEqual(pasteQuestion(3), {
+    title: "Paste 3 lines?",
+    message: "The program in this tab isn’t expecting a paste, so it will take each line as if you typed it and pressed Return.",
+    confirm: "Paste",
+  });
+  assert.equal(pasteQuestion(1).title, "Paste 1 line?");
+  assert.match(pasteQuestion(1).message, /take the line as if/);
 });
 
 test("confirmations name the running programs", () => {

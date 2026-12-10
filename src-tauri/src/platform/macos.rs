@@ -33,6 +33,18 @@ pub fn line_editing(fd: RawFd) -> bool {
     unsafe { libc::tcgetattr(fd, &mut termios) == 0 && termios.c_lflag & libc::ICANON == 0 }
 }
 
+/// Whether a program reads a line the terminal doesn't echo, such as a password (SEC-03): echo
+/// off with canonical mode on, as sudo, ssh and `read -s` leave it. Line editors at a prompt
+/// turn off echo too, but read key by key, with canonical mode off.
+pub fn hidden_input(fd: RawFd) -> bool {
+    let mut termios: libc::termios = unsafe { mem::zeroed() };
+    unsafe {
+        libc::tcgetattr(fd, &mut termios) == 0
+            && termios.c_lflag & libc::ICANON != 0
+            && termios.c_lflag & libc::ECHO == 0
+    }
+}
+
 /// The executable name of `pid`, or of another member of its process group when the group
 /// leader has already exited (e.g. the first command of a pipeline).
 pub fn process_name(pid: i32) -> Option<String> {
@@ -259,6 +271,44 @@ mod tests {
             libc::close(master);
         }
         assert!(!line_editing(-1), "a closed descriptor reads nothing");
+    }
+
+    #[test]
+    fn hidden_input_is_a_line_read_without_echo() {
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        let set = |off: libc::tcflag_t, on: libc::tcflag_t| {
+            let mut termios: libc::termios = unsafe { mem::zeroed() };
+            unsafe {
+                assert_eq!(libc::tcgetattr(slave, &mut termios), 0);
+                termios.c_lflag &= !off;
+                termios.c_lflag |= on;
+                assert_eq!(libc::tcsetattr(slave, libc::TCSANOW, &termios), 0);
+            }
+        };
+        assert!(!hidden_input(master), "a new terminal echoes");
+        // As sudo and ssh read a password (SEC-03).
+        set(libc::ECHO, libc::ICANON);
+        assert!(hidden_input(master));
+        // As a line editor waits at a prompt.
+        set(libc::ICANON, 0);
+        assert!(!hidden_input(master));
+        set(0, libc::ICANON | libc::ECHO);
+        assert!(!hidden_input(master));
+        unsafe {
+            libc::close(slave);
+            libc::close(master);
+        }
+        assert!(!hidden_input(-1));
     }
 
     #[test]

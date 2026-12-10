@@ -196,12 +196,37 @@ pub fn create_private_in_background(path: PathBuf, bytes: &'static [u8]) {
     }
 }
 
+/// Takes away whatever others may do with `path`, a file or directory that should be the user's
+/// alone (SEC-02): one an older version made, or the user, or an editor that saves a new file in
+/// place of the old. The owner keeps their own permissions, so a file made read-only stays so.
+/// Anything not there, or not the user's, is left as it is.
+pub fn keep_private(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else { return };
+    let mode = meta.permissions().mode();
+    // SAFETY: getuid has no failure.
+    if mode & 0o077 == 0 || meta.uid() != unsafe { libc::getuid() } {
+        return;
+    }
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700)) {
+        eprintln!("Couldn’t make {} private: {err}", path.display());
+    }
+}
+
 /// The app's own directory for temporary files in `temp`, `twominal-<pid>`, readable by the user
 /// only (SEC-02): for the command line ⌥E edits (SCL-63), and the programs bash runs at its
-/// prompt.
+/// prompt. One already there that is a link, or someone else's, is refused, so what is written
+/// in it can't end up where others read it.
 pub fn private_temp_dir(temp: &Path) -> io::Result<PathBuf> {
     let dir = temp.join(format!("twominal-{}", std::process::id()));
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let meta = fs::symlink_metadata(&dir)?;
+    // SAFETY: getuid has no failure.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} isn’t a folder of Twominal’s own.", dir.display()),
+        ));
+    }
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     Ok(dir)
 }
@@ -667,6 +692,37 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(names(&dir), ["settings.toml"], "no temporary file is left");
+    }
+
+    #[test]
+    fn files_others_could_read_are_made_private() {
+        let dir = temp_dir("loose");
+        let file = dir.join("settings.toml");
+        fs::write(&file, b"").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        keep_private(&file);
+        keep_private(&dir);
+        assert_eq!((mode(&file), mode(&dir)), (0o600, 0o700), "SEC-02");
+
+        // The owner's own permissions stay: a file made read-only stays read-only.
+        let read_only = dir.join("read-only");
+        fs::write(&read_only, b"").unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o444)).unwrap();
+        keep_private(&read_only);
+        assert_eq!(mode(&read_only), 0o400);
+        keep_private(&dir.join("missing"));
+    }
+
+    #[test]
+    fn a_temp_folder_that_is_a_link_is_refused() {
+        let temp = temp_dir("tmp");
+        let elsewhere = temp_dir("tmp-elsewhere");
+        let made = private_temp_dir(&temp).unwrap();
+        assert_eq!(mode(&made), 0o700);
+        fs::remove_dir(&made).unwrap();
+        symlink(&elsewhere, &made).unwrap();
+        assert!(private_temp_dir(&temp).is_err(), "SEC-02");
     }
 
     #[test]

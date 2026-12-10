@@ -59,6 +59,11 @@ pub struct StateStore {
 impl StateStore {
     /// Loads the state file. A missing or unreadable file means a first launch.
     pub fn load(path: PathBuf) -> Self {
+        // Its folder holds the history too, and both are the user's alone (SEC-02).
+        crate::platform::fs::keep_private(&path);
+        if let Some(dir) = path.parent() {
+            crate::platform::fs::keep_private(dir);
+        }
         let state = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -149,6 +154,13 @@ mod tests {
         StateStore::load(path.clone()).mark_tour_seen().unwrap();
         let mode =
             |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+
+        // One that others could read, from before or by hand, is private once loaded (SEC-02).
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+        StateStore::load(path.clone());
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
     }

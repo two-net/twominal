@@ -64,6 +64,7 @@ struct Items {
     themes: Vec<CheckMenuItem<Wry>>,
     animations: Vec<CheckMenuItem<Wry>>,
     smooth_cursor: CheckMenuItem<Wry>,
+    secure_keyboard_entry: CheckMenuItem<Wry>,
     smart_command_line: CheckMenuItem<Wry>,
     smart_command_line_tab: CheckMenuItem<Wry>,
     vim_mode: CheckMenuItem<Wry>,
@@ -140,6 +141,9 @@ impl Items {
             let _ = item.set_checked(settings.animations == animations);
         }
         let _ = self.smooth_cursor.set_checked(settings.smooth_cursor);
+        let _ = self
+            .secure_keyboard_entry
+            .set_checked(settings.secure_keyboard_entry);
         let _ = self
             .smart_command_line
             .set_checked(settings.smart_command_line);
@@ -315,6 +319,12 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         icon: app.default_window_icon().cloned(),
         ..Default::default()
     };
+    // As in Terminal, where it is most found (SEC-07).
+    let secure_keyboard_entry = check(
+        "secure-keyboard-entry",
+        keymap::find(&bindings, "secure-keyboard-entry").label,
+        settings.secure_keyboard_entry,
+    )?;
     // Item texts name the app explicitly so they read "Twominal" in dev builds too.
     let app_menu = SubmenuBuilder::new(app, &name)
         .item(&PredefinedMenuItem::about(
@@ -324,6 +334,8 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         )?)
         .separator()
         .item(&item("settings")?)
+        .separator()
+        .item(&secure_keyboard_entry)
         .separator()
         .item(&PredefinedMenuItem::services(app, None)?)
         .separator()
@@ -503,6 +515,7 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         themes,
         animations,
         smooth_cursor,
+        secure_keyboard_entry,
         smart_command_line,
         smart_command_line_tab,
         vim_mode,
@@ -697,6 +710,12 @@ fn activate(app: &AppHandle, id: &str) {
     if id == "smooth-cursor" {
         change(app, |settings| {
             settings.smooth_cursor = !settings.smooth_cursor
+        });
+        return;
+    }
+    if id == "secure-keyboard-entry" {
+        change(app, |settings| {
+            settings.secure_keyboard_entry = !settings.secure_keyboard_entry
         });
         return;
     }

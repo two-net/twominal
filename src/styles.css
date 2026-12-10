@@ -785,7 +785,8 @@ body.window-focused .cursor.blink {
   display: none;
 }
 
-/* The real target of the link under the pointer (SEC-06). */
+/* The real target of the link under the pointer (SEC-06): wrapped rather than cut off, so all
+   of it shows, and laid out left to right whatever its characters. */
 .link-target {
   position: absolute;
   z-index: 4;
@@ -798,10 +799,34 @@ body.window-focused .cursor.blink {
   box-shadow: 0 4px 14px var(--shadow);
   font-family: var(--mono-font);
   font-size: 11px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  direction: ltr;
+  unicode-bidi: isolate;
   pointer-events: none;
+}
+
+/* A character in the target a reader couldn't see, named by its code point, boxed as the
+   command line boxes one (SCL-24). */
+.link-hidden {
+  margin: 0 1px;
+  padding: 0 2px;
+  box-shadow: inset 0 0 0 1px var(--syntax-error);
+  border-radius: 2px;
+  color: var(--syntax-error);
+}
+
+/* Where the middle of a long target is left out. */
+.link-elided {
+  padding: 0 2px;
+  color: var(--suggestion);
+}
+
+/* What opening the link does, or why it doesn't open. */
+.link-note {
+  margin-top: 2px;
+  font-family: system-ui, sans-serif;
+  color: var(--suggestion);
 }
 
 .link-target[hidden] {

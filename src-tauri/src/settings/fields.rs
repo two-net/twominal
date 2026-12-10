@@ -370,6 +370,16 @@ pub static FIELDS: &[Field] = &[
         },
     },
     Field {
+        key: "keyboard.secure-entry",
+        label: "Secure Keyboard Entry",
+        help: "While Twominal is in front, other apps can’t watch what you type in it. Apps that use \
+               your typing, such as text expanders, pause meanwhile.",
+        kind: Kind::Bool {
+            get: |s| s.secure_keyboard_entry,
+            set: |s, v| s.secure_keyboard_entry = v,
+        },
+    },
+    Field {
         key: "keyboard.shortcuts",
         label: "Shortcuts",
         help: "Menu actions by id, such as new-tab = \"Cmd+Alt+T\". An empty one unbinds the action.",

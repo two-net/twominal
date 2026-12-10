@@ -64,15 +64,17 @@ pub fn reveal(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Decides what opening `target` should do, without doing it.
+/// Decides what opening `target`, a link already resolved, should do, without doing it. Any
+/// target with a scheme is a link, so one of a scheme it doesn't open, such as `javascript:` or
+/// `data:`, is refused rather than taken for a file name (SEC-06).
 pub fn classify(target: &str, cwd: &Path, home: &Path) -> Result<Action, String> {
     let target = target.trim();
-    if let Some(scheme) = url_scheme(target) {
+    if let Some(scheme) = uri_scheme(target) {
         let scheme = scheme.to_ascii_lowercase();
         if scheme == "file" {
             return classify_path(&file_url_path(target)?);
         }
-        if URL_SCHEMES.contains(&scheme.as_str()) {
+        if URL_SCHEMES.contains(&scheme.as_str()) && url_scheme(target).is_some() {
             return Ok(Action::Url(target.to_owned()));
         }
         return Err(format!("Twominal doesn’t open {scheme}: links."));
@@ -81,6 +83,23 @@ pub fn classify(target: &str, cwd: &Path, home: &Path) -> Result<Action, String>
         return Err("Nothing to open.".into());
     }
     classify_path(&cwd.join(expand_tilde(target, home)))
+}
+
+/// Whether `target` starts with a scheme, as a URI does: an explicit hyperlink without one is a
+/// path.
+pub fn has_scheme(target: &str) -> bool {
+    uri_scheme(target).is_some()
+}
+
+/// The scheme of any URI, `scheme:…`, as RFC 3986 spells one; a single letter is a drive.
+fn uri_scheme(target: &str) -> Option<&str> {
+    let (scheme, _) = target.split_once(':')?;
+    let valid = scheme.len() > 1
+        && scheme.chars().next()?.is_ascii_alphabetic()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid.then_some(scheme)
 }
 
 /// The scheme of `scheme://…` or `mailto:…`. Anything else, such as `src/main.rs:12`, is a path.
@@ -211,6 +230,12 @@ mod tests {
             "javascript://alert(1)",
             "x-apple.systempreferences://",
             "vscode://file/x",
+            // Whatever a file of the name in the directory, a scheme makes it a link (SEC-06).
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "tel:+15555550100",
+            "x-man-page:ls",
+            "http:example.com",
         ] {
             assert!(classify(url).unwrap_err().contains("doesn’t open"), "{url}");
         }
@@ -281,5 +306,7 @@ mod tests {
         assert_eq!(url_scheme("main.rs:12"), None);
         assert_eq!(url_scheme("C:/x"), None);
         assert_eq!(url_scheme("https://x"), Some("https"));
+        assert!(has_scheme("javascript:alert(1)") && has_scheme("file:/x"));
+        assert!(!has_scheme("/tmp/a:b") && !has_scheme("src/x.rs") && !has_scheme("C:/x"));
     }
 }

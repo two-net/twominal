@@ -48,6 +48,9 @@ pub struct Settings {
     /// What each Option key does (TERM-12). Default: left Meta, right Character (Q-02).
     pub left_option_key: OptionKey,
     pub right_option_key: OptionKey,
+    /// Secure Keyboard Entry: other apps can't observe what is typed into Twominal while it is
+    /// in front (SEC-07).
+    pub secure_keyboard_entry: bool,
     /// Close the tab when its shell exits, or keep it showing the exit status (TERM-14).
     pub when_shell_exits: ShellExit,
     /// Flash the terminal on a bell (TERM-16).
@@ -99,6 +102,7 @@ impl Default for Settings {
             keymap: BTreeMap::new(),
             left_option_key: OptionKey::Meta,
             right_option_key: OptionKey::Character,
+            secure_keyboard_entry: false,
             when_shell_exits: ShellExit::Close,
             visual_bell: true,
             bell_sound: false,
@@ -436,6 +440,7 @@ impl SettingsStore {
     /// comment that says what it is. A value that isn't valid keeps its default, and so does
     /// every value when the file can't be read at all: the app always starts (SET-03).
     pub fn load(path: PathBuf) -> Self {
+        keep_private(&path);
         let mut problems = Vec::new();
         let (settings, bytes) = match fs::read(&path) {
             Ok(bytes) => match parse_bytes(&bytes) {
@@ -603,6 +608,9 @@ impl SettingsStore {
         let Some(path) = &self.path else {
             return Reread::Same;
         };
+        // Saved anew by an editor, or opened up by hand, the file is made private again; the
+        // change of mode brings one more reread, which finds nothing to do.
+        keep_private(path);
         let mut file = self.file.lock().unwrap();
         let read = || match fs::read(path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -895,6 +903,14 @@ async fn choose(window: &WebviewWindow, what: Choose) -> Result<Option<PathBuf>,
     Ok(rx.recv().await.flatten())
 }
 
+/// The settings file and its folder are the user's alone, however they came to be (SEC-02).
+fn keep_private(path: &Path) {
+    platform::fs::keep_private(path);
+    if let Some(dir) = path.parent() {
+        platform::fs::keep_private(dir);
+    }
+}
+
 /// Saves a copy of the settings file where the user chooses (SET-06). Whether it was saved.
 #[tauri::command]
 pub async fn settings_export(
@@ -1099,6 +1115,9 @@ mod tests {
         assert_eq!(settings["vimStartMode"], "insert");
         assert_eq!(settings["vimClipboard"], "system");
         assert_eq!(settings["vimEscapeKeys"], "");
+        // Programs may write the clipboard, and never read it (SEC-05).
+        assert_eq!(settings["allowClipboardWrites"], true);
+        assert_eq!(settings["secureKeyboardEntry"], false);
         let font = &settings["font"];
         assert_eq!(font["family"], "Cascadia Code");
         assert_eq!(font["size"], 13);
@@ -1245,6 +1264,33 @@ mod tests {
         assert_eq!(mode(&path), 0o600, "SEC-02");
         assert_eq!(mode(path.parent().unwrap()), 0o700);
         assert!(matches!(store.reread(), Reread::Same));
+    }
+
+    #[test]
+    fn a_settings_file_others_could_read_is_made_private_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("loose");
+        let dir = path.parent().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let open_up = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        fs::write(&path, "[general]\nshow-splash = false\n").unwrap();
+        open_up(&path, 0o644);
+        open_up(dir, 0o755);
+        let store = SettingsStore::load(path.clone());
+        assert_eq!((mode(&path), mode(dir)), (0o600, 0o700), "SEC-02");
+
+        // An editor that saves by writing a new file leaves it as its own default makes it.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "[general]\nshow-splash = true\n").unwrap();
+        open_up(&path, 0o644);
+        assert!(matches!(store.reread(), Reread::Changed { .. }));
+        assert_eq!(mode(&path), 0o600);
+        // So does a change of mode alone.
+        open_up(&path, 0o664);
+        assert!(matches!(store.reread(), Reread::Same));
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]

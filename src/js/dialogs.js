@@ -77,6 +77,21 @@ export function runningMessage(programs, action) {
 }
 
 /**
+ * Asks before `lines` pasted lines go to a program that would take each as typed, and run it,
+ * because it never asked for bracketed paste (SEC-04).
+ *
+ * @param {number} lines
+ */
+export function pasteQuestion(lines) {
+  const one = lines === 1;
+  return {
+    title: one ? "Paste 1 line?" : `Paste ${lines} lines?`,
+    message: `The program in this tab isn’t expecting a paste, so it will take ${one ? "the line" : "each line"} as if you typed it and pressed Return.`,
+    confirm: "Paste",
+  };
+}
+
+/**
  * Asks the user to confirm. Resolves true for the confirm button; Esc and Cancel resolve false.
  *
  * @param {HTMLDialogElement} dialog

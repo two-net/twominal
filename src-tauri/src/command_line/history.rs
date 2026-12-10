@@ -484,6 +484,9 @@ impl Store {
     /// The history saved in the file, oldest first. A missing file is an empty history; a
     /// file that can't be read is one too, which is left alone.
     fn load(&mut self, capacity: usize) -> Vec<Entry> {
+        // However the file came to be, it is the user's alone (SEC-02).
+        platform::fs::keep_private(&self.path);
+        platform::fs::keep_private(&self.lock);
         match platform::fs::read_stamped(&self.path) {
             Ok((bytes, stamp)) => {
                 self.stamp = Some(stamp);
@@ -690,6 +693,12 @@ mod tests {
         // A space in front keeps a command out (SCL-45); a repeat moves to the end (SCL-43);
         // the oldest go past the capacity.
         assert_eq!(commands(&history), ["ls", "git status", "cd /"]);
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "SEC-02");
+        // A history file others could read, from before or by hand, is private once loaded.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let reopened = open(file.clone(), 3);
+        assert!(reopened.flush(WAIT));
         let mode = fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "SEC-02");
 

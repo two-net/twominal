@@ -132,6 +132,7 @@ const ACTIONS: &[Action] = &[
     custom("animations-off", "Animations: Off", APP, None),
     custom("smooth-cursor", "Smooth Cursor Motion", APP, None),
     custom("settings", "Settings…", APP, Some("CmdOrCtrl+Comma")),
+    custom("secure-keyboard-entry", "Secure Keyboard Entry", APP, None),
     custom("keyboard-shortcuts", "Keyboard Shortcuts", TABS, Some("CmdOrCtrl+Slash")),
     custom("welcome-tour", "Welcome Tour", TABS, None),
     // Copy and Select All act on the terminal's own selection, which the webview cannot see.

@@ -15,6 +15,7 @@ pub mod paths;
 pub mod process;
 pub mod reports;
 pub mod screen;
+pub mod secure_input;
 mod shell;
 pub mod window;
 
@@ -55,8 +56,8 @@ pub fn wait_readable(fd: std::os::fd::RawFd, limit: std::time::Duration) -> bool
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    beep, foreground_pgid, install_quit_guard, line_editing, locale_identifier, process_cwd,
-    process_group, process_name, process_started, shell_pid,
+    beep, foreground_pgid, hidden_input, install_quit_guard, line_editing, locale_identifier,
+    process_cwd, process_group, process_name, process_started, shell_pid,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -69,6 +70,10 @@ mod fallback {
     }
 
     pub fn line_editing(_fd: RawFd) -> bool {
+        false
+    }
+
+    pub fn hidden_input(_fd: RawFd) -> bool {
         false
     }
 
@@ -104,6 +109,6 @@ mod fallback {
 }
 #[cfg(not(target_os = "macos"))]
 pub use fallback::{
-    beep, foreground_pgid, install_quit_guard, line_editing, locale_identifier, process_cwd,
-    process_group, process_name, process_started, shell_pid,
+    beep, foreground_pgid, hidden_input, install_quit_guard, line_editing, locale_identifier,
+    process_cwd, process_group, process_name, process_started, shell_pid,
 };

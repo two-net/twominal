@@ -139,6 +139,12 @@ pub enum SessionEvent {
         state: LineState,
         seq: u32,
     },
+    /// A paste of `lines` lines waits for the user's word: the program would run each line as it
+    /// arrived, having never asked for bracketed paste (SEC-04).
+    ConfirmPaste {
+        text: String,
+        lines: usize,
+    },
 }
 
 /// What the smart command line asks of the shell waiting at its prompt.
@@ -253,7 +259,12 @@ enum WorkerMsg {
     Input(Vec<u8>),
     /// Bytes for the program that are not typing, such as mouse reports: the view stays put.
     Report(Vec<u8>),
-    Paste(String),
+    /// Text the user pasted, `confirmed` once they said a paste that would run line by line
+    /// may go (SEC-04).
+    Paste {
+        text: String,
+        confirmed: bool,
+    },
     Resize(WindowSize),
     /// A scroll on the user's behalf, numbered by the page when it wants to see it applied.
     Scroll(Scroll, Option<u32>),
@@ -854,11 +865,17 @@ struct FoundLink {
     span: Option<Span>,
 }
 
-/// A link the user can ⌘-click: what opens, and the cells to underline.
+/// A link the user can ⌘-click: what opens, the cells to underline, and what opening it does,
+/// decided before it is shown so what is shown is what opens (SEC-06).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Link {
     pub target: String,
     pub span: Option<Span>,
+    /// It is shown in the Finder rather than opened: an app, or a program that would run.
+    pub reveals: bool,
+    /// Why it doesn't open, when it doesn't.
+    pub refused: Option<String>,
 }
 
 /// All sessions of the app, keyed by an id that is never reused.
@@ -1739,12 +1756,20 @@ impl Worker {
                 self.write(bytes);
             }
             WorkerMsg::Report(bytes) => self.input(bytes),
-            WorkerMsg::Paste(text) => {
+            WorkerMsg::Paste { text, confirmed } => {
                 let bracketed = self
                     .term
                     .screen()
                     .mode()
                     .contains(TermMode::BRACKETED_PASTE);
+                // A program that never asked for bracketed paste takes each line as it comes,
+                // and runs it: the user says so first (SEC-04). Decided here, by the mode at
+                // the moment of writing.
+                if !bracketed && !confirmed && text.contains(['\n', '\r']) {
+                    let lines = pasted_lines(&text);
+                    self.outlet.send(SessionEvent::ConfirmPaste { text, lines });
+                    return;
+                }
                 let bytes = paste_bytes(&text, bracketed);
                 self.typed(&bytes);
                 self.write(bytes);
@@ -2124,6 +2149,7 @@ impl Worker {
         let Some(adapter) = self.adapter else {
             return Err("The shell runs without integration.".into());
         };
+        self.check_hidden_input();
         if self.tracker.state() != LineState::Prompt || self.tracker.seq() != seq {
             return Err("The shell isn’t waiting at that prompt.".into());
         }
@@ -2312,30 +2338,25 @@ impl Worker {
                     (self.clipboard)(text);
                 }
             }
-            // `gx` shows what the link opens first (SEC-06). Whether a path exists is looked up
-            // with a deadline, so a slow file system can't hold up the terminal.
+            // `gx` shows what the link opens first (SEC-06).
             Outcome::Found { found, explicit } => {
                 let link = FoundLink {
                     explicit,
                     text: found.text.clone(),
                     span: None,
                 };
-                let cwd = self.current_dir();
-                let home = self.home.clone();
-                let checked = platform::fs::with_deadline(DIRECTORY_TIMEOUT, move || {
-                    let link = resolve_link(link, cwd.clone()).ok_or(None)?;
-                    let cwd = cwd.unwrap_or_else(|| home.clone());
-                    match platform::open::classify(&link.target, &cwd, &home) {
-                        Ok(_) => Ok(link.target),
-                        Err(err) => Err(Some(err)),
-                    }
-                })
-                .unwrap_or(Err(None));
+                let checked = check_link(link, self.current_dir(), self.home.clone());
                 let Some(copy) = &mut self.copy else { return };
                 match checked {
-                    Ok(target) => copy.show_link(target, &found),
-                    Err(Some(err)) => copy.set_message(err),
-                    Err(None) => copy.set_message(format!("Nothing to open at {}", found.text)),
+                    Some(Link {
+                        target,
+                        refused: None,
+                        ..
+                    }) => copy.show_link(target, &found),
+                    Some(Link {
+                        refused: Some(err), ..
+                    }) => copy.set_message(err),
+                    None => copy.set_message(format!("Nothing to open at {}", found.text)),
                 }
             }
             Outcome::Open(target) => {
@@ -2505,6 +2526,8 @@ impl Worker {
 
     /// Tells the tab where the shell stands, after the frame that shows it.
     fn publish_line(&mut self) {
+        // A password prompt prints before it reads, so a frame comes before its first key.
+        self.check_hidden_input();
         let line = (self.tracker.state(), self.tracker.seq());
         if self.published_line != Some(line) {
             self.published_line = Some(line);
@@ -2515,12 +2538,26 @@ impl Worker {
         }
     }
 
+    /// A program reads a line the terminal doesn't echo, such as a password, while the shell
+    /// seemed to wait at its prompt: a hook of the shell's asks for it, or a program in the
+    /// background. Whatever the markers said, the line isn't the smart command line's, so
+    /// nothing typed into it is suggested, highlighted, run or stored (SEC-03).
+    fn check_hidden_input(&mut self) {
+        if matches!(self.tracker.state(), LineState::Prompt | LineState::Native)
+            && platform::hidden_input(self.master.as_raw_fd())
+        {
+            self.tracker.hidden_input();
+            self.dirty = true;
+        }
+    }
+
     fn poll_if_due(&mut self) {
         let now = Instant::now();
         if now < self.next_poll || self.exited.load(Ordering::Relaxed) {
             return;
         }
         self.next_poll = now + IDLE_POLL;
+        self.check_hidden_input();
 
         let pgid = platform::foreground_pgid(self.master.as_raw_fd());
         // A program in front means the prompt is gone, whatever the markers said (SCL-02).
@@ -2579,8 +2616,17 @@ impl Worker {
     }
 }
 
+/// The lines of pasted `text`, the last one counted only when something is on it.
+fn pasted_lines(text: &str) -> usize {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.lines().count()
+}
+
 /// Encodes pasted text. Line endings become CR like typed Returns. In bracketed paste mode, ESC
-/// and C1 CSI are removed so the text cannot end the paste early and run as commands.
+/// and C1 CSI are removed so the text cannot end the paste early and run as commands. Without it,
+/// a paste is text alone: other control characters than tab are dropped, so it can't press a key
+/// that runs or edits the line, such as bash's ⌃O, even when a program put it on the clipboard
+/// (SEC-04, SEC-05). Its line endings are confirmed before it is sent.
 fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let text = text.replace("\r\n", "\r").replace('\n', "\r");
     if bracketed {
@@ -2590,6 +2636,10 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
             .collect();
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
+        let text: String = text
+            .chars()
+            .filter(|&c| matches!(c, '\t' | '\r') || !c.is_control())
+            .collect();
         text.into_bytes()
     }
 }
@@ -2606,11 +2656,20 @@ fn window_size(cols: u16, rows: u16, cell_width: f64, cell_height: f64) -> Windo
     }
 }
 
-/// Decides what a found link opens. Explicit hyperlinks and URLs open as they are; a path must
-/// exist, relative to the session's directory, and opens by its absolute path.
+/// Decides what a found link opens. URLs open as they are, explicit hyperlinks with a scheme
+/// too. A path opens by its absolute path, relative to the session's directory as it is now,
+/// when the link is shown, so a change of directory before the click can't change what opens;
+/// a path in text must exist to be a link.
 fn resolve_link(found: FoundLink, cwd: Option<PathBuf>) -> Option<Link> {
-    let target = if found.explicit {
+    let target = if found.explicit && platform::open::has_scheme(&found.text) {
         found.text
+    } else if found.explicit {
+        let home = platform::home_dir();
+        let path = platform::paths::expand_tilde(&found.text, &home);
+        cwd.unwrap_or(home)
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
     } else {
         match links::classify(&found.text)? {
             Target::Url(url) => url,
@@ -2628,7 +2687,25 @@ fn resolve_link(found: FoundLink, cwd: Option<PathBuf>) -> Option<Link> {
     Some(Link {
         target,
         span: found.span,
+        reveals: false,
+        refused: None,
     })
+}
+
+/// Resolves a found link and decides what opening it does, before it is shown (SEC-06): for
+/// ⌘-hover, ⌘-click and `gx` alike. Files are looked up with a deadline, so a slow file system
+/// can't hold up the terminal; past it, there is no link.
+fn check_link(found: FoundLink, cwd: Option<PathBuf>, home: PathBuf) -> Option<Link> {
+    platform::fs::with_deadline(DIRECTORY_TIMEOUT, move || {
+        let mut link = resolve_link(found, cwd.clone())?;
+        let cwd = cwd.unwrap_or_else(|| home.clone());
+        match platform::open::classify(&link.target, &cwd, &home) {
+            Ok(action) => link.reveals = matches!(action, platform::open::Action::Reveal(_)),
+            Err(err) => link.refused = Some(err),
+        }
+        Some(link)
+    })
+    .flatten()
 }
 
 #[tauri::command]
@@ -2733,9 +2810,17 @@ pub fn session_report(
     sessions.send(id, WorkerMsg::Report(bytes))
 }
 
+/// Pastes `text`. One the program would run line by line comes back as `confirmPaste` to be
+/// asked about, and is sent once `confirmed` (SEC-04).
 #[tauri::command]
-pub fn session_paste(sessions: State<'_, Sessions>, id: u64, text: String) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::Paste(text))
+pub fn session_paste(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    text: String,
+    confirmed: Option<bool>,
+) -> Result<(), String> {
+    let confirmed = confirmed.unwrap_or(false);
+    sessions.send(id, WorkerMsg::Paste { text, confirmed })
 }
 
 #[tauri::command]
@@ -2894,7 +2979,8 @@ pub fn session_find_close(sessions: State<'_, Sessions>, id: u64) -> Result<(), 
     sessions.send(id, WorkerMsg::FindClose)
 }
 
-/// The link or existing file path at a viewport cell, for ⌘-hover and ⌘-click (TERM-11).
+/// The link or existing file path at a viewport cell, for ⌘-hover (TERM-11), with what opening
+/// it would do (SEC-06).
 #[tauri::command]
 pub async fn session_link_at(
     sessions: State<'_, Sessions>,
@@ -2906,7 +2992,53 @@ pub async fn session_link_at(
     let Some(found) = answer(id, asked).await? else {
         return Ok(None);
     };
-    Ok(resolve_link(found, sessions.cwd(id)))
+    Ok(check_link(found, sessions.cwd(id), platform::home_dir()))
+}
+
+/// Opens the link at a viewport cell on ⌘-click, if it is the one shown there: `shown` is the
+/// target its bubble shows (SEC-06). A link that changed since, as the screen or the directory
+/// did, isn't opened; it comes back to be shown instead.
+#[tauri::command]
+pub async fn session_open_link(
+    sessions: State<'_, Sessions>,
+    id: u64,
+    row: usize,
+    col: usize,
+    shown: String,
+) -> Result<Option<Link>, String> {
+    let asked = sessions.ask(id, |reply| WorkerMsg::LinkAt { row, col, reply })?;
+    let gone = || "The link is no longer there.".to_owned();
+    let found = answer(id, asked).await?.ok_or_else(gone)?;
+    let home = platform::home_dir();
+    let cwd = sessions.cwd(id);
+    let link = check_link(found, cwd.clone(), home.clone()).ok_or_else(gone)?;
+    match click(link, &shown)? {
+        Click::Show(link) => Ok(Some(*link)),
+        Click::Open(target) => {
+            platform::open::open(&target, &cwd.unwrap_or_else(|| home.clone()), &home)?;
+            Ok(None)
+        }
+    }
+}
+
+/// What a ⌘-click does.
+#[derive(Debug, PartialEq, Eq)]
+enum Click {
+    Open(String),
+    /// The link there isn't the one shown: it is shown instead.
+    Show(Box<Link>),
+}
+
+/// What a ⌘-click on `link` does, its bubble having shown `shown` (SEC-06): it opens only the
+/// target shown, and only one that opens.
+fn click(link: Link, shown: &str) -> Result<Click, String> {
+    if link.target != shown {
+        return Ok(Click::Show(Box::new(link)));
+    }
+    match link.refused {
+        Some(refused) => Err(refused),
+        None => Ok(Click::Open(link.target)),
+    }
 }
 
 /// The program running in the session, if any, so closing it can ask first (TERM-13).
@@ -3115,7 +3247,8 @@ mod tests {
                 SessionEvent::Title(_)
                 | SessionEvent::Bell
                 | SessionEvent::Ready
-                | SessionEvent::CommandLine { .. } => {}
+                | SessionEvent::CommandLine { .. }
+                | SessionEvent::ConfirmPaste { .. } => {}
             }
         }
     }
@@ -3631,7 +3764,10 @@ mod tests {
                         text.extend(row.1.into_iter().map(|run| run.1));
                     }
                 }
-                SessionEvent::Title(_) | SessionEvent::Bell | SessionEvent::CommandLine { .. } => {}
+                SessionEvent::Title(_)
+                | SessionEvent::Bell
+                | SessionEvent::CommandLine { .. }
+                | SessionEvent::ConfirmPaste { .. } => {}
             }
         }
     }
@@ -3830,6 +3966,98 @@ mod tests {
         }
     }
 
+    /// Pastes into a program that reads the terminal raw, having asked for bracketed paste if
+    /// `bracketed`: the events that came of each paste, and what the program read, Returns as `R`
+    /// and ESC as `E`.
+    fn pasted(bracketed: bool, pastes: &[(&str, bool)]) -> (Vec<SessionEvent>, String) {
+        let sessions = Sessions::default();
+        let mode = if bracketed { r"\033[?2004h" } else { "" };
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                &format!(
+                    "stty raw -echo min 0 time 10; printf '{mode}ready'; sleep 0.5; \
+                     dd bs=1000 count=1 2>/dev/null | tr '\\r\\033' 'RE'"
+                ),
+            ],
+        );
+        let text = |frame: &Frame| -> String {
+            frame
+                .lines
+                .iter()
+                .flat_map(|row| row.1.iter().map(|run| run.1.as_str()))
+                .collect()
+        };
+        frame_where(&rx, |frame| text(frame).contains("ready"));
+        let mut events = Vec::new();
+        for &(paste, confirmed) in pastes {
+            sessions
+                .send(
+                    1,
+                    WorkerMsg::Paste {
+                        text: paste.into(),
+                        confirmed,
+                    },
+                )
+                .unwrap();
+            // An event comes back at once, if any does.
+            while let Ok(event) = rx.recv_timeout(Duration::from_millis(100)) {
+                if matches!(event, SessionEvent::ConfirmPaste { .. }) {
+                    events.push(event);
+                }
+            }
+        }
+        (events, collect_until_exit(&rx).0)
+    }
+
+    #[test]
+    fn a_paste_that_would_run_line_by_line_is_confirmed_first() {
+        // SEC-04: unasked, nothing of it goes; one line, or one confirmed, goes as it is.
+        let (asked, read) = pasted(
+            false,
+            &[
+                ("one\r\ntwo\n", false),
+                ("x\x0fy", false),
+                ("three\nfour", true),
+            ],
+        );
+        assert!(
+            matches!(&asked[..], [SessionEvent::ConfirmPaste { text, lines: 2 }] if text == "one\r\ntwo\n"),
+            "{asked:?}"
+        );
+        assert!(read.contains("xythreeRfour"), "{read:?}");
+        assert!(!read.contains("one"), "{read:?}");
+
+        // A program that asked for bracketed paste gets every line at once, unrun.
+        let (asked, read) = pasted(true, &[("a\nb", false)]);
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(read.contains("E[200~aRbE[201~"), "{read:?}");
+    }
+
+    #[test]
+    fn pasted_lines_are_counted_as_the_user_sees_them() {
+        assert_eq!(pasted_lines("ls\n"), 1);
+        assert_eq!(pasted_lines("a\r\nb"), 2);
+        assert_eq!(pasted_lines("a\rb\r"), 2);
+        assert_eq!(pasted_lines("a\n\nb\n"), 3);
+    }
+
+    #[test]
+    fn programs_never_get_their_own_text_back_as_input() {
+        // SEC-05: titles, an answerback and the text of a request never come back, where the
+        // shell would read them as typed. What is asked is answered by a code, not echoed.
+        let text = replies_to(
+            r"printf '\033]0;rm -rf a\007\033]2;rm -rf b\007\033[20t\033[21t\005\033P$qrm -rf c\033\\\033P+qrm -rf d\033\\\033[5n'",
+            |_| {},
+        );
+        assert!(!text.contains("rm -rf"), "{text:?}");
+        // The line as last drawn: one drawn while the replies were still arriving shows some.
+        let replies = text.rsplit("ready").next().unwrap_or_default().trim();
+        assert_eq!(replies, r"EP0$rE\EP0+rE\E[0n", "{text:?}");
+    }
+
     /// Runs `script` with the terminal raw, then shows what came back to it, ESC as `E` and BEL
     /// as `G`. `before_reading` runs once the script has printed `ready`.
     fn replies_to(script: &str, before_reading: impl FnOnce(&Sessions)) -> String {
@@ -3989,6 +4217,11 @@ mod tests {
     #[test]
     fn paste_is_bracketed_and_cannot_escape() {
         assert_eq!(paste_bytes("a\nb", false), b"a\rb");
+        // Unbracketed, a paste is text alone: no key in it runs or edits the line (SEC-04).
+        assert_eq!(
+            paste_bytes("ls\x0f\x03\x1b[A\x7f\u{9b}2~\tdé\r\n", false),
+            "ls[A2~\tdé\r".as_bytes()
+        );
         assert_eq!(
             paste_bytes("x\x1b[201~rm -rf ~\n", true),
             b"\x1b[200~x[201~rm -rf ~\r\x1b[201~"
@@ -4369,6 +4602,83 @@ mod tests {
             self.until("copy mode to end", |s| s.copy.is_none());
             self.exit();
         }
+    }
+
+    /// AT-10, with a program that reads as sudo reads a password, its terminal not echoing, in
+    /// place of sudo itself, which would ask for the user's real password, and `sudo -k` forget
+    /// it: what is typed goes to the program alone, never to the smart command line to suggest
+    /// from, highlight or keep (SEC-03).
+    fn types_unseen(mut shell: ShellSession) {
+        let seq = shell.prompt_after(0);
+        let command = r#"stty -echo; read -r x; stty echo; printf '%s\n' "$x" > got"#;
+        shell
+            .act(LineAction::Run {
+                text: command.into(),
+            })
+            .unwrap();
+        shell.until("busy", |s| s.line.0 == LineState::Busy);
+        shell.wait(Duration::from_millis(300));
+        assert_eq!(shell.line.0, LineState::Busy);
+        assert!(shell.act(LineAction::Key { key: "h".into() }).is_err());
+        shell.type_keys(b"hunter2\r");
+        shell.prompt_after(seq);
+        assert_eq!(shell.read("got"), "hunter2\n");
+        let ran: Vec<String> = shell.ran.try_iter().map(|(text, _)| text).collect();
+        assert_eq!(ran, [command], "the history has the command alone");
+        assert!(!shell.read("history").contains("hunter2"));
+        assert!(!shell.text().contains("hunter2"), "{}", shell.text());
+        shell.exit();
+    }
+
+    #[test]
+    fn at_10_zsh_keeps_nothing_typed_unseen() {
+        types_unseen(ShellSession::start(
+            "/bin/zsh",
+            "zsh-unseen",
+            &[(".zshrc", ZSHRC)],
+            true,
+        ));
+    }
+
+    #[test]
+    fn at_10_bash_keeps_nothing_typed_unseen() {
+        let files = [(".bash_profile", BASH_PROFILE), ("history", "earlier\n")];
+        types_unseen(ShellSession::start(
+            "/bin/bash",
+            "bash-unseen",
+            &files,
+            true,
+        ));
+    }
+
+    #[test]
+    fn a_line_read_unseen_at_the_prompt_is_not_the_command_lines() {
+        // SEC-03: a program outside the shell's session asks for a password on its terminal
+        // while zsh waits at its prompt, as pinentry-tty may for gpg-agent. The prompt is no
+        // longer the smart command line's.
+        let mut zsh = ShellSession::start("/bin/zsh", "zsh-hidden", &[(".zshrc", ZSHRC)], true);
+        zsh.prompt_after(0);
+        zsh.run(
+            r#"perl -MPOSIX -e 'fork and exit; setsid; select undef, undef, undef, 0.3;
+               open my $tty, "+<", $ARGV[0] or die; my $t = POSIX::Termios->new;
+               $t->getattr(fileno $tty); $t->setlflag(($t->getlflag & ~ECHO) | ICANON);
+               $t->setattr(fileno $tty, TCSANOW); sleep 1' $TTY"#,
+        );
+        let seq = zsh.line.1;
+        zsh.until("busy", |s| s.line.0 == LineState::Busy);
+        assert!(zsh
+            .act_at(
+                seq,
+                LineAction::Run {
+                    text: "echo ran > ran".into()
+                }
+            )
+            .is_err());
+        // What is typed goes to whoever reads the terminal; then zsh has a new prompt.
+        zsh.type_keys(b"stty sane\r");
+        zsh.prompt_after(seq);
+        assert_eq!(zsh.read("ran"), "");
+        zsh.exit();
     }
 
     #[test]
@@ -4879,8 +5189,64 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         assert_eq!(
             target("x-custom:thing", true).as_deref(),
             Some("x-custom:thing"),
-            "explicit links show their real target; opening decides"
+            "explicit links show their real target"
         );
+        // An explicit link to a path is absolute once shown, so a change of directory before
+        // the click can't change what opens.
+        assert_eq!(
+            target("src/main.rs", true),
+            Some(dir.join("src/main.rs").to_string_lossy().into_owned())
+        );
+
+        // What opening does is known before the link is shown (SEC-06).
+        let checked = |text: &str, explicit| {
+            check_link(found(text, explicit), Some(dir.clone()), dir.clone()).unwrap()
+        };
+        let link = checked("https://example.com/", true);
+        assert_eq!((link.reveals, link.refused), (false, None));
+        for refused in ["javascript:alert(1)", "data:text/html,hi", "x-custom:thing"] {
+            let link = checked(refused, true);
+            assert_eq!(link.target, refused);
+            assert!(
+                link.refused
+                    .as_deref()
+                    .is_some_and(|why| why.contains("doesn’t open")),
+                "{link:?}"
+            );
+        }
+        // Even with a file of the name there.
+        std::fs::write(dir.join("javascript:alert(1)"), b"").unwrap();
+        assert!(checked("javascript:alert(1)", true).refused.is_some());
+        let link = checked("src/gone.rs", true);
+        assert!(link
+            .refused
+            .is_some_and(|why| why.contains("doesn’t exist")));
+        std::fs::write(dir.join("run"), b"").unwrap();
+        std::fs::set_permissions(
+            dir.join("run"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(
+            checked("run", false).reveals,
+            "a program is shown, never run"
+        );
+
+        // A click opens only what was shown: a link that changed since is shown instead.
+        let link = checked("src/main.rs", true);
+        let shown = link.target.clone();
+        assert_eq!(click(link.clone(), &shown), Ok(Click::Open(shown.clone())));
+        let moved = check_link(
+            found("src/main.rs", true),
+            Some(dir.join("src")),
+            dir.clone(),
+        );
+        assert_eq!(
+            click(moved.clone().unwrap(), &shown),
+            Ok(Click::Show(Box::new(moved.unwrap())))
+        );
+        let refused = checked("javascript:alert(1)", true);
+        assert!(click(refused, "javascript:alert(1)").is_err());
     }
 
     /// Arguments that make `yes` print lines of 80 characters.
