@@ -44,6 +44,8 @@ const PATHS_TIMEOUT: Duration = Duration::from_millis(20);
 const COMPLETION_TIMEOUT: Duration = Duration::from_millis(20);
 /// The most commands one history search sends to the page.
 const MAX_SEARCH: usize = 2_000;
+/// How long importing waits for the imported commands to be saved.
+const IMPORT_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The whole command to suggest for `text` typed at the session's prompt, or `None`.
 #[tauri::command]
@@ -150,7 +152,10 @@ pub fn command_line_expand(
         sessions.adapter(session),
         sessions.shell_names(session).as_deref(),
     );
-    expansion(&text, end, &syntax, &abbreviations)
+    // On the main thread, where a panic would end the app: a bug here expands nothing (REL-04).
+    std::panic::catch_unwind(|| expansion(&text, end, &syntax, &abbreviations))
+        .ok()
+        .flatten()
 }
 
 fn expansion(
@@ -188,12 +193,15 @@ pub enum Entered {
 /// Offsets count UTF-16 code units; one that no longer marks the end of a word is passed over.
 ///
 /// The page holds back the keys typed after ↩ until this answers, then sends them on, so they
-/// stay in order after the command.
+/// stay in order after the command. The line is read on a thread of its own: a bug in reading
+/// it fails this, and the page hands the line to the shell's own line editor instead (REL-04).
+/// The command is for prompt `seq` only.
 #[tauri::command]
 pub async fn command_line_run(
     sessions: State<'_, Sessions>,
     settings: State<'_, SettingsStore>,
     session: u64,
+    seq: u32,
     text: String,
     expand: Vec<usize>,
 ) -> Result<Entered, String> {
@@ -202,25 +210,34 @@ pub async fn command_line_run(
         sessions.adapter(session),
         sessions.shell_names(session).as_deref(),
     );
-    let text = if abbreviations.is_empty() || expand.is_empty() {
-        text
-    } else {
-        expanded(&text, &expand, &syntax, &abbreviations)
-    };
-    if words::incomplete(&text, &syntax) {
-        return Ok(Entered::Newline);
-    }
     let cwd = sessions.cwd(session);
-    let text = tauri::async_runtime::spawn_blocking(move || {
+    let entered = tauri::async_runtime::spawn_blocking(move || {
+        let text = if abbreviations.is_empty() || expand.is_empty() {
+            text
+        } else {
+            expanded(&text, &expand, &syntax, &abbreviations)
+        };
+        if words::incomplete(&text, &syntax) {
+            return None;
+        }
         let is_dir = |path: PathBuf| {
             with_deadline(CD_TIMEOUT, move || path_kind(&path))
                 .is_some_and(|kind| matches!(kind, Some((Kind::Dir, _))))
         };
-        with_cd(text, &syntax, cwd.as_deref(), &platform::home_dir(), is_dir)
+        Some(with_cd(
+            text,
+            &syntax,
+            cwd.as_deref(),
+            &platform::home_dir(),
+            is_dir,
+        ))
     })
     .await
     .map_err(|err| err.to_string())?;
-    sessions.command_line(session, LineAction::Run { text })?;
+    let Some(text) = entered else {
+        return Ok(Entered::Newline);
+    };
+    sessions.command_line(session, seq, LineAction::Run { text })?;
     Ok(Entered::Ran)
 }
 
@@ -389,7 +406,15 @@ pub async fn history_import(
     let commands: Vec<(String, u64)> = files.into_iter().flat_map(|file| file.commands).collect();
     let count = commands.len();
     history.import(commands);
-    state.mark_import_offered().map_err(|err| err.to_string())?;
+    // The offer is answered once the commands are saved: should the app end first, it is made
+    // again, and importing twice keeps each command once.
+    let history = history.inner().clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || history.flush(IMPORT_SAVE_TIMEOUT))
+        .await
+        .unwrap_or(false);
+    if saved {
+        state.mark_import_offered().map_err(|err| err.to_string())?;
+    }
     Ok(count)
 }
 
@@ -542,7 +567,7 @@ mod tests {
         history.record("cat kept.txt", Some(dir.clone()));
         history.record("cat gone", Some(dir.clone()));
         history.record("for x in a b\ndo echo $x\ndone", Some(dir.clone()));
-        history.flush();
+        assert!(history.flush(std::time::Duration::from_secs(10)));
         fs::remove_dir(dir.join("gone")).unwrap();
 
         // AT-05: the rest of the command from the history.
@@ -571,7 +596,7 @@ mod tests {
         history.record("echo 😀 main", Some(dir.join("src")));
         history.record("ls", Some(PathBuf::from("/tmp")));
         history.record("make", None);
-        history.flush();
+        assert!(history.flush(std::time::Duration::from_secs(10)));
         let found = search_history(&history, "main", 10, &dir);
         assert_eq!(found.total, 1);
         let item = &found.items[0];
@@ -710,7 +735,7 @@ mod tests {
         let path = dir.join("history.jsonl");
         fs::write(&path, text).unwrap();
         let history = History::open(path, size, Box::new(|| ()));
-        history.flush();
+        assert!(history.flush(std::time::Duration::from_secs(10)));
         history
     }
 

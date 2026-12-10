@@ -23,7 +23,7 @@ node --test tests/js/*.test.js
 
 The JavaScript tests use Node's built-in test runner with no packages. They live outside `src/` because everything in `src/` ships inside the app.
 
-The performance tests are left out of `cargo test`; see [Performance](#performance).
+The performance tests are left out of `cargo test`, as is fuzzing for longer than a few seconds; see [Performance](#performance) and [Reliability](#reliability).
 
 ## Performance
 
@@ -52,6 +52,32 @@ Results on an Apple M2 Pro running macOS 27.2.0, release build:
 | PERF-08: idle ≤ 1 % CPU; hidden windows draw nothing | 0.03 % CPU over 30 s with a blinking cursor, across the app and its WebKit processes. No frames are drawn while the window is hidden, though output streams. |
 | PERF-09: Find in 100,000 lines ≤ 300 ms | The first match, half way up, is found in 33 ms at 80 columns and 81 ms at 200 columns, after the find bar's 100 ms pause for typing. Counting every match takes 63 ms and 155 ms, a few milliseconds at a time, so output and typing never wait for it. With real input, the match was drawn 170 ms after the last key, the pause included. |
 
+## Reliability
+
+No program output can crash or hang Twominal, and the Terminal Core is fuzz-tested (SRS §5.2, REL-01):
+
+```sh
+cd src-tauri && cargo test -- --ignored fuzz_    # random output for 60 s
+cd src-tauri && cargo +nightly fuzz run -s none output -- -dict=fuzz/output.dict
+```
+
+Both drive `src-tauri/src/fuzz.rs`. Output goes through the session's own filters into the terminal, and between reads the fuzzer acts on the result as the user might: resizing, drawing, selecting and copying, looking for links, copy mode, Find and scrolling. `cargo test` runs 2,000 fixed cases of it. The first command fuzzes for `TWOMINAL_FUZZ_SECONDS` (60 by default); a failure names its seed, and `TWOMINAL_FUZZ_SEED=<seed>` runs that case alone. The second uses libFuzzer through the crate in `src-tauri/fuzz/`, and needs nightly Rust and `cargo install cargo-fuzz`. It runs with `-s none` because AddressSanitizer can't link Tauri on macOS; the code it fuzzes is safe Rust, so it looks for panics, overflows (checked in its builds) and hangs.
+
+alacritty_terminal 0.26 can leave the grid in states its own code then steps out of; `src-tauri/src/term_core/repair.rs` lists them, and Twominal repairs each before reading the grid. Output that would flood the app is kept within bounds:
+
+- An OSC sequence that never ends is dropped past a limit: 16 MiB for the clipboard, 4 KiB for a title, 64 KiB otherwise.
+- A cell keeps at most 16 combining marks.
+- A bell reaches the window at most every 100 ms, and a title every 50 ms.
+- Replies to a program that never reads them stop at 1 MiB unread. What you type always goes.
+
+Each tab's session runs on threads of its own. A bug in one ends that session alone: its tab says so, with Restart and Show Report, and the other tabs carry on (REL-02).
+
+The history is written whole or not at all: to a new file, flushed to disk, then renamed over the old one. Several Twominal processes can share it. Each saves under a lock, `history.jsonl.lock`, first taking in what another saved since, so no process's commands are lost (REL-03). A history file that can't be read is never written over.
+
+If the smart command line fails, the shell's own line editor takes over for the rest of that prompt. It gets the line as it stood, and the key you pressed. The next prompt starts afresh (REL-04).
+
+Crash reports are kept on this Mac only, and never sent anywhere (REL-05). They go in `~/Library/Logs/Twominal/`, which keeps the newest 20. Each holds what failed and where, with the app's and macOS's versions. It may hold text from the moment of the failure, such as a file name in an error message, but never the line you were typing. Reports are yours to read, delete or send. In a tab that failed, Show Report reveals the newest in the Finder, and Console.app lists them under Log Reports. Crashes in native code are reported by macOS itself, in `~/Library/Logs/DiagnosticReports/`.
+
 ## Dependencies
 
 Each dependency is kept on purpose (SRS ARC-07):
@@ -68,6 +94,7 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts and which real bold and italic faces each has. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
 | `unicode-width` (tests only) | Checks that the smart command line's cell widths (`src/js/cell-width.js`) match the Terminal Core's, for every character. Already a dependency of `alacritty_terminal`. |
+| `libfuzzer-sys` (fuzzing only) | Runs the Terminal Core under libFuzzer (REL-01). A dependency only of the fuzz crate in `src-tauri/fuzz/`, which is a workspace of its own, so the app never builds it. |
 
 Gzipped manual pages are read with the system's `gzip` rather than a decompression crate. The keyboard layout, which Option-as-Meta needs, is read from the Carbon framework directly rather than through a crate.
 
@@ -80,8 +107,9 @@ The default terminal font is [Cascadia Code](https://github.com/microsoft/cascad
 | What | Where |
 |---|---|
 | Settings file (`settings.toml`) | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/` |
-| History (`history.jsonl`) and app state | `~/Library/Application Support/com.two.twominal/` |
+| History (`history.jsonl`, and `history.jsonl.lock`, which saves take turns on) and app state | `~/Library/Application Support/com.two.twominal/` |
 | Shell integration scripts | `~/Library/Application Support/com.two.twominal/shell-integration/` |
+| Crash reports (`crash-…txt`, and `page-…txt` for failures the page caught) | `~/Library/Logs/Twominal/` |
 
 All are readable by their owner only. Commands from a private tab (⇧⌘N) are kept in none of them, and private tabs don't reopen after a relaunch.
 

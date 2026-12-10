@@ -13,6 +13,7 @@ pub mod manpages;
 pub mod open;
 pub mod paths;
 pub mod process;
+pub mod reports;
 mod shell;
 
 pub use shell::{

@@ -238,6 +238,14 @@ export class CommandLine {
     this.cursor = this.text.length;
   }
 
+  /**
+   * The text before the cursor and after it as they now stand, kept to give the shell's own line
+   * editor should a step of the smart command line fail partway (REL-04).
+   */
+  snapshot() {
+    return { before: this.before, after: this.after };
+  }
+
   /** The text before the cursor, and after it. */
   get before() {
     return this.text.slice(0, this.cursor);

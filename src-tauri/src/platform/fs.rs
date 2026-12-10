@@ -2,11 +2,12 @@
 //! the settings file for edits (SET-02), and directory reads for completion and path highlighting
 //! that never block typing (SCL-09).
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,25 +15,154 @@ use serde::Serialize;
 
 /// Replaces `path` with `bytes` atomically. The file is readable by the owner only, and so is
 /// its directory when this creates it (SEC-02). A crash leaves the old file or the new one,
-/// never a mix (REL-03).
+/// never a mix, and so do writers replacing the same file at once, in this process or another:
+/// each writes a temporary file of its own (REL-03).
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    if let Some(dir) = dir {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut file = OpenOptions::new()
+    sweep_temp_files(path);
+    let tmp = temp_path(path);
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    // The rename lasts through a power cut once the directory is on disk too.
+    if let Some(dir) = dir.and_then(|dir| File::open(dir).ok()) {
+        // SAFETY: `dir` is an open descriptor for the duration of the call.
+        unsafe { libc::fsync(dir.as_raw_fd()) };
+    }
+    Ok(())
+}
+
+/// A temporary file beside `path` that no other writer uses: `<name>.<pid>.<n>.tmp`.
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Removes the temporary files for `path` that processes which have since gone left behind, as
+/// when one was killed while writing.
+fn sweep_temp_files(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid) = file_name
+            .to_str()
+            .and_then(|other| other.strip_prefix(name)?.strip_prefix('.'))
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(pid, n)| n.parse::<u64>().ok().and(pid.parse::<i32>().ok()))
+        else {
+            continue;
+        };
+        if pid != std::process::id() as i32 && !process_exists(pid) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn process_exists(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks whether the process exists.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// What a file was when it was read or written: its device, inode, size and modification time.
+/// Each atomic replacement makes a new inode, so another one shows as a different stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
+}
+
+/// The stamp of the file at `path` now, or `None` if there is none.
+pub fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(Stamp::of(&meta))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The contents of the file at `path`, with the stamp of the very file they were read from.
+pub fn read_stamped(path: &Path) -> io::Result<(Vec<u8>, Stamp)> {
+    let mut file = File::open(path)?;
+    let stamp = Stamp::of(&file.metadata()?);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, stamp))
+}
+
+/// An exclusive lock on a file, shared with other processes, released when dropped or when the
+/// process ends however it ends.
+pub struct FileLock(#[allow(dead_code)] File);
+
+/// Takes the lock on `path`, a file only the owner can read, created if need be, waiting up to
+/// `timeout` for another holder to let it go. `None` where the file system has no locks, as
+/// some network ones don't.
+pub fn lock_file(path: &Path, timeout: Duration) -> io::Result<Option<FileLock>> {
+    let file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .mode(0o600)
-        .open(&tmp)?;
-    // `mode` only applies when the file is created; a leftover from a crash keeps its own.
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
+        .open(path)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: `file` is an open descriptor for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(FileLock(file)));
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EWOULDBLOCK) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Some(libc::EWOULDBLOCK) => return Err(io::ErrorKind::TimedOut.into()),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP) => return Ok(None),
+            Some(libc::EINTR) => {}
+            _ => return Err(err),
+        }
+    }
 }
 
 /// Writes `bytes` to `path` in the background, unless a file is there by then: the file is the
@@ -113,21 +243,32 @@ impl Deadlines {
         if self.stuck.load(Ordering::SeqCst) >= self.max_stuck {
             return None;
         }
+        /// Marks the work done when the thread ends, even by a panic, which ends it as surely
+        /// (REL-02): a thread that is gone is no longer stuck.
+        struct Finished(Arc<AtomicU8>, &'static Deadlines);
+        impl Drop for Finished {
+            fn drop(&mut self) {
+                if self.0.swap(DONE, Ordering::SeqCst) == ABANDONED {
+                    self.1.stuck.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+
         let (tx, rx) = mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(RUNNING));
-        let worker_state = state.clone();
+        let finished = Finished(state.clone(), self);
         std::thread::Builder::new()
             .name("fs-deadline".into())
             .spawn(move || {
+                let _finished = finished;
                 let _ = tx.send(work());
-                if worker_state.swap(DONE, Ordering::SeqCst) == ABANDONED {
-                    self.stuck.fetch_sub(1, Ordering::SeqCst);
-                }
             })
             .ok()?;
         match rx.recv_timeout(timeout) {
             Ok(value) => Some(value),
-            Err(_) => {
+            // The work panicked.
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Counted first, so the thread finishing meanwhile never takes away more than
                 // was added.
                 self.stuck.fetch_add(1, Ordering::SeqCst);
@@ -507,6 +648,15 @@ mod tests {
         assert!(listings.get(&dirs[0].join("missing"), 10).is_err());
     }
 
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn private_files_are_owner_only_and_replaced_whole() {
         let dir = temp_dir("private").join("nested");
@@ -516,18 +666,100 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&dir), 0o700);
-        assert!(!dir.join("settings.toml.tmp").exists());
+        assert_eq!(names(&dir), ["settings.toml"], "no temporary file is left");
     }
 
     #[test]
-    fn leftover_temp_files_do_not_leak_their_mode() {
+    fn temp_files_of_processes_that_have_gone_are_swept() {
         let dir = temp_dir("leftover");
         let path = dir.join("history");
-        let tmp = dir.join("history.tmp");
-        fs::write(&tmp, b"stale").unwrap();
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        // A process that has ended, whose number is free.
+        let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone_pid = gone.id();
+        gone.wait().unwrap();
+        let stale = dir.join(format!("history.{gone_pid}.3.tmp"));
+        fs::write(&stale, b"stale").unwrap();
+        // One of a process that runs, which may yet rename it, stays.
+        let running = dir.join("history.1.0.tmp");
+        fs::write(&running, b"busy").unwrap();
         write_private_atomic(&path, b"fresh").unwrap();
         assert_eq!(mode(&path), 0o600);
+        assert!(!stale.exists());
+        assert!(running.exists());
+        assert_eq!(names(&dir), ["history", "history.1.0.tmp"]);
+    }
+
+    #[test]
+    fn writers_at_once_leave_one_whole_version() {
+        let dir = temp_dir("racing");
+        let path = dir.join("history.jsonl");
+        // Large enough that a write takes several system calls.
+        let version = |writer: usize, n: usize| -> Vec<u8> {
+            let line = format!("writer {writer} save {n}\n");
+            line.repeat(20_000 / line.len()).into_bytes()
+        };
+        write_private_atomic(&path, &version(9, 0)).unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, done) = (path.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !done.load(Ordering::SeqCst) {
+                    let bytes = fs::read(&path).unwrap();
+                    let first = bytes.split(|&b| b == b'\n').next().unwrap().to_vec();
+                    let mut line = first.clone();
+                    line.push(b'\n');
+                    assert_eq!(bytes, line.repeat(bytes.len() / line.len()), "a mix");
+                    assert!(!first.is_empty());
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        let writers: Vec<_> = (0..6)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for n in 0..30 {
+                        write_private_atomic(&path, &version(writer, n)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(reader.join().unwrap() > 0);
+        assert_eq!(names(&dir), ["history.jsonl"]);
+    }
+
+    #[test]
+    fn a_file_lock_is_exclusive_and_goes_with_its_holder() {
+        let dir = temp_dir("lock");
+        let path = dir.join("history.jsonl.lock");
+        let held = lock_file(&path, Duration::from_secs(1)).unwrap().unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let err = lock_file(&path, Duration::from_millis(30)).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(held);
+        assert!(lock_file(&path, Duration::from_millis(30))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn stamps_tell_another_version_of_a_file() {
+        let dir = temp_dir("stamp");
+        let path = dir.join("history.jsonl");
+        assert_eq!(stamp(&path).unwrap(), None);
+        write_private_atomic(&path, b"one\n").unwrap();
+        let (bytes, read) = read_stamped(&path).unwrap();
+        assert_eq!(bytes, b"one\n");
+        assert_eq!(stamp(&path).unwrap(), Some(read));
+        // The same size, written again: a new file all the same.
+        write_private_atomic(&path, b"two\n").unwrap();
+        assert_ne!(stamp(&path).unwrap(), Some(read));
     }
 
     #[test]
@@ -617,6 +849,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(LIMITED.run(Duration::from_secs(5), || 2), Some(2));
+    }
+
+    #[test]
+    fn work_that_panics_fails_without_counting_as_stuck() {
+        static LIMITED: Deadlines = Deadlines::new(1);
+        for _ in 0..3 {
+            let failed = LIMITED.run(Duration::from_secs(5), || -> u8 { panic!("a bug") });
+            assert_eq!(failed, None);
+        }
+        assert_eq!(LIMITED.run(Duration::from_secs(5), || 3), Some(3));
     }
 
     #[test]

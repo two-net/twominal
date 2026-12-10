@@ -778,3 +778,14 @@ test("steps since a checkpoint squash into one that undo takes back at once", ()
   line.redo();
   assert.equal(line.text, "one three");
 });
+
+test("a snapshot keeps the line as it was, split at the cursor, whatever happens to it after", () => {
+  const line = new CommandLine("echo hello", 5);
+  const kept = line.snapshot();
+  // A step that changes the line, then fails partway.
+  line.insert("broken ");
+  line.edit("end");
+  assert.deepEqual(kept, { before: "echo ", after: "hello" });
+  assert.deepEqual(new CommandLine("", 0).snapshot(), { before: "", after: "" });
+  assert.deepEqual(new CommandLine("é🎉x", 3).snapshot(), { before: "é🎉", after: "x" });
+});

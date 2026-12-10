@@ -16,6 +16,7 @@ import { CopyKeys } from "./copy-mode.js";
 import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
 import { chooseShellDialog, confirmDialog, openDialog, openShortcutsSheet, runningMessage } from "./dialogs.js";
 import { FindBar } from "./find-bar.js";
+import { Guard, reporter } from "./guard.js";
 import {
   BUNDLED_FONT,
   clampFontSize,
@@ -39,7 +40,15 @@ import { perf, startRecording } from "./perf.js";
 import { ScrollTracker } from "./scroll.js";
 import { Splash, splashKey } from "./splash.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
-import { MODE, TerminalView, exitMessage, failureReason, fitGrid, measureCell } from "./terminal-view.js";
+import {
+  MODE,
+  TerminalView,
+  exitMessage,
+  failureReason,
+  failureTitle,
+  fitGrid,
+  measureCell,
+} from "./terminal-view.js";
 import { Vim } from "./vim.js";
 
 const scriptStart = performance.now();
@@ -227,6 +236,9 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
     // ↩ waiting to hear whether the command ran or goes on to a new line (SCL-61), with the
     // input that came meanwhile, held to act on after.
     entering: null,
+    // Counts what went to the shell, so a step of the smart command line that fails after
+    // sending something isn't sent again (REL-04).
+    sends: 0,
     // What to do once a program run at the prompt, such as the editor, gives the line back.
     resumed: null,
     // Where the shell starts, kept for Retry.
@@ -245,12 +257,19 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
   return tab;
 }
 
+/**
+ * How long starting a shell may take before the tab says so, with Retry: a session that never
+ * answers must not leave its tab starting for ever (REL-02).
+ */
+const SPAWN_TIMEOUT_MS = 10_000;
+
 /** Starts a shell for `tab`. Its events count only while this is the tab's latest start. */
 async function startSession(tab) {
   const attempt = ++tab.attempt;
   const current = () => tabs.get(tab.id) === tab && tab.attempt === attempt;
   tab.ready = false;
   tab.failed = false;
+  tab.exited = false;
   tab.line = { state: "starting", seq: 0 };
   tab.commandLine.clear();
   showCommandLine(tab);
@@ -261,21 +280,30 @@ async function startSession(tab) {
     if (current() && !tab.failed) onSessionEvent(tab, event);
   };
   const asked = grid;
+  const spawning = invoke("session_spawn", {
+    onEvent: channel,
+    cols: grid.cols,
+    rows: grid.rows,
+    cellWidth: cell.width,
+    cellHeight: cell.height,
+    cwd: tab.where.cwd,
+    cwdFrom: tab.where.cwdFrom,
+    private: tab.private,
+  });
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject("Twominal took too long to start the shell."), SPAWN_TIMEOUT_MS);
+  });
   let id;
   try {
-    id = await invoke("session_spawn", {
-      onEvent: channel,
-      cols: grid.cols,
-      rows: grid.rows,
-      cellWidth: cell.width,
-      cellHeight: cell.height,
-      cwd: tab.where.cwd,
-      cwdFrom: tab.where.cwdFrom,
-      private: tab.private,
-    });
+    id = await Promise.race([spawning, late]);
   } catch (error) {
+    // A session that starts after all, too late, is closed.
+    spawning.then((id) => invoke("session_close", { id }), () => {});
     if (current()) fail(tab, { error });
     return;
+  } finally {
+    clearTimeout(timer);
   }
   // Closed meanwhile, or its shell already ended (`exited` can come before this reply).
   if (!current() || tab.failed) {
@@ -313,20 +341,29 @@ function sendPending(tab) {
  * Shows why the shell didn't start, with Retry and Choose Another Shell (SPL-09). `cause` is
  * the error from starting it, or the status it exited with before it was ready. What the user
  * typed meanwhile is kept for the next start; what they type at the error view is not.
+ *
+ * Or, for `{failed: true}`, that the session stopped on a problem of Twominal's own, with
+ * Restart and Show Report: other tabs go on (REL-02), and a report was kept (REL-05).
  */
 function fail(tab, cause) {
   const detail = "code" in cause ? tab.view.lastLines(5).join("\n") : "";
   if (tab.session) invoke("session_close", { id: tab.session });
   tab.session = null;
   tab.failed = true;
-  tab.view.showFailure({
-    reason: failureReason(cause),
-    detail,
-    actions: [
-      { label: "Retry", run: () => retry(tab) },
-      { label: "Choose Another Shell…", run: () => chooseShell(tab) },
-    ],
-  });
+  closeCompletion(tab);
+  closeSearch(tab);
+  closeInfo(tab);
+  showCommandLine(tab);
+  const actions = cause.failed
+    ? [
+        { label: "Restart", run: () => retry(tab) },
+        { label: "Show Report", run: () => invoke("report_reveal").catch((error) => console.warn(error)) },
+      ]
+    : [
+        { label: "Retry", run: () => retry(tab) },
+        { label: "Choose Another Shell…", run: () => chooseShell(tab) },
+      ];
+  tab.view.showFailure({ title: failureTitle(cause), reason: failureReason(cause), detail, actions });
   if (tab === splashTab) splash.ready();
   reportTabs();
   // Focused once the splash is gone, so keys typed over it don't press Retry.
@@ -357,23 +394,32 @@ async function chooseShell(tab) {
   retry(tab);
 }
 
+function showFrame(tab, event) {
+  perf.frame(document.hidden);
+  tab.view.applyFrame(event, copyFrame(tab, event));
+  if (tab === tabs.active) {
+    // In the same task as the frame, so a scrolled line hands over without a jump.
+    followScroll(tab, event);
+    overlays.layout();
+    placeInput();
+    showNewOutput();
+    if (findBar.isOpen && event.find) findBar.setStatus(event.find);
+    showCopyLink(tab);
+    perf.drawn();
+  }
+}
+
 function onSessionEvent(tab, event) {
   switch (event.type) {
     case "frame":
-      perf.frame(document.hidden);
-      tab.view.applyFrame(event, copyFrame(tab, event));
-      if (tab === tabs.active) {
-        // In the same task as the frame, so a scrolled line hands over without a jump.
-        followScroll(tab, event);
-        overlays.layout();
-        placeInput();
-        showNewOutput();
-        if (findBar.isOpen && event.find) findBar.setStatus(event.find);
-        showCopyLink(tab);
+      // The line is drawn with the frame. Whatever fails, the session hears the frame is in, so
+      // it isn't left waiting for the page (REL-04).
+      try {
+        guardLine(tab, () => showFrame(tab, event));
+      } finally {
+        resolveFirstFrame();
+        acknowledgeFrame(tab);
       }
-      resolveFirstFrame();
-      if (tab === tabs.active) perf.drawn();
-      acknowledgeFrame(tab);
       break;
     case "title":
       tab.title = event.tab;
@@ -413,6 +459,9 @@ function onSessionEvent(tab, event) {
       }
       break;
     }
+    case "failed":
+      fail(tab, { failed: true });
+      break;
     case "exited":
       if (!tab.ready) {
         fail(tab, { code: event.code });
@@ -758,6 +807,7 @@ function sendTo(tab, data) {
   if (!tab || tab.exited || tab.failed || !data) return;
   // Typing returns the view to the bottom, on a whole line.
   if (tab === tabs.active && scroll.active) resetScroll();
+  tab.sends++;
   if (tab.ready && tab.session) invoke("session_input", { id: tab.session, data });
   else holdInput(tab.pending, { text: data });
 }
@@ -831,43 +881,47 @@ const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "F
  * through the input element.
  */
 function keyDown(tab, key, mode) {
-  if (editsCommandLine(tab)) {
-    const menuAction = tab.completion && menuKeyAction(key);
-    if (menuAction) {
-      completionKey(tab, menuAction);
-      return true;
-    }
-    const searchAction = tab.search && searchKeyAction(key);
-    if (searchAction) {
-      searchKey(tab, searchAction);
-      return true;
-    }
-    // With Vim's keys on, Vim takes Esc, and in Normal mode keys that read as commands; typed
-    // ones arrive as text (VIM-03, VIM-05).
-    const taker = tab.vim?.takes(key, { optionAsMeta: mode.optionAsMeta });
-    if (taker === "text") return false;
-    if (taker === "vim") {
-      vimKey(tab, key, mode);
-      return true;
-    }
-    const line = tab.commandLine;
-    const action = keyAction(key, mode, { empty: line.empty, suggestion: line.suggestion, walking: walking(tab) });
-    if (!action) return false;
-    // Outside Insert mode, keys type nothing.
-    if (action.insert && tab.vim && tab.vim.mode !== "insert") return true;
-    // Typing and deleting filter the menu and history search (SCL-32, SCL-42); any other key
-    // closes them, then acts.
-    const filters = Boolean(action.insert) || ["backspace", "delete"].includes(action.edit);
-    if (!filters && !action.complete) closeCompletion(tab);
-    if (!filters) closeSearch(tab);
-    // Any key but ↑, ↓ and Esc ends a walk through the history, keeping what it found (SCL-41).
-    if (!action.step && !action.cancel) endWalk(tab);
-    commandLineKey(tab, action);
-    return true;
-  }
+  // Should the line fail, the key goes to the shell after it, as below (REL-04).
+  if (editsCommandLine(tab)) return guardLine(tab, () => lineKeyDown(tab, key, mode), () => encodeKey(key, mode));
   const bytes = encodeKey(key, mode);
   if (bytes === null) return false;
   sendTo(tab, bytes);
+  return true;
+}
+
+/** What `key` does on the smart command line. */
+function lineKeyDown(tab, key, mode) {
+  const menuAction = tab.completion && menuKeyAction(key);
+  if (menuAction) {
+    completionKey(tab, menuAction);
+    return true;
+  }
+  const searchAction = tab.search && searchKeyAction(key);
+  if (searchAction) {
+    searchKey(tab, searchAction);
+    return true;
+  }
+  // With Vim's keys on, Vim takes Esc, and in Normal mode keys that read as commands; typed
+  // ones arrive as text (VIM-03, VIM-05).
+  const taker = tab.vim?.takes(key, { optionAsMeta: mode.optionAsMeta });
+  if (taker === "text") return false;
+  if (taker === "vim") {
+    vimKey(tab, key, mode);
+    return true;
+  }
+  const line = tab.commandLine;
+  const action = keyAction(key, mode, { empty: line.empty, suggestion: line.suggestion, walking: walking(tab) });
+  if (!action) return false;
+  // Outside Insert mode, keys type nothing.
+  if (action.insert && tab.vim && tab.vim.mode !== "insert") return true;
+  // Typing and deleting filter the menu and history search (SCL-32, SCL-42); any other key
+  // closes them, then acts.
+  const filters = Boolean(action.insert) || ["backspace", "delete"].includes(action.edit);
+  if (!filters && !action.complete) closeCompletion(tab);
+  if (!filters) closeSearch(tab);
+  // Any key but ↑, ↓ and Esc ends a walk through the history, keeping what it found (SCL-41).
+  if (!action.step && !action.cancel) endWalk(tab);
+  commandLineKey(tab, action);
   return true;
 }
 
@@ -965,10 +1019,19 @@ function typeText(tab, text) {
   const to = destination(tab);
   if (to === "copy") copyKeys(tab, tab.copy.keys.type(text));
   else if (to === "held") holdInput(tab.entering.held, { text });
-  else if (to === "commandLine" && tab.vim) vimType(tab, text);
   else if (to === "commandLine") {
-    endWalk(tab);
-    editCommandLine(tab, (line) => line.insert(text));
+    // Should the line fail, the text goes to the shell after it (REL-04).
+    guardLine(
+      tab,
+      () => {
+        if (tab.vim) vimType(tab, text);
+        else {
+          endWalk(tab);
+          editCommandLine(tab, (line) => line.insert(text));
+        }
+      },
+      () => text,
+    );
   } else sendTo(tab, text);
 }
 
@@ -988,9 +1051,23 @@ function pasteText(tab, text) {
   // expands no abbreviation, and undo takes it back whole.
   else if (to === "held") tab.entering.held.push({ paste: text });
   else if (to === "commandLine") {
-    endWalk(tab);
-    editCommandLine(tab, (line) => line.insert(text, { paste: true }));
-  } else if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
+    const pasted = guardLine(
+      tab,
+      () => {
+        endWalk(tab);
+        editCommandLine(tab, (line) => line.insert(text, { paste: true }));
+        return true;
+      },
+      () => null,
+    );
+    // Should the line fail, the paste goes to the shell after it, still bracketed (REL-04).
+    if (!pasted) pasteToShell(tab, text);
+  } else pasteToShell(tab, text);
+}
+
+function pasteToShell(tab, text) {
+  tab.sends++;
+  if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
   else holdInput(tab.pending, { paste: text });
 }
 
@@ -1027,6 +1104,7 @@ function editsCommandLine(tab) {
  * cursor's shape and the indicator show the mode (VIM-04, UI-05).
  */
 function showCommandLine(tab) {
+  if (!lineGuard.running) return guardLine(tab, () => showCommandLine(tab));
   const editing = editsCommandLine(tab);
   tab.view.setCommandLine(editing ? tab.commandLine : null, { shape: editing ? tab.vim?.shape : null });
   if (editing && tab === tabs.active) perf.drawn();
@@ -1071,17 +1149,16 @@ function commandLineKey(tab, action) {
   else if (action.dir) stepDirectory(tab, action.dir);
 }
 
+/**
+ * Changes the line with `change`, then draws it and asks about it. Guarded: should anything in
+ * it fail, the line as it was goes to the shell's own line editor (REL-04).
+ */
 function editCommandLine(tab, change) {
+  if (!lineGuard.running) return guardLine(tab, () => editCommandLine(tab, change));
   const before = tab.commandLine.text;
-  try {
-    change(tab.commandLine);
-    // In Vim's Normal mode the cursor rests on a character, wherever the change put it.
-    tab.vim?.settle(tab.commandLine);
-  } catch (error) {
-    console.warn("The smart command line failed; the shell takes the line.", error);
-    handOff(tab, "");
-    return;
-  }
+  change(tab.commandLine);
+  // In Vim's Normal mode the cursor rests on a character, wherever the change put it.
+  tab.vim?.settle(tab.commandLine);
   // Typing returns the view to the bottom (TERM-07).
   if (scroll.active) resetScroll();
   if (tab.view.offset > 0) invoke("session_scroll", { id: tab.session, delta: 0, toBottom: true });
@@ -1120,8 +1197,10 @@ function requestSuggestion(tab) {
     .then((command) => {
       const current = request === tab.suggestions && tab.line.seq === seq && tab.commandLine.text === text;
       if (!current || !editsCommandLine(tab) || quiet()) return;
-      tab.commandLine.suggest(command);
-      showCommandLine(tab);
+      guardLine(tab, () => {
+        tab.commandLine.suggest(command);
+        showCommandLine(tab);
+      });
       if (command) perf.replied("suggestion", since);
     })
     .catch((error) => console.warn(error));
@@ -1144,8 +1223,10 @@ function requestHighlight(tab) {
       const current = request > tab.highlightShown && tab.line.seq === seq;
       if (!current || !editsCommandLine(tab) || tab.commandLine.empty) return;
       tab.highlightShown = request;
-      tab.commandLine.highlight(highlight, text);
-      showCommandLine(tab);
+      guardLine(tab, () => {
+        tab.commandLine.highlight(highlight, text);
+        showCommandLine(tab);
+      });
       perf.replied("highlight", since);
     })
     .catch((error) => console.warn(error));
@@ -1179,29 +1260,34 @@ function requestCompletion(tab, { filtering = false } = {}) {
       const current =
         request === tab.completions && tab.line.seq === seq && line.text === text && line.cursor === cursor;
       if (!current || !editsCommandLine(tab)) return;
-      if (filtering) {
-        if (!tab.completion) return;
-        if (completion?.start !== tab.completion.start) closeCompletion(tab);
-        else {
-          tab.completion.update(completion);
-          showCompletion(tab);
-          perf.replied("completion-filter", since);
-        }
-      } else if (completion?.insert != null) {
-        editCommandLine(tab, (line) => line.replace(completion.start, completion.end, completion.insert));
-        if (completion.insert.endsWith(" ")) expandBefore(tab, tab.commandLine.cursor - 1);
-      } else if (completion?.candidates.length > 1) {
-        tab.completion = new CompletionMenu(completion);
-        tab.commandLine.suggest(null);
-        showCommandLine(tab);
-        showCompletion(tab);
-        perf.replied("completion", since);
-      } else if (!completion?.candidates.length) {
-        // Nothing to complete it with, as a shell would say.
-        ring(tab);
-      }
+      guardLine(tab, () => completed(tab, completion, { filtering, since }));
     })
     .catch((error) => console.warn(error));
+}
+
+/** Acts on the completions of the word at the cursor, asked for as it now stands. */
+function completed(tab, completion, { filtering, since }) {
+  if (filtering) {
+    if (!tab.completion) return;
+    if (completion?.start !== tab.completion.start) closeCompletion(tab);
+    else {
+      tab.completion.update(completion);
+      showCompletion(tab);
+      perf.replied("completion-filter", since);
+    }
+  } else if (completion?.insert != null) {
+    editCommandLine(tab, (line) => line.replace(completion.start, completion.end, completion.insert));
+    if (completion.insert.endsWith(" ")) expandBefore(tab, tab.commandLine.cursor - 1);
+  } else if (completion?.candidates.length > 1) {
+    tab.completion = new CompletionMenu(completion);
+    tab.commandLine.suggest(null);
+    showCommandLine(tab);
+    showCompletion(tab);
+    perf.replied("completion", since);
+  } else if (!completion?.candidates.length) {
+    // Nothing to complete it with, as a shell would say.
+    ring(tab);
+  }
 }
 
 /** A key the open menu takes: moving through it, taking the selected candidate, or closing. */
@@ -1345,18 +1431,22 @@ function putText(tab, options) {
   const { seq } = tab.line;
   const waiting = { held: [] };
   tab.entering = waiting;
+  const finish = (content) => {
+    clearTimeout(late);
+    if (tab.entering !== waiting) return;
+    tab.entering = null;
+    if (tab.line.seq === seq && tab.vim && editsCommandLine(tab)) guardLine(tab, () => put(content));
+    replay(tab, waiting.held);
+  };
+  // The keys held meanwhile go on without it, should the clipboard not answer in time.
+  const late = setTimeout(() => finish(null), ANSWER_TIMEOUT_MS);
   invoke("clipboard_read_text")
     .then((text) => ({ text, linewise: register?.text === text ? register.linewise : text.endsWith("\n") }))
     .catch((error) => {
       console.warn(error);
       return null;
     })
-    .then((content) => {
-      if (tab.entering !== waiting) return;
-      tab.entering = null;
-      if (tab.line.seq === seq && tab.vim && editsCommandLine(tab)) put(content);
-      replay(tab, waiting.held);
-    });
+    .then(finish);
 }
 
 // History (SCL-40 – SCL-47). ↑ and ↓ move between the lines of a command of several, then walk
@@ -1405,9 +1495,11 @@ function stepHistory(tab, delta, { lines = true } = {}) {
       .then((step) => {
         walk.pending = false;
         if (tab.walk !== walk || tab.line.seq !== seq || !walking(tab) || !editsCommandLine(tab)) return;
-        const cmd = walk.add(step);
-        if (cmd == null) ring(tab);
-        else showStep(tab, cmd);
+        guardLine(tab, () => {
+          const cmd = walk.add(step);
+          if (cmd == null) ring(tab);
+          else showStep(tab, cmd);
+        });
       })
       .catch((error) => {
         walk.pending = false;
@@ -1471,8 +1563,10 @@ function requestSearch(tab) {
       const current =
         request === tab.searches && tab.search === search && tab.line.seq === seq && tab.commandLine.text === query;
       if (!current || !editsCommandLine(tab)) return;
-      search.update(result, query);
-      showSearch(tab);
+      guardLine(tab, () => {
+        search.update(result, query);
+        showSearch(tab);
+      });
     })
     .catch((error) => console.warn(error));
 }
@@ -1589,8 +1683,10 @@ function expandBefore(tab, end) {
         return;
       }
       // A menu open meanwhile was for the line before the expansion.
-      closeCompletion(tab);
-      editCommandLine(tab, (line) => line.settle(asked, found));
+      guardLine(tab, () => {
+        closeCompletion(tab);
+        editCommandLine(tab, (line) => line.settle(asked, found));
+      });
     })
     .catch((error) => {
       line.settle(asked, null);
@@ -1613,11 +1709,22 @@ function runCommandLine(tab, { expand = true } = {}) {
   // A cursor resting on a character, as in Vim's Normal mode, ends the word holding it.
   const at = line.onChar && text[line.cursor] !== "\n" ? nextBoundary(text, line.cursor) : line.cursor;
   const ends = expand ? [at, ...line.pendingEnds] : [];
-  const entering = { held: [] };
+  const entering = { held: [], run: true };
   tab.entering = entering;
   if (scroll.active) resetScroll();
-  invoke("command_line_run", { session: tab.session, text, expand: ends })
+  tab.sends++;
+  // Without an answer in time, the shell's own line editor takes the line and runs it. Should the
+  // answer come after all, the backend has run the command at most once, as this prompt's.
+  const late = setTimeout(() => {
+    if (tab.entering !== entering) return;
+    reportFailure("↩ on the smart command line had no answer", new Error(`none in ${ANSWER_TIMEOUT_MS} ms`));
+    tab.entering = null;
+    if (tab.line.seq === seq && editsCommandLine(tab)) handOff(tab, "\r");
+    replay(tab, entering.held);
+  }, ANSWER_TIMEOUT_MS);
+  invoke("command_line_run", { session: tab.session, seq, text, expand: ends })
     .then((entered) => {
+      clearTimeout(late);
       if (tab.entering !== entering) return;
       tab.entering = null;
       if (entered === "newline") {
@@ -1635,6 +1742,7 @@ function runCommandLine(tab, { expand = true } = {}) {
       replay(tab, entering.held);
     })
     .catch((error) => {
+      clearTimeout(late);
       console.warn("The command didn’t reach the shell; its own line editor takes it.", error);
       if (tab.entering !== entering) return;
       tab.entering = null;
@@ -1655,6 +1763,87 @@ function undo(tab, redo = false) {
   editCommandLine(tab, (line) => (redo ? line.redo() : line.undo()));
 }
 
+// REL-04: each step of the smart command line runs guarded: what a key, typing, a paste or an
+// answer does to the line, and drawing it. A step that throws gives the line as it stood before
+// the step to the shell's own line editor, followed by what the step met, a key, say, so the
+// shell edits the rest of this prompt as if the smart command line were off; the next prompt
+// starts afresh. Each such failure is reported (REL-05).
+
+const lineGuard = new Guard();
+
+/** How long ↩ and putting from the clipboard wait for an answer before going on without it. */
+const ANSWER_TIMEOUT_MS = 1000;
+
+/**
+ * Keeps a report of a failure the page caught, on this Mac only (REL-05): at most 10 in the
+ * life of the page.
+ */
+const reportFailure = reporter((what, message, stack) => {
+  invoke("report_failure", { what, message, stack }).catch((error) => console.warn(error));
+}, 10);
+
+window.addEventListener("error", (event) => reportFailure("An error nothing caught", event.error ?? event.message));
+window.addEventListener("unhandledrejection", (event) => reportFailure("A failure nothing caught", event.reason));
+
+/**
+ * Runs `act`, a step of the smart command line in `tab`, and returns what it returns. Should it
+ * throw, the line goes to the shell's own line editor as it was before the step, followed by
+ * `key()`: what the step met, as the shell takes it, or null if there is none. Unless the step
+ * sent something to the shell first, and so got as far as acting on it. Then the step returns
+ * whether something took the key: one nothing took types its text through the input element,
+ * which goes to the shell.
+ */
+function guardLine(tab, act, key = () => "") {
+  if (lineGuard.running || !tab) return act();
+  const line = tab.commandLine.snapshot();
+  const sends = tab.sends;
+  return lineGuard.run(act, (error) => {
+    let bytes = "";
+    if (tab.sends === sends) {
+      try {
+        bytes = key();
+      } catch (failure) {
+        console.warn(failure);
+      }
+    }
+    fallBack(tab, error, line, bytes ?? "");
+    return bytes !== null;
+  });
+}
+
+/**
+ * After a step failed: the line `line` to the shell's own line editor, then `key`. A command
+ * sent to run runs as it would have, the keys after it held until it has.
+ */
+function fallBack(tab, error, line, key) {
+  console.warn("The smart command line failed; the shell’s own line editor takes this prompt.", error);
+  reportFailure("The smart command line failed, and the shell’s own line editor took the line", error);
+  const attempt = (step) => {
+    try {
+      step();
+    } catch (failure) {
+      console.warn(failure);
+    }
+  };
+  attempt(() => closeCompletion(tab));
+  attempt(() => closeSearch(tab));
+  attempt(() => closeInfo(tab));
+  tab.walk = null;
+  if (tab.entering?.run) return;
+  // Keys held for something else, such as the clipboard, wait no more.
+  const held = tab.entering?.held ?? [];
+  tab.entering = null;
+  if (tab.line.state === "prompt") {
+    tab.line = { ...tab.line, state: "native" };
+    sendLine(tab, { type: "handOff", before: line.before, after: line.after, key });
+    attempt(() => tab.commandLine.clear());
+  } else if (key) {
+    sendTo(tab, key);
+  }
+  attempt(() => lineChanged(tab));
+  attempt(() => replay(tab, held));
+}
+
 /** Gives the line to the shell's own line editor, then sends `key`: the shell edits from here. */
 function handOff(tab, key) {
   const { before, after } = tab.commandLine;
@@ -1665,9 +1854,11 @@ function handOff(tab, key) {
   lineChanged(tab);
 }
 
+/** Sends what the smart command line finished, for this prompt only (REL-04). */
 function sendLine(tab, action) {
   if (scroll.active) resetScroll();
-  invoke("session_command_line", { id: tab.session, action }).catch((error) => console.warn(error));
+  tab.sends++;
+  invoke("session_command_line", { id: tab.session, seq: tab.line.seq, action }).catch((error) => console.warn(error));
 }
 
 // Shortcuts beside the line (SCL-62 – SCL-66). ⌥S puts `sudo` before the command. ⌥E and ⌥H run

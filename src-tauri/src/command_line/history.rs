@@ -7,26 +7,37 @@
 //! whole and atomically, so a crash or a second tab never leaves it corrupt or cut short
 //! (REL-03). One thread loads it, takes changes in order and saves them, so neither startup nor
 //! running a command waits on the disk. After each save it says so, for lists showing the history.
+//!
+//! Another Twominal may share the file, such as a build being developed beside the installed app.
+//! Saves take turns under a lock on a file beside it, and each first takes in what the other
+//! saved since: the thread keeps its changes until they are saved, and makes them again over the
+//! file as the other left it. A line that can't be read costs only itself, and a file that can't
+//! be read at all is never written over.
 
 use std::collections::HashSet;
-use std::fs;
 use std::io;
 use std::ops::Range;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::command_line::completion::matching::{Matcher, Tier};
 use crate::platform;
+use crate::platform::fs::Stamp;
 use crate::shell::words::{words, Role};
 
 /// How many arguments of a command are checked for naming paths as it is recorded.
 const MAX_PATHS: usize = 8;
 /// How long checking them may take before the command is kept without them (SCL-09).
 const PATHS_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long a save waits for another Twominal to finish its own.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+/// How soon a save that couldn't be made is tried again.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
 
 /// One command in the history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,20 +76,39 @@ pub struct Found {
 /// Told after each change to the history is saved.
 pub type OnChange = Box<dyn Fn() + Send>;
 
-/// What the history thread is asked to do.
+/// What the history thread is asked to do. Deleting and clearing say when they were asked, so
+/// that made again over another process's save, they spare what it ran since.
 enum Job {
     Record {
         cmd: String,
         cwd: Option<PathBuf>,
         time: u64,
     },
-    Delete(String),
-    Clear,
+    Delete {
+        cmd: String,
+        at: u64,
+    },
+    Clear {
+        at: u64,
+    },
     Import(Vec<(String, u64)>),
     Resize(usize),
-    /// Answers once everything asked before is saved.
-    #[cfg(test)]
+    /// Answers once everything asked before is saved, or couldn't be.
     Flush(Sender<()>),
+}
+
+/// A change to the history as the thread made it, kept until it is saved, so that it can be made
+/// again over what another process saved meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Change {
+    /// A command run, with the paths it named as they were then.
+    Add(Entry),
+    /// Every use of `cmd` up to `at`.
+    Delete { cmd: String, at: u64 },
+    /// Every command up to `at`.
+    Clear { at: u64 },
+    /// Commands from a shell's own history.
+    Import(Vec<Entry>),
 }
 
 /// The history's entries, oldest first, and the last number given to one.
@@ -128,24 +158,24 @@ impl History {
         if !kept(cmd) {
             return;
         }
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
         let _ = self.jobs.send(Job::Record {
             cmd: cmd.to_owned(),
             cwd,
-            time,
+            time: now(),
         });
     }
 
     /// Removes `cmd` from the history (SCL-44).
     pub fn delete(&self, cmd: &str) {
-        let _ = self.jobs.send(Job::Delete(cmd.to_owned()));
+        let _ = self.jobs.send(Job::Delete {
+            cmd: cmd.to_owned(),
+            at: now(),
+        });
     }
 
     /// Removes every command (SCL-44).
     pub fn clear(&self) {
-        let _ = self.jobs.send(Job::Clear);
+        let _ = self.jobs.send(Job::Clear { at: now() });
     }
 
     /// Adds commands from a shell's own history, oldest first, each with when it ran, or 0 when
@@ -165,7 +195,7 @@ impl History {
     /// Up to `limit` commands that start with `prefix` and go on past it, most likely first:
     /// those run in `cwd` before the others, then the newest first (SCL-10).
     pub fn candidates(&self, prefix: &str, cwd: Option<&str>, limit: usize) -> Vec<Entry> {
-        let entries = self.entries.read().unwrap();
+        let entries = read(&self.entries);
         let mut here = Vec::new();
         let mut elsewhere = Vec::new();
         let matching = entries
@@ -192,7 +222,7 @@ impl History {
     /// `None`, that contains `query`. Every command contains an empty query. A command that is
     /// just the query is passed over, since showing it would change nothing.
     pub fn step(&self, query: &str, before: Option<u64>) -> Option<Step> {
-        let entries = self.entries.read().unwrap();
+        let entries = read(&self.entries);
         let end = before.map_or(entries.list.len(), |before| {
             entries.list.partition_point(|entry| entry.seq < before)
         });
@@ -212,7 +242,7 @@ impl History {
     /// matches an empty query.
     pub fn search(&self, query: &str, limit: usize) -> (Vec<Found>, usize) {
         let matcher = Matcher::new(query);
-        let entries = self.entries.read().unwrap();
+        let entries = read(&self.entries);
         let (mut whole, mut scattered, mut total) = (Vec::new(), Vec::new(), 0);
         for entry in entries.list.iter().rev() {
             let Some(tier) = matcher.tier(&entry.cmd) else {
@@ -240,12 +270,11 @@ impl History {
         (found, total)
     }
 
-    /// Waits until everything asked so far is saved.
-    #[cfg(test)]
-    pub fn flush(&self) {
+    /// Waits up to `timeout` until everything asked so far is saved, or couldn't be, as before
+    /// quitting (REL-03). Whether that happened in time.
+    pub fn flush(&self, timeout: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
-        self.jobs.send(Job::Flush(tx)).unwrap();
-        rx.recv().unwrap();
+        self.jobs.send(Job::Flush(tx)).is_ok() && rx.recv_timeout(timeout).is_ok()
     }
 }
 
@@ -254,13 +283,32 @@ fn kept(cmd: &str) -> bool {
     !cmd.trim().is_empty() && !cmd.starts_with(' ')
 }
 
+/// Seconds since 1970.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The entries, read. A thread that panicked while changing them left them whole, if not as
+/// meant: they stay in use (REL-02).
+fn read(entries: &RwLock<Entries>) -> RwLockReadGuard<'_, Entries> {
+    entries.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The entries, to change.
+fn write(entries: &RwLock<Entries>) -> RwLockWriteGuard<'_, Entries> {
+    entries.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Where `path`, an argument as typed, leads from `cwd`.
 pub fn resolve(path: &str, cwd: &Path, home: &Path) -> PathBuf {
     cwd.join(platform::paths::expand_tilde(path, home))
 }
 
 /// The history thread: loads the file, then makes changes as they come and saves them, several
-/// at once when they come together, until the history is dropped.
+/// at once when they come together, until the history is dropped. A save that can't be made is
+/// tried again with the next change, or after a while.
 fn keep(
     path: &Path,
     entries: &RwLock<Entries>,
@@ -268,9 +316,10 @@ fn keep(
     mut capacity: usize,
     on_change: &OnChange,
 ) {
-    let loaded = load(path, capacity);
+    let mut store = Store::new(path);
+    let loaded = store.load(capacity);
     if !loaded.is_empty() {
-        let mut entries = entries.write().unwrap();
+        let mut entries = write(entries);
         for entry in loaded {
             entries.push(entry);
         }
@@ -278,60 +327,213 @@ fn keep(
         on_change();
     }
     let home = platform::home_dir();
-    while let Ok(first) = jobs.recv() {
-        let mut changed = false;
-        #[cfg(test)]
+    // Something is still to save since a save failed, and when to try again.
+    let mut retry: Option<Instant> = None;
+    loop {
+        let first = match retry {
+            None => match jobs.recv() {
+                Ok(job) => Some(job),
+                Err(_) => break,
+            },
+            Some(at) => match jobs.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(job) => Some(job),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        let mut made = false;
         let mut flushes = Vec::new();
-        for job in std::iter::once(first).chain(jobs.try_iter()) {
-            match job {
-                Job::Record { cmd, cwd, time } => {
-                    let paths = cwd
-                        .clone()
-                        .map(|cwd| existing_paths(&cmd, cwd, home.clone()))
-                        .unwrap_or_default();
-                    let entry = Entry {
-                        cmd,
-                        cwd: cwd.and_then(|cwd| cwd.to_str().map(str::to_owned)),
-                        time,
-                        paths,
-                        seq: 0,
-                    };
-                    insert(&mut entries.write().unwrap(), entry, capacity);
-                    changed = true;
+        for job in first.into_iter().chain(jobs.try_iter()) {
+            if let Job::Flush(done) = job {
+                flushes.push(done);
+                continue;
+            }
+            // A bug costs the change that met it, not the history: the panic was reported,
+            // and the thread goes on (REL-02).
+            let changed = panic::catch_unwind(AssertUnwindSafe(|| {
+                apply(job, &mut store, entries, &mut capacity, &home)
+            }));
+            made |= changed.unwrap_or(false);
+        }
+        if made || retry.is_some() {
+            let saved = panic::catch_unwind(AssertUnwindSafe(|| store.save(entries, capacity)))
+                .unwrap_or_else(|_| Err(io::Error::other("a bug stopped the save")));
+            let merged = match saved {
+                Ok(merged) => {
+                    retry = None;
+                    merged
                 }
-                Job::Delete(cmd) => {
-                    let list = &mut entries.write().unwrap().list;
-                    let before = list.len();
-                    list.retain(|entry| entry.cmd != cmd);
-                    changed |= list.len() != before;
+                Err(err) => {
+                    eprintln!("The history couldn’t be saved yet: {err}");
+                    retry = Some(Instant::now() + SAVE_RETRY);
+                    false
                 }
-                Job::Clear => {
-                    let list = &mut entries.write().unwrap().list;
-                    changed |= !list.is_empty();
-                    list.clear();
-                }
-                Job::Import(commands) => {
-                    import(&mut entries.write().unwrap(), commands, capacity);
-                    changed = true;
-                }
-                Job::Resize(size) => {
-                    capacity = size;
-                    changed |= trim(&mut entries.write().unwrap().list, capacity);
-                }
-                #[cfg(test)]
-                Job::Flush(done) => flushes.push(done),
+            };
+            if made || merged {
+                on_change();
             }
         }
-        if changed {
-            if let Err(err) = save(path, &entries.read().unwrap().list) {
-                eprintln!("The history couldn’t be saved: {err}");
-            }
-            on_change();
-        }
-        #[cfg(test)]
         for done in flushes {
             let _ = done.send(());
         }
+    }
+}
+
+/// Makes the change `job` asks for. Whether the history changed.
+fn apply(
+    job: Job,
+    store: &mut Store,
+    entries: &RwLock<Entries>,
+    capacity: &mut usize,
+    home: &Path,
+) -> bool {
+    let change = match job {
+        Job::Record { cmd, cwd, time } => {
+            let paths = cwd
+                .clone()
+                .map(|cwd| existing_paths(&cmd, cwd, home.to_owned()))
+                .unwrap_or_default();
+            Change::Add(Entry {
+                cmd,
+                cwd: cwd.and_then(|cwd| cwd.to_str().map(str::to_owned)),
+                time,
+                paths,
+                seq: 0,
+            })
+        }
+        Job::Delete { cmd, at } => Change::Delete { cmd, at },
+        Job::Clear { at } => Change::Clear { at },
+        Job::Import(commands) => Change::Import(imported(commands)),
+        Job::Resize(size) => {
+            *capacity = size;
+            return trim(&mut write(entries).list, size);
+        }
+        Job::Flush(_) => return false,
+    };
+    let changed = make(&mut write(entries), &change, *capacity);
+    if changed {
+        store.unsaved.push(change);
+    }
+    changed
+}
+
+/// Makes `change` to `entries`, all of which the user has seen: deleting and clearing take
+/// every one, whatever its time. Whether they changed.
+fn make(entries: &mut Entries, change: &Change, capacity: usize) -> bool {
+    let before = entries.list.len();
+    match change {
+        Change::Add(entry) => {
+            insert(entries, entry.clone(), capacity);
+            return true;
+        }
+        Change::Delete { cmd, .. } => entries.list.retain(|entry| entry.cmd != *cmd),
+        Change::Clear { .. } => entries.list.clear(),
+        Change::Import(imported) => {
+            import(entries, imported.clone(), capacity);
+            return true;
+        }
+    }
+    entries.list.len() != before
+}
+
+/// `saved`, as another process left the file, with `changes` made again over it, oldest first,
+/// then each command once with its latest use, up to `capacity`.
+fn replay(saved: Vec<Entry>, changes: &[Change], capacity: usize) -> Vec<Entry> {
+    let mut list = saved;
+    for change in changes {
+        match change {
+            Change::Add(entry) => list.push(entry.clone()),
+            Change::Delete { cmd, at } => {
+                list.retain(|entry| entry.cmd != *cmd || entry.time > *at)
+            }
+            Change::Clear { at } => list.retain(|entry| entry.time > *at),
+            Change::Import(imported) => list.extend(imported.iter().cloned()),
+        }
+    }
+    // A stable sort: commands run in the same second keep their order.
+    list.sort_by_key(|entry| entry.time);
+    newest_once(list, capacity)
+}
+
+/// The history file, and what this process has yet to save to it.
+struct Store {
+    path: PathBuf,
+    /// Saves take turns under a lock on this file, among processes.
+    lock: PathBuf,
+    /// The file as this process last read or wrote it; `None` when there was none.
+    stamp: Option<Stamp>,
+    /// The file is there but couldn't be read: it is never written over (REL-03).
+    unreadable: bool,
+    /// Changes since the last save, oldest first.
+    unsaved: Vec<Change>,
+}
+
+impl Store {
+    fn new(path: &Path) -> Self {
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".lock");
+        Self {
+            path: path.to_owned(),
+            lock: PathBuf::from(lock),
+            stamp: None,
+            unreadable: false,
+            unsaved: Vec::new(),
+        }
+    }
+
+    /// The history saved in the file, oldest first. A missing file is an empty history; a
+    /// file that can't be read is one too, which is left alone.
+    fn load(&mut self, capacity: usize) -> Vec<Entry> {
+        match platform::fs::read_stamped(&self.path) {
+            Ok((bytes, stamp)) => {
+                self.stamp = Some(stamp);
+                parse(&bytes, capacity)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                eprintln!("The history couldn’t be read, and is left as it is: {err}");
+                self.unreadable = true;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Saves `entries`, first taking in what another process saved since this one last read or
+    /// wrote the file: its version, with this one's unsaved changes made over it. Nothing is
+    /// written while another save holds the lock, or over a file that can't be read. Whether
+    /// another's save was taken in.
+    fn save(&mut self, entries: &RwLock<Entries>, capacity: usize) -> io::Result<bool> {
+        let _lock = match platform::fs::lock_file(&self.lock, LOCK_TIMEOUT) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => return Err(err),
+            // Without a lock to take, saves go on as they would alone.
+            Err(_) => None,
+        };
+        let now = platform::fs::stamp(&self.path)?;
+        let merge = self.unreadable || now != self.stamp;
+        if merge {
+            let saved = match now {
+                Some(_) => {
+                    let (bytes, stamp) = platform::fs::read_stamped(&self.path)?;
+                    self.stamp = Some(stamp);
+                    parse(&bytes, capacity)
+                }
+                None => Vec::new(),
+            };
+            self.unreadable = false;
+            let merged = replay(saved, &self.unsaved, capacity);
+            let mut entries = write(entries);
+            entries.list.clear();
+            // Numbered anew, higher than before, so a place kept from before goes nowhere wrong.
+            for entry in merged {
+                entries.push(entry);
+            }
+        }
+        let text = to_jsonl(&read(entries).list)?;
+        platform::fs::write_private_atomic(&self.path, text.as_bytes())?;
+        self.stamp = platform::fs::stamp(&self.path)?;
+        self.unsaved.clear();
+        Ok(merge)
     }
 }
 
@@ -352,10 +554,9 @@ fn trim(list: &mut Vec<Entry>, capacity: usize) -> bool {
     over > 0
 }
 
-/// Merges `commands` from a shell's history into the entries (see `History::import`). Every
-/// entry is numbered anew, newer ones higher.
-fn import(entries: &mut Entries, commands: Vec<(String, u64)>, capacity: usize) {
-    let imported = commands
+/// The entries `commands` from a shell's history make (see `History::import`).
+fn imported(commands: Vec<(String, u64)>) -> Vec<Entry> {
+    commands
         .into_iter()
         .filter(|(cmd, _)| kept(cmd))
         .filter(|(cmd, _)| {
@@ -368,8 +569,13 @@ fn import(entries: &mut Entries, commands: Vec<(String, u64)>, capacity: usize) 
             time,
             paths: Vec::new(),
             seq: 0,
-        });
-    let mut all: Vec<Entry> = imported.chain(entries.list.drain(..)).collect();
+        })
+        .collect()
+}
+
+/// Merges `imported` into the entries. Every entry is numbered anew, newer ones higher.
+fn import(entries: &mut Entries, imported: Vec<Entry>, capacity: usize) {
+    let mut all: Vec<Entry> = imported.into_iter().chain(entries.list.drain(..)).collect();
     // A stable sort: imported commands stay in their order, and before ours run the same second.
     all.sort_by_key(|entry| entry.time);
     for entry in newest_once(all, capacity) {
@@ -414,38 +620,37 @@ fn existing_paths(cmd: &str, cwd: PathBuf, home: PathBuf) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// The history saved at `path`, one JSON entry per line, oldest first. A missing file is an
-/// empty history; lines that cannot be read are skipped.
-fn load(path: &Path, capacity: usize) -> Vec<Entry> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(err) => {
-            eprintln!("The history couldn’t be read: {err}");
-            return Vec::new();
-        }
-    };
-    let entries = text
-        .lines()
+/// The history in `bytes`, one JSON entry per line, oldest first. A line that can't be read,
+/// cut short or not UTF-8, costs only itself.
+fn parse(bytes: &[u8], capacity: usize) -> Vec<Entry> {
+    let entries = bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
         .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
+        .filter(|entry| kept(&entry.cmd))
         .collect();
     newest_once(entries, capacity)
 }
 
-fn save(path: &Path, entries: &[Entry]) -> io::Result<()> {
+/// `entries` as the file holds them.
+fn to_jsonl(entries: &[Entry]) -> io::Result<String> {
     let mut text = String::new();
     for entry in entries {
         text.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
         text.push('\n');
     }
-    platform::fs::write_private_atomic(path, text.as_bytes())
+    Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Long enough for anything a test asks of the history thread.
+    const WAIT: Duration = Duration::from_secs(10);
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -481,7 +686,7 @@ mod tests {
         ] {
             history.record(cmd, Some(dir.clone()));
         }
-        history.flush();
+        assert!(history.flush(WAIT));
         // A space in front keeps a command out (SCL-45); a repeat moves to the end (SCL-43);
         // the oldest go past the capacity.
         assert_eq!(commands(&history), ["ls", "git status", "cd /"]);
@@ -493,7 +698,7 @@ mod tests {
         text.insert_str(0, "{not json\n{\"cmd\":\"ls\"}\n");
         fs::write(&file, text).unwrap();
         let again = open(file, 3);
-        again.flush();
+        assert!(again.flush(WAIT));
         assert_eq!(commands(&again), ["ls", "git status", "cd /"]);
         let entries = again.entries.read().unwrap();
         assert_eq!(entries.list[0].cwd.as_deref(), dir.to_str());
@@ -511,7 +716,7 @@ mod tests {
         history.record("git checkout main", Some(there.clone()));
         history.record("git commit", Some(there));
         history.record("git checkout", None);
-        history.flush();
+        assert!(history.flush(WAIT));
         let found = |prefix: &str, cwd: Option<&str>| -> Vec<String> {
             history
                 .candidates(prefix, cwd, 3)
@@ -543,7 +748,7 @@ mod tests {
             Some(dir.clone()),
         );
         history.record("cat notes.txt", None);
-        history.flush();
+        assert!(history.flush(WAIT));
         let entries = history.entries.read().unwrap();
         assert_eq!(entries.list[0].paths, ["notes.txt", "src", "notes.txt"]);
         assert_eq!(
@@ -560,7 +765,7 @@ mod tests {
         for cmd in ["git checkout main", "make", "main", "vim main.rs", "ls"] {
             history.record(cmd, None);
         }
-        history.flush();
+        assert!(history.flush(WAIT));
         let walk = |query: &str| -> Vec<String> {
             let mut found = Vec::new();
             let mut before = None;
@@ -583,7 +788,7 @@ mod tests {
         let first = history.step("main", None).unwrap();
         history.record("echo main", None);
         history.record("git checkout main", None);
-        history.flush();
+        assert!(history.flush(WAIT));
         let next = history.step("main", Some(first.seq));
         assert_eq!(next.map(|step| step.cmd), None, "moved past the place");
         assert_eq!(history.step("main", None).unwrap().cmd, "git checkout main");
@@ -603,7 +808,7 @@ mod tests {
         ] {
             history.record(cmd, Some(PathBuf::from("/src")));
         }
-        history.flush();
+        assert!(history.flush(WAIT));
         type Matches = Vec<(String, Vec<Range<usize>>)>;
         let search = |query: &str, limit: usize| -> (Matches, usize) {
             let (found, total) = history.search(query, limit);
@@ -663,13 +868,13 @@ mod tests {
         for cmd in ["one", "two", "three", "four"] {
             history.record(cmd, None);
         }
-        history.flush();
+        assert!(history.flush(WAIT));
         let heard = changes.load(Ordering::SeqCst);
         assert!(heard >= 1);
 
         history.delete("two");
         history.delete("not there");
-        history.flush();
+        assert!(history.flush(WAIT));
         assert_eq!(commands(&history), ["one", "three", "four"]);
         assert_eq!(
             open(file.clone(), 100).tap_flush(),
@@ -678,14 +883,14 @@ mod tests {
         assert!(changes.load(Ordering::SeqCst) > heard, "told of the change");
 
         history.resize(2);
-        history.flush();
+        assert!(history.flush(WAIT));
         assert_eq!(commands(&history), ["three", "four"]);
         history.record("five", None);
-        history.flush();
+        assert!(history.flush(WAIT));
         assert_eq!(commands(&history), ["four", "five"], "the new size holds");
 
         history.clear();
-        history.flush();
+        assert!(history.flush(WAIT));
         assert!(commands(&history).is_empty());
         assert!(open(file, 100).tap_flush().is_empty(), "saved empty");
     }
@@ -696,7 +901,7 @@ mod tests {
         let history = open(dir.join("history.jsonl"), 5);
         history.record("ours", None);
         history.record("shared", None);
-        history.flush();
+        assert!(history.flush(WAIT));
         let now = history.entries.read().unwrap().list[0].time;
         history.import(vec![
             ("untimed".into(), 0),
@@ -707,7 +912,7 @@ mod tests {
             ("newer".into(), now + 10),
             ("".into(), 400),
         ]);
-        history.flush();
+        assert!(history.flush(WAIT));
         // Oldest first; `shared` keeps its latest use, ours; the oldest go past the capacity.
         assert_eq!(
             commands(&history),
@@ -722,8 +927,231 @@ mod tests {
     impl History {
         /// The commands once everything asked is done.
         fn tap_flush(&self) -> Vec<String> {
-            self.flush();
+            assert!(self.flush(WAIT));
             commands(self)
         }
+    }
+
+    fn saved(file: &Path) -> Vec<String> {
+        parse(&fs::read(file).unwrap(), usize::MAX)
+            .into_iter()
+            .map(|entry| entry.cmd)
+            .collect()
+    }
+
+    #[test]
+    fn two_processes_sharing_the_file_keep_each_others_commands() {
+        // Each `History` stands for another Twominal: its own thread, file handle and lock.
+        let dir = temp_dir("shared");
+        let file = dir.join("history.jsonl");
+        let one = open(file.clone(), 100);
+        one.record("make", None);
+        assert!(one.flush(WAIT));
+        let two = open(file.clone(), 100);
+        assert_eq!(two.tap_flush(), ["make"]);
+
+        one.record("git status", None);
+        assert!(one.flush(WAIT));
+        two.record("cargo test", None);
+        assert!(two.flush(WAIT));
+        assert_eq!(saved(&file), ["make", "git status", "cargo test"]);
+        assert_eq!(commands(&two), ["make", "git status", "cargo test"]);
+
+        one.record("ls", None);
+        one.delete("make");
+        assert!(one.flush(WAIT));
+        assert_eq!(saved(&file), ["git status", "cargo test", "ls"]);
+        assert_eq!(commands(&one), ["git status", "cargo test", "ls"]);
+
+        // Both at once, many times over: nothing is lost.
+        let record = |history: History, name: &'static str| {
+            std::thread::spawn(move || {
+                for n in 0..40 {
+                    history.record(&format!("{name} {n}"), None);
+                    if n % 7 == 0 {
+                        assert!(history.flush(WAIT));
+                    }
+                }
+                assert!(history.flush(WAIT));
+            })
+        };
+        let (a, b) = (record(one.clone(), "one"), record(two.clone(), "two"));
+        a.join().unwrap();
+        b.join().unwrap();
+        let file_now = saved(&file);
+        assert_eq!(file_now.len(), 3 + 80);
+        for n in 0..40 {
+            for name in ["one", "two"] {
+                assert!(file_now.contains(&format!("{name} {n}")), "{name} {n} lost");
+            }
+        }
+        assert_eq!(names_in(&dir), ["history.jsonl", "history.jsonl.lock"]);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn changes_made_again_over_another_save_spare_what_it_ran_since() {
+        let entry = |cmd: &str, time| Entry {
+            cmd: cmd.into(),
+            cwd: None,
+            time,
+            paths: Vec::new(),
+            seq: 0,
+        };
+        // The other process saved this after our changes were made, at 50: `make` again at 60,
+        // and `vim` at 70.
+        let theirs = vec![
+            entry("ls", 10),
+            entry("cd /", 20),
+            entry("make", 60),
+            entry("vim", 70),
+        ];
+        let ours = [
+            Change::Delete {
+                cmd: "make".into(),
+                at: 50,
+            },
+            Change::Delete {
+                cmd: "cd /".into(),
+                at: 50,
+            },
+            Change::Add(entry("git log", 50)),
+        ];
+        let cmds = |list: Vec<Entry>| -> Vec<String> { list.into_iter().map(|e| e.cmd).collect() };
+        assert_eq!(
+            cmds(replay(theirs.clone(), &ours, 100)),
+            ["ls", "git log", "make", "vim"]
+        );
+        let cleared = [Change::Clear { at: 50 }, Change::Add(entry("pwd", 55))];
+        assert_eq!(
+            cmds(replay(theirs.clone(), &cleared, 100)),
+            ["pwd", "make", "vim"]
+        );
+        let imported = [Change::Import(vec![entry("old", 5), entry("vim", 1)])];
+        assert_eq!(
+            cmds(replay(theirs, &imported, 3)),
+            ["cd /", "make", "vim"],
+            "each command once with its latest use, up to the capacity"
+        );
+    }
+
+    #[test]
+    fn lines_cut_short_or_not_utf8_cost_only_themselves() {
+        let dir = temp_dir("damaged");
+        let file = dir.join("history.jsonl");
+        let mut bytes = b"{\"cmd\":\"ls\",\"time\":1}\n".to_vec();
+        bytes.extend_from_slice(b"{\"cmd\":\"caf\xe9\",\"time\":2}\n");
+        bytes.extend_from_slice(b"{\"cmd\":\"\",\"time\":2}\n");
+        bytes.extend_from_slice(b"{\"cmd\":\"make\",\"time\":3}\n");
+        bytes.extend_from_slice(b"{\"cmd\":\"git st");
+        fs::write(&file, &bytes).unwrap();
+        let history = open(file.clone(), 100);
+        assert_eq!(history.tap_flush(), ["ls", "make"]);
+        history.record("pwd", None);
+        assert!(history.flush(WAIT));
+        assert_eq!(saved(&file), ["ls", "make", "pwd"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_written_over() {
+        let dir = temp_dir("unreadable");
+        let file = dir.join("history.jsonl");
+        fs::write(&file, "{\"cmd\":\"precious\",\"time\":1}\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&file).is_ok() {
+            return; // Run as root, which reads it all the same.
+        }
+        let history = open(file.clone(), 100);
+        history.record("ls", None);
+        assert!(history.flush(WAIT));
+        assert_eq!(commands(&history), ["ls"], "kept in memory meanwhile");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(saved(&file), ["precious"], "left alone");
+
+        // Readable again, the next change takes it in.
+        history.record("make", None);
+        assert!(history.flush(WAIT));
+        assert_eq!(saved(&file), ["precious", "ls", "make"]);
+        assert_eq!(commands(&history), ["precious", "ls", "make"]);
+    }
+
+    /// The child of `killing_the_app_while_it_saves_never_damages_the_history`: saves commands
+    /// one after another until it is killed. Does nothing as an ordinary test.
+    #[test]
+    fn saves_until_killed() {
+        let Some(file) = std::env::var_os("TWOMINAL_HISTORY_CHILD") else {
+            return;
+        };
+        let history = open(PathBuf::from(file), 1_000_000);
+        let mut n = history.tap_flush().len();
+        loop {
+            history.record(&format!("cmd {n}"), None);
+            history.flush(WAIT);
+            n += 1;
+        }
+    }
+
+    #[test]
+    fn killing_the_app_while_it_saves_never_damages_the_history() {
+        let dir = temp_dir("killed");
+        let file = dir.join("history.jsonl");
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15 ^ u64::from(std::process::id());
+        let mut before = 0;
+        for _ in 0..6 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "command_line::history::tests::saves_until_killed",
+                    "--test-threads=1",
+                ])
+                .env("TWOMINAL_HISTORY_CHILD", &file)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(150 + seed % 250));
+            // SAFETY: kill with a valid signal on the child's own process id.
+            unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+            child.wait().unwrap();
+
+            let bytes = fs::read(&file).unwrap_or_default();
+            assert!(bytes.is_empty() || bytes.ends_with(b"\n"), "cut short");
+            let lines = bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+            let cmds: Vec<String> = lines
+                .map(|line| {
+                    serde_json::from_slice::<Entry>(line)
+                        .expect("a whole line")
+                        .cmd
+                })
+                .collect();
+            let expected: Vec<String> = (0..cmds.len()).map(|n| format!("cmd {n}")).collect();
+            assert_eq!(cmds, expected, "one whole version");
+            assert!(cmds.len() >= before, "nothing saved was lost");
+            before = cmds.len();
+        }
+        assert!(before > 0, "the child saved nothing");
+    }
+
+    #[test]
+    fn flushing_waits_for_the_save() {
+        let dir = temp_dir("flush");
+        let file = dir.join("history.jsonl");
+        let history = open(file.clone(), 100);
+        for n in 0..50 {
+            history.record(&format!("cmd {n}"), None);
+        }
+        assert!(history.flush(Duration::from_secs(5)));
+        assert_eq!(saved(&file).len(), 50);
     }
 }

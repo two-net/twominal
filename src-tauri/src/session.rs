@@ -15,15 +15,18 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::ops::DerefMut;
 use std::os::fd::{AsRawFd, RawFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State as LoopState};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Line, Point};
 use alacritty_terminal::sync::FairMutex;
@@ -50,6 +53,7 @@ use crate::shell::{self, Adapter, Scripts};
 use crate::term_core::find::{self, FindStatus};
 use crate::term_core::keyboard::{self, KeyboardModes};
 use crate::term_core::links::{self, Target};
+use crate::term_core::osc::OscLimit;
 use crate::term_core::queries::{self, QueryFilter, Request};
 use crate::term_core::select::{self, SelectionKind};
 use crate::term_core::{self, Frame, Palette, Size, Span};
@@ -85,6 +89,15 @@ const READY_AT_LATEST: Duration = Duration::from_secs(5);
 /// A shell started with integration that waits this long at its first prompt without a marker
 /// runs without it: a startup file must have undone it (SCL-03).
 const CONFIRM_GRACE: Duration = Duration::from_secs(1);
+/// Bells closer together than this ring once, as the tab rings no faster: a flood of them can't
+/// keep the main thread, which every window shares, busy (REL-01).
+const BELL_INTERVAL: Duration = Duration::from_millis(100);
+/// Titles a program sets go to the tab at most this often, the latest winning (REL-01).
+const TITLE_INTERVAL: Duration = Duration::from_millis(50);
+/// Answers to a program's queries are dropped while more than this many bytes for it wait to be
+/// written, as when it asks without reading the answers: they would pile up without end
+/// (REL-01). What the user types is never dropped.
+const MAX_UNWRITTEN: u64 = 1 << 20;
 
 /// What a new session runs.
 pub enum Launch {
@@ -117,6 +130,9 @@ pub enum SessionEvent {
     Exited {
         code: Option<i32>,
     },
+    /// The session stopped on a failure of Twominal's own, such as a bug its output met, and
+    /// its shell was hung up. Other sessions go on (REL-02); a report was kept (REL-05).
+    Failed,
     /// Where the shell stands for the smart command line, sent after the frame that shows it
     /// whenever it changes. `seq` numbers the prompts the smart command line edits.
     CommandLine {
@@ -142,7 +158,8 @@ pub enum LineAction {
     Key { key: String },
 }
 
-type Sink = Box<dyn Fn(SessionEvent) + Send>;
+/// Shared by the worker and what watches over it, which tells the tab if the worker fails.
+type Sink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 /// Receives text that a program put on the clipboard (OSC 52).
 type ClipboardSink = Box<dyn Fn(String) + Send>;
 /// Told of each command the smart command line runs, with the shell's directory.
@@ -215,6 +232,8 @@ enum WorkerMsg {
     Marker(Marker),
     /// The smart command line finished with its line. Only tests wait for the answer.
     CommandLine {
+        /// The prompt the action is for: at any other, it does nothing.
+        seq: u32,
         action: LineAction,
         reply: Option<Sender<Result<(), String>>>,
     },
@@ -228,7 +247,100 @@ enum WorkerMsg {
         back: bool,
         reply: Sender<Option<PathBuf>>,
     },
+    /// The event loop's thread is ending on a panic: the session has failed.
+    PtyFailed,
     Close,
+    /// A bug in the worker, for tests of what one does.
+    #[cfg(test)]
+    Panic,
+    /// Lets a test look into the worker.
+    #[cfg(test)]
+    Peek(Box<dyn FnOnce(&mut Worker) + Send>),
+}
+
+/// The lock's data, even if a thread panicked while holding it: what each lock here guards is a
+/// plain value, never left half changed, and a panic in one session must not spread to the
+/// others through a lock they share (REL-02).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Tells the tab, once, that its session failed (REL-02), and hangs up its shell: the event
+/// loop stops, and the pseudo-terminal goes with it. Kept apart from the worker, so it works
+/// when the worker itself is what panicked.
+#[derive(Clone)]
+struct Failure {
+    sink: Sink,
+    pty: EventLoopSender,
+    exited: Arc<AtomicBool>,
+    reported: Arc<AtomicBool>,
+}
+
+impl Failure {
+    fn report(&self) {
+        if self.reported.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.pty.send(Msg::Shutdown);
+        self.exited.store(true, Ordering::SeqCst);
+        (self.sink)(SessionEvent::Failed);
+    }
+}
+
+/// The terminal, shared with the event loop's thread. The worker reaches it only through locks
+/// that first repair what alacritty_terminal's own code can't take (REL-01): the screen on every
+/// lock, and the whole grid, scrollback included, for what may read that.
+#[derive(Clone)]
+struct Terminal {
+    term: Arc<FairMutex<Term<Listener>>>,
+    /// Counts the reads that handed output on to the parser.
+    output: Arc<AtomicU64>,
+    /// The count when the whole grid was last repaired.
+    repaired: Arc<AtomicU64>,
+}
+
+impl Terminal {
+    /// Locked, for what reads or changes the screen alone.
+    fn screen(&self) -> impl DerefMut<Target = Term<Listener>> + '_ {
+        self.lock(|_| false)
+    }
+
+    /// Locked, for what may read the scrollback.
+    fn all(&self) -> impl DerefMut<Target = Term<Listener>> + '_ {
+        self.lock(|_| true)
+    }
+
+    /// Locked, with the whole grid repaired too if `whole` says the lock reads the scrollback.
+    fn lock(
+        &self,
+        whole: impl FnOnce(&Term<Listener>) -> bool,
+    ) -> impl DerefMut<Target = Term<Listener>> + '_ {
+        // Output counted by now has been parsed once the lock is ours: the event loop's thread
+        // holds the terminal's lease from before it reads until it has parsed what it read.
+        let before = self.output.load(Ordering::SeqCst);
+        let mut term = self.term.lock();
+        term_core::repair::screen(&mut term);
+        if whole(&term)
+            && self.output.load(Ordering::SeqCst) != self.repaired.load(Ordering::SeqCst)
+        {
+            term_core::repair::all(&mut term);
+            // Output counted since may be parsed only later: it is repaired at the next look.
+            self.repaired.store(before, Ordering::SeqCst);
+        }
+        term
+    }
+}
+
+/// The thread of alacritty's event loop, which reads the pseudo-terminal and parses its output.
+type PtyThread = JoinHandle<(EventLoop<FilteredPty, Listener>, LoopState)>;
+
+/// Lets go of the event loop's thread without waiting on it. What it returns owns the
+/// pseudo-terminal, which waits for the shell to end as it is dropped: that is done on a thread
+/// of its own, as it would have been on the event loop's.
+fn let_go(thread: PtyThread) {
+    let _ = std::thread::Builder::new()
+        .name("pty-reaper".into())
+        .spawn(move || drop(thread.join()));
 }
 
 /// A program the smart command line has the shell run at its prompt, with the terminal, after
@@ -259,26 +371,35 @@ impl EventListener for Listener {
 /// passes the query and prompt-marker filters on the way to the parser, and that what can't reach
 /// a program that has gone is dropped.
 struct FilteredPty {
-    pty: Pty,
+    /// First, so that on a panic, the worker hears of it before `pty` waits for the shell.
     reader: FilteredReader,
+    pty: Pty,
     writer: PtyWriter,
 }
 
 /// Writes to the master side. Once no program has the terminal open, as when one exits just after
 /// a query, a write fails, and alacritty's event loop would stop on that before it reports the
 /// exit: the bytes, which have nowhere to go, are dropped instead.
-struct PtyWriter(File);
+struct PtyWriter {
+    file: File,
+    /// Counts the bytes written, or dropped, for the worker to tell how many still wait.
+    written: Arc<AtomicU64>,
+}
 
 impl Write for PtyWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self.0.write(buf) {
+        let wrote = match self.file.write(buf) {
             Err(err) if platform::terminal_closed(&err) => Ok(buf.len()),
             result => result,
+        };
+        if let Ok(n) = wrote {
+            self.written.fetch_add(n as u64, Ordering::SeqCst);
         }
+        wrote
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.file.flush()
     }
 }
 
@@ -298,17 +419,16 @@ const PTY_KEY: usize = 0;
 struct FilteredReader {
     /// The master side, shared with the pseudo-terminal.
     file: File,
-    filter: QueryFilter,
-    /// Only with shell integration.
-    markers: Option<MarkerFilter>,
+    filters: Filters,
     /// Filtered output not yet handed on, from `pos`.
     out: Vec<u8>,
     pos: usize,
-    /// Output between the two filters.
-    between: Vec<u8>,
     requests: Vec<Request>,
     found: Vec<Marker>,
     worker: Sender<WorkerMsg>,
+    /// Counts the reads that hand output on, for the worker to tell when the grid may have
+    /// changed since it last looked.
+    output: Arc<AtomicU64>,
     /// Output after a query that reads the terminal, not filtered yet.
     rest: Vec<u8>,
     /// Whether the worker is answering such a query.
@@ -317,6 +437,10 @@ struct FilteredReader {
     wake: PipeReader,
     waker: Arc<PipeWriter>,
 }
+
+/// Output that makes the event loop's thread panic, for tests of what a bug there does.
+#[cfg(test)]
+const PANIC_IN_PTY_THREAD: &str = "twominal-test:panic-in-the-pty-thread";
 
 /// Lets a filtered reader paused for a query go on once dropped, when the worker has answered
 /// the query or never will.
@@ -328,26 +452,90 @@ impl Drop for Resume {
     }
 }
 
+/// The filters a pseudo-terminal's output passes on its way to the parser, in order: the queries
+/// the session answers itself, the shell's prompt markers, and the limit on how long an OSC may
+/// be (REL-01), which sees the output exactly as the parser will.
+pub(crate) struct Filters {
+    queries: QueryFilter,
+    /// Only with shell integration.
+    markers: Option<MarkerFilter>,
+    osc: OscLimit,
+    /// Output between filters.
+    between: Vec<u8>,
+    marked: Vec<u8>,
+}
+
+impl Filters {
+    pub(crate) fn new(token: Option<&str>) -> Self {
+        Self {
+            queries: QueryFilter::default(),
+            markers: token.map(MarkerFilter::new),
+            osc: OscLimit::default(),
+            between: Vec::new(),
+            marked: Vec::new(),
+        }
+    }
+
+    /// Whether output with no `ESC` in it must pass the filters, rather than go on as it is.
+    pub(crate) fn holding(&self) -> bool {
+        self.queries.holding()
+            || self.markers.as_ref().is_some_and(MarkerFilter::holding)
+            || self.osc.holding()
+    }
+
+    /// Appends to `out` what of `input` goes on to the parser, and adds what the filters found
+    /// to `requests` and `found`. Returns how much of `input` was taken: all of it, unless the
+    /// filters stopped after a query that reads the terminal.
+    pub(crate) fn filter(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        requests: &mut Vec<Request>,
+        found: &mut Vec<Marker>,
+    ) -> usize {
+        self.between.clear();
+        let took = self.queries.filter(input, &mut self.between, requests);
+        let marked = match &mut self.markers {
+            Some(markers) => {
+                self.marked.clear();
+                markers.filter(&self.between, &mut self.marked, found);
+                &self.marked
+            }
+            None => &self.between,
+        };
+        self.osc.filter(marked, out);
+        took
+    }
+}
+
 impl FilteredPty {
-    fn new(pty: Pty, worker: Sender<WorkerMsg>, token: Option<&str>) -> io::Result<Self> {
+    fn new(
+        pty: Pty,
+        worker: Sender<WorkerMsg>,
+        token: Option<&str>,
+        output: Arc<AtomicU64>,
+        written: Arc<AtomicU64>,
+    ) -> io::Result<Self> {
         let (wake, waker) = io::pipe()?;
         platform::set_nonblocking(wake.as_raw_fd())?;
         let reader = FilteredReader {
             file: pty.file().try_clone()?,
-            filter: QueryFilter::default(),
-            markers: token.map(MarkerFilter::new),
+            filters: Filters::new(token),
             out: Vec::new(),
             pos: 0,
-            between: Vec::new(),
             requests: Vec::new(),
             found: Vec::new(),
             worker,
+            output,
             rest: Vec::new(),
             paused: false,
             wake,
             waker: Arc::new(waker),
         };
-        let writer = PtyWriter(pty.file().try_clone()?);
+        let writer = PtyWriter {
+            file: pty.file().try_clone()?,
+            written,
+        };
         Ok(Self {
             pty,
             reader,
@@ -356,27 +544,25 @@ impl FilteredPty {
     }
 }
 
-impl FilteredReader {
-    fn holding(&self) -> bool {
-        self.filter.holding() || self.markers.as_ref().is_some_and(MarkerFilter::holding)
+/// The event loop's thread drops the reader as it unwinds from a panic: the worker hears of it
+/// at once, rather than at its next look at the thread (REL-02).
+impl Drop for FilteredReader {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.worker.send(WorkerMsg::PtyFailed);
+        }
     }
+}
 
+impl FilteredReader {
     /// Filters `input` into `out`, and sends the worker what the filters found. The output after
     /// a query that reads the terminal waits in `rest` until the worker has answered it.
     fn take_in(&mut self, input: &[u8]) {
         self.out.clear();
         self.pos = 0;
-        let took = match &mut self.markers {
-            Some(markers) => {
-                self.between.clear();
-                let took = self
-                    .filter
-                    .filter(input, &mut self.between, &mut self.requests);
-                markers.filter(&self.between, &mut self.out, &mut self.found);
-                took
-            }
-            None => self.filter.filter(input, &mut self.out, &mut self.requests),
-        };
+        let took = self
+            .filters
+            .filter(input, &mut self.out, &mut self.requests, &mut self.found);
         self.rest.extend_from_slice(&input[took..]);
         // The filter stops after such a query, so it is the last.
         let paused = self.requests.last().is_some_and(Request::reads_terminal);
@@ -396,6 +582,16 @@ impl FilteredReader {
 
 impl Read for FilteredReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.read_filtered(buf);
+        if read.as_ref().is_ok_and(|&n| n > 0) {
+            self.output.fetch_add(1, Ordering::SeqCst);
+        }
+        read
+    }
+}
+
+impl FilteredReader {
+    fn read_filtered(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.pos < self.out.len() {
                 let len = buf.len().min(self.out.len() - self.pos);
@@ -419,8 +615,15 @@ impl Read for FilteredReader {
             if got == 0 {
                 return Ok(0);
             }
+            #[cfg(test)]
+            if buf[..got]
+                .windows(PANIC_IN_PTY_THREAD.len())
+                .any(|found| found == PANIC_IN_PTY_THREAD.as_bytes())
+            {
+                panic!("a bug in the event loop's thread, for a test");
+            }
             // Most output has no escape at all and goes on as it is.
-            if !self.holding() && !buf[..got].contains(&0x1b) {
+            if !self.filters.holding() && !buf[..got].contains(&0x1b) {
                 return Ok(got);
             }
             self.take_in(&buf[..got]);
@@ -536,7 +739,7 @@ pub struct SpawnOptions {
 
 /// The terminal's configuration. Programs may at most write the clipboard, never read it
 /// (SEC-05). The cursor is a blinking block until a program asks otherwise (Appendix C).
-fn term_config(scrollback: usize, allow_clipboard_writes: bool) -> Config {
+pub(crate) fn term_config(scrollback: usize, allow_clipboard_writes: bool) -> Config {
     Config {
         scrolling_history: scrollback,
         default_cursor_style: CursorStyle {
@@ -625,20 +828,46 @@ impl Sessions {
         let program_file = integration
             .as_ref()
             .and_then(|integration| integration.program_file.clone());
-        let pty = FilteredPty::new(pty, tx.clone(), token.as_deref())?;
+        let output = Arc::new(AtomicU64::new(0));
+        let written = Arc::new(AtomicU64::new(0));
+        let pty = FilteredPty::new(
+            pty,
+            tx.clone(),
+            token.as_deref(),
+            output.clone(),
+            written.clone(),
+        )?;
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let pty_tx = event_loop.channel();
-        event_loop.spawn();
+        let pty_thread = event_loop.spawn();
 
         let cwd = Arc::new(Mutex::new(Some(options.cwd)));
         let path_env = Arc::new(Mutex::new(None));
         let names = SharedNames::default();
         let adapter = integration.as_ref().map(|integration| integration.adapter);
         let exited = Arc::new(AtomicBool::new(false));
+        let failure = Failure {
+            sink: sink.clone(),
+            pty: pty_tx.clone(),
+            exited: exited.clone(),
+            reported: Arc::default(),
+        };
         let worker = Worker {
             rx,
-            term,
+            term: Terminal {
+                term,
+                output,
+                repaired: Arc::default(),
+            },
+            trimmed: 0,
+            sent: 0,
+            written,
+            last_bell: None,
+            titles_sent: None,
+            titles_due: None,
             pty: pty_tx,
+            pty_thread: Some(pty_thread),
+            failure: failure.clone(),
             master: master.clone(),
             sink,
             clipboard: options.clipboard,
@@ -687,7 +916,13 @@ impl Sessions {
         };
         std::thread::Builder::new()
             .name(format!("session-{id}"))
-            .spawn(move || worker.run())?;
+            .spawn(move || {
+                // A bug this session meets stops this session alone, its tab told (REL-02). The
+                // panic hook has kept a report (REL-05).
+                if panic::catch_unwind(AssertUnwindSafe(|| worker.run())).is_err() {
+                    failure.report();
+                }
+            })?;
 
         let session = Session {
             window: window.to_owned(),
@@ -700,18 +935,18 @@ impl Sessions {
             child,
             exited,
         };
-        self.sessions.lock().unwrap().insert(id, session);
+        lock(&self.sessions).insert(id, session);
         Ok(id)
     }
 
     /// Session `id`'s worker, for tests to talk to as the page does.
     #[cfg(test)]
     fn worker(&self, id: u64) -> Option<Sender<WorkerMsg>> {
-        Some(self.sessions.lock().unwrap().get(&id)?.tx.clone())
+        Some(lock(&self.sessions).get(&id)?.tx.clone())
     }
 
     fn send(&self, id: u64, msg: WorkerMsg) -> Result<(), String> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = lock(&self.sessions);
         let session = sessions
             .get(&id)
             .ok_or_else(|| format!("no session {id}"))?;
@@ -720,12 +955,14 @@ impl Sessions {
         Ok(())
     }
 
-    /// Hands the shell what the smart command line finished, in order with what was sent before
-    /// and after it. A shell no longer waiting at its prompt gets nothing.
-    pub fn command_line(&self, id: u64, action: LineAction) -> Result<(), String> {
+    /// Hands the shell what the smart command line finished at prompt `seq`, in order with what
+    /// was sent before and after it. A shell no longer waiting at that prompt gets nothing, so of
+    /// a run and a hand-off for one prompt only the first acts (REL-04).
+    pub fn command_line(&self, id: u64, seq: u32, action: LineAction) -> Result<(), String> {
         self.send(
             id,
             WorkerMsg::CommandLine {
+                seq,
                 action,
                 reply: None,
             },
@@ -734,61 +971,74 @@ impl Sessions {
 
     /// Has the shell run `program` at its prompt, then take back the smart command line's line as
     /// it was (SCL-63, SCL-64). A shell no longer waiting at its prompt runs nothing.
-    pub fn program(&self, id: u64, program: Program) -> Result<(), String> {
-        self.request(id, |reply| WorkerMsg::Program { program, reply })?
+    pub async fn program(&self, id: u64, program: Program) -> Result<(), String> {
+        let asked = self.ask(id, |reply| WorkerMsg::Program { program, reply })?;
+        answer(id, asked).await?
     }
 
     /// Moves through the directories the session's prompts were in, back or forth, and returns
     /// the one to go to; `None` when there is none (SCL-66).
-    pub fn directory_step(&self, id: u64, back: bool) -> Result<Option<PathBuf>, String> {
-        self.request(id, |reply| WorkerMsg::DirectoryStep { back, reply })
+    pub async fn directory_step(&self, id: u64, back: bool) -> Result<Option<PathBuf>, String> {
+        let asked = self.ask(id, |reply| WorkerMsg::DirectoryStep { back, reply })?;
+        answer(id, asked).await
     }
 
-    /// Sends a message that carries a reply channel and waits for the worker's answer.
-    fn request<R>(&self, id: u64, msg: impl FnOnce(Sender<R>) -> WorkerMsg) -> Result<R, String> {
+    /// Sends a message that carries a reply channel: where the worker's answer comes.
+    fn ask<R>(
+        &self,
+        id: u64,
+        msg: impl FnOnce(Sender<R>) -> WorkerMsg,
+    ) -> Result<Receiver<R>, String> {
         let (tx, rx) = mpsc::channel();
         self.send(id, msg(tx))?;
-        rx.recv_timeout(REPLY_TIMEOUT)
+        Ok(rx)
+    }
+
+    /// Sends a message that carries a reply channel and waits for the worker's answer, here.
+    #[cfg(test)]
+    fn request<R>(&self, id: u64, msg: impl FnOnce(Sender<R>) -> WorkerMsg) -> Result<R, String> {
+        self.ask(id, msg)?
+            .recv_timeout(REPLY_TIMEOUT)
             .map_err(|_| format!("session {id} did not answer"))
     }
 
     /// The working directory of the session's foreground process, or the last one known.
     pub fn cwd(&self, id: u64) -> Option<PathBuf> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = lock(&self.sessions);
         let session = sessions.get(&id)?;
         if session.exited.load(Ordering::Relaxed) {
-            return session.cwd.lock().unwrap().clone();
+            return lock(&session.cwd).clone();
         }
         platform::foreground_pgid(session.master.as_raw_fd())
             .and_then(platform::process_cwd)
-            .or_else(|| session.cwd.lock().unwrap().clone())
+            .or_else(|| lock(&session.cwd).clone())
     }
 
     /// The shell's `PATH`, once its integration reported it.
     pub fn shell_path(&self, id: u64) -> Option<String> {
-        let sessions = self.sessions.lock().unwrap();
-        let path_env = sessions.get(&id)?.path_env.lock().unwrap().clone();
+        let sessions = lock(&self.sessions);
+        let path_env = lock(&sessions.get(&id)?.path_env).clone();
         path_env
     }
 
     /// The shell's aliases, functions, builtins and options, once its integration reported
     /// them.
     pub fn shell_names(&self, id: u64) -> Option<Arc<ShellNames>> {
-        let sessions = self.sessions.lock().unwrap();
-        let names = sessions.get(&id)?.names.lock().unwrap().clone();
+        let sessions = lock(&self.sessions);
+        let names = lock(&sessions.get(&id)?.names).clone();
         names
     }
 
     /// The adapter of the session's shell, if it runs with integration.
     pub fn adapter(&self, id: u64) -> Option<Adapter> {
-        self.sessions.lock().unwrap().get(&id)?.adapter
+        lock(&self.sessions).get(&id)?.adapter
     }
 
     /// The name of the program running in the session, or `None` while the shell is idle at
     /// its prompt or has exited (TERM-13).
     pub fn busy_program(&self, id: u64) -> Option<String> {
         let (master, child) = {
-            let sessions = self.sessions.lock().unwrap();
+            let sessions = lock(&self.sessions);
             let session = sessions.get(&id)?;
             if session.exited.load(Ordering::Relaxed) {
                 return None;
@@ -807,21 +1057,21 @@ impl Sessions {
 
     /// The programs running in any session, for confirming a quit.
     pub fn busy_programs(&self) -> Vec<String> {
-        let ids: Vec<u64> = self.sessions.lock().unwrap().keys().copied().collect();
+        let ids: Vec<u64> = lock(&self.sessions).keys().copied().collect();
         ids.into_iter()
             .filter_map(|id| self.busy_program(id))
             .collect()
     }
 
     fn close(&self, id: u64) {
-        if let Some(session) = self.sessions.lock().unwrap().remove(&id) {
+        if let Some(session) = lock(&self.sessions).remove(&id) {
             let _ = session.tx.send(WorkerMsg::Close);
         }
     }
 
     /// Gives every session the colours of the effective theme (THM-02, THM-06).
     pub fn set_palette(&self, palette: Palette, dark: bool) {
-        for session in self.sessions.lock().unwrap().values() {
+        for session in lock(&self.sessions).values() {
             let _ = session.tx.send(WorkerMsg::Palette { palette, dark });
         }
     }
@@ -829,7 +1079,7 @@ impl Sessions {
     /// Gives every running session the settings' scrollback length and clipboard access, as new
     /// ones get them (SET-02).
     pub fn set_options(&self, scrollback: usize, clipboard_writes: bool) {
-        for session in self.sessions.lock().unwrap().values() {
+        for session in lock(&self.sessions).values() {
             let _ = session.tx.send(WorkerMsg::Options {
                 scrollback,
                 clipboard_writes,
@@ -839,7 +1089,7 @@ impl Sessions {
 
     /// Ends every session of a window, e.g. when it closes or its page reloads.
     pub fn close_window(&self, window: &str) {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = lock(&self.sessions);
         sessions.retain(|_, session| {
             let keep = session.window != window;
             if !keep {
@@ -848,6 +1098,16 @@ impl Sessions {
             keep
         });
     }
+}
+
+/// Waits for session `id`'s worker to answer. Never on the main thread or the async runtime's
+/// threads, which every session's commands share: a session whose worker is stuck or gone holds
+/// up only the command waiting on it, and that for [`REPLY_TIMEOUT`] at most (REL-02).
+async fn answer<R: Send + 'static>(id: u64, answer: Receiver<R>) -> Result<R, String> {
+    tauri::async_runtime::spawn_blocking(move || answer.recv_timeout(REPLY_TIMEOUT))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|_| format!("session {id} did not answer"))
 }
 
 /// Find's state while the find bar is open.
@@ -968,10 +1228,31 @@ impl FindState {
     }
 }
 
+/// The worker lets go of the event loop's thread as it ends, a panic included.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(thread) = self.pty_thread.take() {
+            let_go(thread);
+        }
+    }
+}
+
 struct Worker {
     rx: Receiver<WorkerMsg>,
-    term: Arc<FairMutex<Term<Listener>>>,
+    term: Terminal,
+    /// How many reads of output had been counted when combining marks were last trimmed.
+    trimmed: u64,
+    /// Bytes sent to the program, and those of them written, or dropped as it had gone.
+    sent: u64,
+    written: Arc<AtomicU64>,
+    last_bell: Option<Instant>,
+    /// When titles last went to the tab, and when the latest is due to, if it waits.
+    titles_sent: Option<Instant>,
+    titles_due: Option<Instant>,
     pty: EventLoopSender,
+    /// Until it has ended and been looked at.
+    pty_thread: Option<PtyThread>,
+    failure: Failure,
     master: Arc<File>,
     sink: Sink,
     clipboard: ClipboardSink,
@@ -1105,6 +1386,12 @@ impl Worker {
             }
             let turn = Instant::now();
             let frames_before = self.last_frame;
+            // Looked at before taking what is queued: an event loop that ends as it should has
+            // sent `Exit` by then.
+            let pty_ended = self
+                .pty_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished);
             // Take everything already queued before drawing, so bursts become one frame.
             while self.running {
                 match self.rx.try_recv() {
@@ -1112,12 +1399,17 @@ impl Worker {
                     Err(_) => break,
                 }
             }
+            if self.running && pty_ended && !self.exited.load(Ordering::SeqCst) {
+                self.pty_thread_ended();
+            }
             if self.running {
                 // A hidden tab draws no frames; copy mode keeps to its text all the same.
                 if self.copy.is_some() && self.dirty && !self.visible {
                     let shared = self.term.clone();
-                    self.follow_copy(&mut shared.lock());
+                    self.follow_copy(&mut shared.all());
                 }
+                self.trim_marks();
+                self.titles_if_due();
                 self.recount_if_due();
                 self.confirm_if_due();
                 self.render_if_due();
@@ -1128,6 +1420,31 @@ impl Worker {
                 turns.add(turn.elapsed(), self.last_frame != frames_before);
             }
         }
+    }
+
+    /// The event loop's thread ended without `Exit`, and without being told to stop. An error
+    /// reading or writing the pseudo-terminal ends it, which counts as the shell exiting; or
+    /// else a panic did, and the session has failed.
+    fn pty_thread_ended(&mut self) {
+        let Some(thread) = self.pty_thread.take() else {
+            return;
+        };
+        match thread.join() {
+            Ok(ended) => {
+                // The pseudo-terminal waits for the shell to end as it is dropped.
+                let _ = std::thread::Builder::new()
+                    .name("pty-reaper".into())
+                    .spawn(move || drop(ended));
+                self.handle_term_event(Event::Exit);
+            }
+            Err(_) => self.fail(),
+        }
+    }
+
+    /// The session has failed: the tab is told, the shell hung up, and the worker stops.
+    fn fail(&mut self) {
+        self.failure.report();
+        self.running = false;
     }
 
     fn next_deadline(&self) -> Instant {
@@ -1153,6 +1470,9 @@ impl Worker {
         if let Some(confirm_by) = self.confirm_by {
             deadline = deadline.min(confirm_by);
         }
+        if let Some(due) = self.titles_due {
+            deadline = deadline.min(due);
+        }
         deadline
     }
 
@@ -1163,11 +1483,13 @@ impl Worker {
                 self.typed(&bytes);
                 self.write(bytes);
             }
-            WorkerMsg::Report(bytes) => {
-                let _ = self.pty.send(Msg::Input(bytes.into()));
-            }
+            WorkerMsg::Report(bytes) => self.input(bytes),
             WorkerMsg::Paste(text) => {
-                let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+                let bracketed = self
+                    .term
+                    .screen()
+                    .mode()
+                    .contains(TermMode::BRACKETED_PASTE);
                 let bytes = paste_bytes(&text, bracketed);
                 self.typed(&bytes);
                 self.write(bytes);
@@ -1179,12 +1501,14 @@ impl Worker {
                     rows: usize::from(size.num_lines),
                 };
                 let shared = self.term.clone();
-                let mut term = shared.lock();
+                let mut term = shared.all();
                 let cell = match self.follow_copy(&mut term) {
                     true => self.copy.as_ref().map(|copy| copy.view_cell(&term)),
                     false => None,
                 };
                 term.resize(grid);
+                // Narrowing can move a wide character's spacer to the start of a line.
+                term_core::repair::all(&mut term);
                 if let (Some(copy), Some(cell)) = (&mut self.copy, cell) {
                     copy.resized(&mut term, cell);
                 }
@@ -1210,8 +1534,9 @@ impl Worker {
             }
             WorkerMsg::FrameShown => self.frame_in_flight = None,
             WorkerMsg::Focus(focused) => {
-                if let Some(report) = term_core::focus_report(&self.term.lock(), focused) {
-                    let _ = self.pty.send(Msg::Input(report.into()));
+                let report = term_core::focus_report(&self.term.screen(), focused);
+                if let Some(report) = report {
+                    self.input(report.into());
                 }
             }
             WorkerMsg::Select {
@@ -1221,24 +1546,24 @@ impl Worker {
                 right,
             } => {
                 self.end_copy();
-                select::start(&mut self.term.lock(), kind, row, col, right);
+                select::start(&mut self.term.all(), kind, row, col, right);
                 self.dirty = true;
             }
             WorkerMsg::ExtendSelection { row, col, right } => {
-                select::extend(&mut self.term.lock(), row, col, right);
+                select::extend(&mut self.term.all(), row, col, right);
                 self.dirty = true;
             }
             WorkerMsg::ClearSelection => {
-                select::clear(&mut self.term.lock());
+                select::clear(&mut self.term.screen());
                 self.dirty = true;
             }
             WorkerMsg::SelectAll => {
                 self.end_copy();
-                select::select_all(&mut self.term.lock());
+                select::select_all(&mut self.term.all());
                 self.dirty = true;
             }
             WorkerMsg::Copy(reply) => {
-                let _ = reply.send(select::text(&self.term.lock()));
+                let _ = reply.send(select::text(&self.term.all()));
             }
             WorkerMsg::CopyMode(command) => self.copy_mode(command),
             WorkerMsg::Find {
@@ -1275,7 +1600,7 @@ impl Worker {
                 clipboard_writes,
             } => {
                 let shared = self.term.clone();
-                let mut term = shared.lock();
+                let mut term = shared.all();
                 // Copy mode keeps more history while it is on; it ends here, as the limit
                 // changes under it.
                 self.leave_copy(&mut term);
@@ -1290,10 +1615,10 @@ impl Worker {
                 drop(resume);
             }
             WorkerMsg::Marker(Marker::Path(path)) => {
-                *self.path_env.lock().unwrap() = Some(path);
+                *lock(&self.path_env) = Some(path);
             }
             WorkerMsg::Marker(Marker::Names(names)) => {
-                *self.names.lock().unwrap() = Some(Arc::from(names));
+                *lock(&self.names) = Some(Arc::from(names));
             }
             WorkerMsg::Marker(Marker::Editor(editor)) => self.editor = Some(editor),
             WorkerMsg::Marker(marker) => {
@@ -1316,8 +1641,8 @@ impl Worker {
                 }
                 self.dirty = true;
             }
-            WorkerMsg::CommandLine { action, reply } => {
-                let result = self.command_line(action);
+            WorkerMsg::CommandLine { seq, action, reply } => {
+                let result = self.command_line(seq, action);
                 match reply {
                     Some(reply) => {
                         let _ = reply.send(result);
@@ -1348,6 +1673,11 @@ impl Worker {
                 self.program_finished();
                 self.running = false;
             }
+            WorkerMsg::PtyFailed => self.fail(),
+            #[cfg(test)]
+            WorkerMsg::Panic => panic!("a bug in the worker, for a test"),
+            #[cfg(test)]
+            WorkerMsg::Peek(look) => look(self),
         }
     }
 
@@ -1380,20 +1710,14 @@ impl Worker {
                 self.publish_titles();
             }
             // Replies to device status and attribute queries; programs wait for these.
-            Event::PtyWrite(text) => {
-                let _ = self.pty.send(Msg::Input(text.into_bytes().into()));
-            }
-            Event::TextAreaSizeRequest(format) => {
-                let _ = self
-                    .pty
-                    .send(Msg::Input(format(self.size).into_bytes().into()));
-            }
+            Event::PtyWrite(text) => self.reply(text.as_bytes()),
+            Event::TextAreaSizeRequest(format) => self.reply(format(self.size).as_bytes()),
             // A colour query (OSC 4, 10, 11, 12) is answered with the colour the program set, or
             // else the theme's (THM-06), so Vim and Neovim can tell a light background (VIM-24).
             Event::ColorRequest(index, format) => {
-                let set = self.term.lock().colors()[index];
+                let set = self.term.screen().colors()[index];
                 let color = set.unwrap_or_else(|| self.palette.color(index));
-                let _ = self.pty.send(Msg::Input(format(color).into_bytes().into()));
+                self.reply(format(color).as_bytes());
             }
             // macOS has one clipboard, which Vim there calls both `*` and `+`. So a write to the
             // primary selection, as Neovim's OSC 52 provider sends `"*y`, lands there too (VIM-23).
@@ -1401,7 +1725,7 @@ impl Worker {
             // Programs never read the clipboard (SEC-05). The terminal is configured not to ask,
             // and a request that got through anyway is dropped unanswered.
             Event::ClipboardLoad(..) => {}
-            Event::Bell => (self.sink)(SessionEvent::Bell),
+            Event::Bell => self.bell(),
             Event::ChildExit(status) => self.exit_code = status.code(),
             Event::Exit => {
                 if self.dirty && self.visible {
@@ -1420,8 +1744,31 @@ impl Worker {
     }
 
     /// Answers a program without moving the view, like alacritty's own replies.
-    fn reply(&self, bytes: &[u8]) {
-        let _ = self.pty.send(Msg::Input(bytes.to_vec().into()));
+    /// Answers are dropped while too much waits to be written (REL-01).
+    fn reply(&mut self, bytes: &[u8]) {
+        let unwritten = self.sent - self.written.load(Ordering::SeqCst);
+        if unwritten <= MAX_UNWRITTEN {
+            self.input(bytes.to_vec());
+        }
+    }
+
+    /// Sends the program `bytes`, as they are.
+    fn input(&mut self, bytes: Vec<u8>) {
+        self.sent += bytes.len() as u64;
+        let _ = self.pty.send(Msg::Input(bytes.into()));
+    }
+
+    /// Rings, unless it rang a moment ago (REL-01).
+    fn bell(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_bell
+            .is_some_and(|last| now < last + BELL_INTERVAL)
+        {
+            return;
+        }
+        self.last_bell = Some(now);
+        (self.sink)(SessionEvent::Bell);
     }
 
     /// Answers what the query filter took out of the output, or follows a mode it noted.
@@ -1445,7 +1792,7 @@ impl Worker {
             Request::KeyboardPop(count) => self.keyboard.pop(count),
             Request::KeyboardSet(flags, how) => self.keyboard.set(flags, how),
             Request::Setting(setting) => {
-                let report = term_core::setting_report(&self.term.lock(), &setting);
+                let report = term_core::setting_report(&self.term.screen(), &setting);
                 self.reply(&report);
             }
             Request::Capabilities(names) => {
@@ -1538,13 +1885,13 @@ impl Worker {
         }
     }
 
-    /// Hands the shell what the smart command line finished, while it waits at its prompt.
-    fn command_line(&mut self, action: LineAction) -> Result<(), String> {
+    /// Hands the shell what the smart command line finished, while it waits at prompt `seq`.
+    fn command_line(&mut self, seq: u32, action: LineAction) -> Result<(), String> {
         let Some(adapter) = self.adapter else {
             return Err("The shell runs without integration.".into());
         };
-        if self.tracker.state() != LineState::Prompt {
-            return Err("The shell isn’t waiting at its prompt.".into());
+        if self.tracker.state() != LineState::Prompt || self.tracker.seq() != seq {
+            return Err("The shell isn’t waiting at that prompt.".into());
         }
         match action {
             LineAction::Run { text } => {
@@ -1552,7 +1899,7 @@ impl Worker {
                 self.tracker.submitted();
                 if self.on_command.is_some() {
                     let cwd = self.shell_group().and_then(platform::process_cwd);
-                    let cwd = cwd.or_else(|| self.cwd.lock().unwrap().clone());
+                    let cwd = cwd.or_else(|| lock(&self.cwd).clone());
                     if let Some(on_command) = &self.on_command {
                         on_command(&text, cwd);
                     }
@@ -1587,13 +1934,13 @@ impl Worker {
         if self.offset > 0 && self.copy.is_none() {
             self.scroll(Scroll::Bottom);
         }
-        let _ = self.pty.send(Msg::Input(bytes.into()));
+        self.input(bytes);
     }
 
     /// Scrolls the view on the user's behalf. Copy mode's cursor stays in view.
     fn scroll(&mut self, scroll: Scroll) {
         let shared = self.term.clone();
-        let mut term = shared.lock();
+        let mut term = shared.all();
         let copying = self.follow_copy(&mut term);
         term.scroll_display(scroll);
         if let Some(copy) = self.copy.as_mut().filter(|_| copying) {
@@ -1616,7 +1963,7 @@ impl Worker {
             self.find = None;
             return FindStatus::default();
         };
-        let count = find::Count::new(&self.term.lock());
+        let count = find::Count::new(&self.term.all());
         self.find = Some(FindState::new(regex, count));
         let until = Instant::now() + FIND_REPLY_BUDGET;
         while self.count_step() && Instant::now() < until {}
@@ -1636,7 +1983,7 @@ impl Worker {
             return false;
         }
         let shared = self.term.clone();
-        let mut term = shared.lock();
+        let mut term = shared.all();
         if let Some(found) = find.count_step(&term) {
             term.scroll_to_point(*found.start());
             self.offset = term.grid().display_offset();
@@ -1653,7 +2000,7 @@ impl Worker {
             return FindStatus::default();
         };
         if find.stale.is_some() && find.count.is_none() {
-            find.count = Some(find::Count::new(&self.term.lock()));
+            find.count = Some(find::Count::new(&self.term.all()));
             find.stale = None;
         }
         while self.count_step() {}
@@ -1669,7 +2016,7 @@ impl Worker {
                 (_, false) => 0,
             };
             let found = find.matches[index].clone();
-            let mut term = self.term.lock();
+            let mut term = self.term.all();
             term.scroll_to_point(if up { *found.start() } else { *found.end() });
             find.focused = Some((found, Some(index)));
             self.offset = term.grid().display_offset();
@@ -1683,7 +2030,7 @@ impl Worker {
     fn recount_if_due(&mut self) {
         let Some(find) = &mut self.find else { return };
         if find.recount_due().is_some_and(|due| Instant::now() >= due) {
-            find.count = Some(find::Count::new(&self.term.lock()));
+            find.count = Some(find::Count::new(&self.term.all()));
             find.stale = None;
         }
         self.count_step();
@@ -1691,7 +2038,7 @@ impl Worker {
 
     /// The hyperlink or the token under viewport cell `(row, col)`.
     fn link_at(&self, row: usize, col: usize) -> Option<FoundLink> {
-        let term = self.term.lock();
+        let term = self.term.all();
         let point = select::grid_point(&term, row, col);
         let (explicit, found) = match links::hyperlink_at(&term, point) {
             Some(found) => (true, found),
@@ -1708,7 +2055,7 @@ impl Worker {
     fn copy_mode(&mut self, command: CopyCommand) {
         self.dirty = true;
         let shared = self.term.clone();
-        let mut term = shared.lock();
+        let mut term = shared.all();
         if let CopyCommand::Enter { seq } = command {
             self.leave_copy(&mut term);
             self.find = None;
@@ -1805,7 +2152,7 @@ impl Worker {
     fn end_copy(&mut self) {
         if self.copy.is_some() {
             let shared = self.term.clone();
-            self.leave_copy(&mut shared.lock());
+            self.leave_copy(&mut shared.all());
         }
     }
 
@@ -1821,7 +2168,7 @@ impl Worker {
     fn current_dir(&self) -> Option<PathBuf> {
         platform::foreground_pgid(self.master.as_raw_fd())
             .and_then(platform::process_cwd)
-            .or_else(|| self.cwd.lock().unwrap().clone())
+            .or_else(|| lock(&self.cwd).clone())
     }
 
     /// Tells the tab once the shell waits for input, after the frame that shows its prompt.
@@ -1870,7 +2217,10 @@ impl Worker {
 
     fn render(&mut self) {
         let shared = self.term.clone();
-        let mut term = shared.lock();
+        // A frame reads the scrollback when it shows some, or when what it marks may be there.
+        let marking = self.find.is_some() || self.copy.is_some();
+        let mut term = shared
+            .lock(|term| marking || term.selection.is_some() || term.grid().display_offset() > 0);
         self.follow_copy(&mut term);
         let mut frame = term_core::frame(&mut term, self.force_full);
         // While scrolled back, output keeps the view still by raising the display offset as it
@@ -1948,17 +2298,49 @@ impl Worker {
         let cwd = pgid.and_then(platform::process_cwd);
         self.titles.update_process(pgid, program, cwd);
         if let Some(cwd) = self.titles.cwd() {
-            *self.cwd.lock().unwrap() = Some(cwd.to_owned());
+            *lock(&self.cwd) = Some(cwd.to_owned());
         }
         self.publish_titles();
     }
 
+    /// Tells the tab of its titles, if they changed: now, or once a moment has passed since it
+    /// was last told (REL-01).
     fn publish_titles(&mut self) {
+        let now = Instant::now();
+        match self.titles_sent {
+            Some(sent) if now < sent + TITLE_INTERVAL => {
+                self.titles_due = Some(sent + TITLE_INTERVAL);
+            }
+            _ => self.send_titles(now),
+        }
+    }
+
+    fn titles_if_due(&mut self) {
+        let now = Instant::now();
+        if self.titles_due.is_some_and(|due| now >= due) {
+            self.send_titles(now);
+        }
+    }
+
+    fn send_titles(&mut self, now: Instant) {
+        self.titles_due = None;
         let titles = self.titles.compose(&self.home, &self.app_name);
         if self.published.as_ref() != Some(&titles) {
             self.published = Some(titles.clone());
+            self.titles_sent = Some(now);
             (self.sink)(SessionEvent::Title(titles));
         }
+    }
+
+    /// Keeps combining marks to a few a cell (REL-01), once output has come, hidden or not.
+    fn trim_marks(&mut self) {
+        let output = self.term.output.load(Ordering::SeqCst);
+        if output == self.trimmed {
+            return;
+        }
+        term_core::repair::trim_marks(&mut self.term.screen());
+        // Output counted since may be parsed only later: it is trimmed at the next turn.
+        self.trimmed = output;
     }
 }
 
@@ -1982,7 +2364,7 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 fn window_size(cols: u16, rows: u16, cell_width: f64, cell_height: f64) -> WindowSize {
     let cell = |px: f64| px.round().clamp(1.0, 60.0) as u16;
     WindowSize {
-        num_cols: cols.clamp(1, 1000),
+        num_cols: cols.clamp(term_core::MIN_COLUMNS as u16, 1000),
         num_lines: rows.clamp(1, 1000),
         cell_width: cell(cell_width),
         cell_height: cell(cell_height),
@@ -2058,7 +2440,7 @@ pub async fn session_spawn(
         on_command: Some(log.0.clone()),
         private: private.unwrap_or(false),
     };
-    let sink: Sink = Box::new(move |event| {
+    let sink: Sink = Arc::new(move |event| {
         let _ = on_event.send(event);
     });
     sessions
@@ -2078,9 +2460,10 @@ pub fn session_input(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
 pub fn session_command_line(
     sessions: State<'_, Sessions>,
     id: u64,
+    seq: u32,
     action: LineAction,
 ) -> Result<(), String> {
-    sessions.command_line(id, action)
+    sessions.command_line(id, seq, action)
 }
 
 /// Sends a mouse report (TERM-03), as raw bytes: legacy reports are not UTF-8.
@@ -2198,7 +2581,7 @@ pub fn session_select_all(sessions: State<'_, Sessions>, id: u64) -> Result<(), 
 /// Copies the selection as plain text. Returns whether there was anything to copy.
 #[tauri::command]
 pub async fn session_copy(sessions: State<'_, Sessions>, id: u64) -> Result<bool, String> {
-    match sessions.request(id, WorkerMsg::Copy)? {
+    match answer(id, sessions.ask(id, WorkerMsg::Copy)?).await? {
         Some(text) if platform::clipboard::write_text(&text) => Ok(true),
         Some(_) => Err("Couldn’t write to the clipboard.".into()),
         None => Ok(false),
@@ -2223,11 +2606,12 @@ pub async fn session_find(
     query: String,
     case_sensitive: bool,
 ) -> Result<FindStatus, String> {
-    sessions.request(id, |reply| WorkerMsg::Find {
+    let asked = sessions.ask(id, |reply| WorkerMsg::Find {
         query,
         case_sensitive,
         reply,
-    })
+    })?;
+    answer(id, asked).await
 }
 
 /// Focuses the next match up (older) or down (newer).
@@ -2237,7 +2621,8 @@ pub async fn session_find_step(
     id: u64,
     up: bool,
 ) -> Result<FindStatus, String> {
-    sessions.request(id, |reply| WorkerMsg::FindStep { up, reply })
+    let asked = sessions.ask(id, |reply| WorkerMsg::FindStep { up, reply })?;
+    answer(id, asked).await
 }
 
 #[tauri::command]
@@ -2253,7 +2638,8 @@ pub async fn session_link_at(
     row: usize,
     col: usize,
 ) -> Result<Option<Link>, String> {
-    let Some(found) = sessions.request(id, |reply| WorkerMsg::LinkAt { row, col, reply })? else {
+    let asked = sessions.ask(id, |reply| WorkerMsg::LinkAt { row, col, reply })?;
+    let Some(found) = answer(id, asked).await? else {
         return Ok(None);
     };
     Ok(resolve_link(found, sessions.cwd(id)))
@@ -2320,7 +2706,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker: Arc<std::sync::OnceLock<Sender<WorkerMsg>>> = Arc::default();
         let acknowledge = worker.clone();
-        let sink: Sink = Box::new(move |event| {
+        let sink: Sink = Arc::new(move |event| {
             if let (SessionEvent::Frame(_), Some(worker)) = (&event, acknowledge.get()) {
                 let _ = worker.send(WorkerMsg::FrameShown);
             }
@@ -2335,7 +2721,7 @@ mod tests {
     /// Starts a session whose frames the page never says it has taken in.
     fn spawn_unacknowledged(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
         let (tx, rx) = mpsc::channel();
-        let sink: Sink = Box::new(move |event| {
+        let sink: Sink = Arc::new(move |event| {
             let _ = tx.send(event);
         });
         sessions.spawn("win-test", options, sink).unwrap();
@@ -2461,12 +2847,416 @@ mod tests {
                     }
                 }
                 SessionEvent::Exited { code } => return (text, code),
+                SessionEvent::Failed => panic!("the session failed"),
                 SessionEvent::Title(_)
                 | SessionEvent::Bell
                 | SessionEvent::Ready
                 | SessionEvent::CommandLine { .. } => {}
             }
         }
+    }
+
+    /// Waits for `Failed` from `rx`; what came before it, and whether anything but frames came
+    /// after it, within a moment.
+    fn until_failed(rx: &Receiver<SessionEvent>) -> Vec<SessionEvent> {
+        let mut before = Vec::new();
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the session should fail")
+            {
+                SessionEvent::Failed => break,
+                event => before.push(event),
+            }
+        }
+        // Once only, and the tab hears nothing more of the session.
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        before
+    }
+
+    /// Whether process `pid` is gone, within 5 s.
+    fn ends(pid: i32) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            // SAFETY: signal 0 only checks whether the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The child of session `id`, the first process on its terminal.
+    fn child_of(sessions: &Sessions, id: u64) -> i32 {
+        lock(&sessions.sessions).get(&id).unwrap().child
+    }
+
+    #[test]
+    fn a_bug_in_one_session_stops_it_alone() {
+        let sessions = Sessions::default();
+        let failing = spawn(&sessions, "/bin/sh", &["-c", "echo started; sleep 30"]);
+        let other = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", "read line; printf 'got:%s' \"$line\""],
+        );
+        let shell = child_of(&sessions, 1);
+        frame_where(&failing, |frame| {
+            frame
+                .lines
+                .iter()
+                .any(|row| row.1.iter().any(|run| run.1.contains("started")))
+        });
+
+        sessions.send(1, WorkerMsg::Panic).unwrap();
+        until_failed(&failing);
+        assert!(ends(shell), "its shell was hung up");
+        // Asking it something fails at once, rather than after the time limit.
+        let asked = Instant::now();
+        assert!(sessions.request(1, WorkerMsg::Copy).is_err());
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert!(lock(&sessions.sessions)[&1].exited.load(Ordering::SeqCst));
+        sessions.close(1);
+
+        // The other session goes on as if nothing happened.
+        sessions
+            .send(2, WorkerMsg::Input(b"ping\r".to_vec()))
+            .unwrap();
+        let (text, code) = collect_until_exit(&other);
+        assert!(text.contains("got:ping"), "frames were: {text:?}");
+        assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn a_bug_while_reading_output_stops_that_session_alone() {
+        let sessions = Sessions::default();
+        let failing = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                "sleep 0.2; printf '%s' \"$0\"; sleep 30",
+                PANIC_IN_PTY_THREAD,
+            ],
+        );
+        let other = spawn(&sessions, "/bin/sh", &["-c", "sleep 1; printf still-here"]);
+        let shell = child_of(&sessions, 1);
+        until_failed(&failing);
+        assert!(ends(shell), "its shell was hung up");
+        let (text, code) = collect_until_exit(&other);
+        assert!(text.contains("still-here"), "frames were: {text:?}");
+        assert_eq!(code, Some(0));
+    }
+
+    /// What `look` finds in session `id`'s worker.
+    fn peek<R: Send + 'static>(
+        sessions: &Sessions,
+        id: u64,
+        look: impl FnOnce(&mut Worker) -> R + Send + 'static,
+    ) -> R {
+        sessions
+            .request(id, |reply| {
+                WorkerMsg::Peek(Box::new(move |worker| {
+                    let _ = reply.send(look(worker));
+                }))
+            })
+            .unwrap()
+    }
+
+    /// Waits for a frame from `rx` that shows `text`.
+    fn shows(rx: &Receiver<SessionEvent>, text: &str) -> Frame {
+        frame_where(rx, |frame| {
+            frame.lines.iter().any(|row| {
+                row.1
+                    .iter()
+                    .map(|run| run.1.as_str())
+                    .collect::<String>()
+                    .contains(text)
+            })
+        })
+    }
+
+    #[test]
+    fn a_flood_of_bells_rings_a_few_times_a_second() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                "yes \"$(printf '\\a')\" | head -c 2000000; sleep 1; printf done",
+            ],
+        );
+        let started = Instant::now();
+        let mut bells = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("an event") {
+                SessionEvent::Bell => bells += 1,
+                SessionEvent::Frame(frame) => {
+                    let text: String = frame
+                        .lines
+                        .iter()
+                        .flat_map(|row| &row.1)
+                        .map(|run| run.1.as_str())
+                        .collect();
+                    if text.contains("done") {
+                        break;
+                    }
+                }
+                SessionEvent::Exited { .. } | SessionEvent::Failed => panic!("ended first"),
+                _ => {}
+            }
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        assert!(bells >= 1);
+        assert!(
+            f64::from(bells) <= seconds * 10.0 + 2.0,
+            "{bells} bells in {seconds:.1} s"
+        );
+    }
+
+    #[test]
+    fn a_flood_of_titles_reaches_the_tab_a_few_at_a_time_the_last_one_last() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do printf '\\033]2;title %s\\007' $i; i=$((i+1)); done; printf '\\033]2;last\\007done'; sleep 5",
+            ],
+        );
+        let started = Instant::now();
+        let mut titles = Vec::new();
+        let mut done = None;
+        while done.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(200)) {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("an event") {
+                SessionEvent::Title(title) => titles.push(title.tab),
+                SessionEvent::Frame(frame) => {
+                    let text: String = frame
+                        .lines
+                        .iter()
+                        .flat_map(|row| &row.1)
+                        .map(|run| run.1.as_str())
+                        .collect();
+                    if text.contains("done") && done.is_none() {
+                        done = Some(Instant::now());
+                    }
+                }
+                SessionEvent::Exited { .. } | SessionEvent::Failed => panic!("ended first"),
+                _ => {}
+            }
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        assert!(
+            titles.len() as f64 <= seconds * 20.0 + 3.0,
+            "{} titles in {seconds:.1} s",
+            titles.len()
+        );
+        assert_eq!(
+            titles.last().map(String::as_str),
+            Some("last"),
+            "{titles:?}"
+        );
+    }
+
+    #[test]
+    fn answers_to_a_program_that_never_reads_them_stop_piling_up() {
+        let sessions = Sessions::default();
+        // A million queries, a few MB of answers, none read.
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                "yes \"$(printf '\\033[c')\" | head -c 4000000; printf done; sleep 30",
+            ],
+        );
+        shows(&rx, "done");
+        let unwritten = peek(&sessions, 1, |worker| {
+            worker.sent - worker.written.load(Ordering::SeqCst)
+        });
+        assert!(unwritten <= MAX_UNWRITTEN + 64, "{unwritten} bytes wait");
+        // What the user types still goes, beyond the limit.
+        let before = peek(&sessions, 1, |worker| worker.sent);
+        sessions
+            .send(1, WorkerMsg::Input(vec![b'x'; 4096]))
+            .unwrap();
+        let after = peek(&sessions, 1, |worker| worker.sent);
+        assert!(after >= before + 4096, "typing is never dropped");
+    }
+
+    #[test]
+    fn an_osc_that_never_ends_is_dropped_and_output_goes_on() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                "printf '\\033]2;'; head -c 3000000 /dev/zero | tr '\\0' x; printf '\\007after'; sleep 30",
+            ],
+        );
+        let mut title = None;
+        let frame = frame_where(&rx, |frame| {
+            frame.lines.iter().any(|row| {
+                row.1
+                    .iter()
+                    .map(|run| run.1.as_str())
+                    .collect::<String>()
+                    .contains("after")
+            })
+        });
+        assert!(frame
+            .lines
+            .iter()
+            .all(|row| !row.1.iter().any(|run| run.1.contains("xxxx"))));
+        while let Ok(event) = rx.try_recv() {
+            if let SessionEvent::Title(titles) = event {
+                title = Some(titles.tab);
+            }
+        }
+        assert!(
+            title.as_ref().is_none_or(|title| title.len() < 4096),
+            "{title:?}"
+        );
+    }
+
+    #[test]
+    fn half_a_wide_character_deleted_harms_nothing() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", "printf '\\033[H中\\033[H\\033[Pok\\033[H'; sleep 30"],
+        );
+        shows(&rx, "ok");
+        // Drawing, ⌘-hover, selecting and copying, Find and copy mode, all from column 0.
+        assert!(sessions
+            .request(1, |reply| WorkerMsg::LinkAt {
+                row: 0,
+                col: 0,
+                reply
+            })
+            .is_ok());
+        sessions
+            .send(
+                1,
+                WorkerMsg::Select {
+                    kind: SelectionKind::Word,
+                    row: 0,
+                    col: 0,
+                    right: false,
+                },
+            )
+            .unwrap();
+        assert!(sessions.request(1, WorkerMsg::Copy).is_ok());
+        let found = sessions.request(1, |reply| WorkerMsg::Find {
+            query: "ok".into(),
+            case_sensitive: false,
+            reply,
+        });
+        assert!(found.is_ok());
+        sessions
+            .send(1, WorkerMsg::CopyMode(CopyCommand::Enter { seq: 1 }))
+            .unwrap();
+        sessions
+            .send(
+                1,
+                WorkerMsg::CopyMode(CopyCommand::Search {
+                    pattern: "中".into(),
+                    backward: true,
+                    count: 2,
+                }),
+            )
+            .unwrap();
+        sessions
+            .send(1, WorkerMsg::Resize(window_size(1, 3, 8.0, 16.0)))
+            .unwrap();
+        sessions
+            .send(1, WorkerMsg::Resize(window_size(40, 5, 8.0, 16.0)))
+            .unwrap();
+        // Still there, and drawing.
+        assert_eq!(peek(&sessions, 1, |worker| worker.size.num_cols), 40);
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, SessionEvent::Failed));
+        }
+    }
+
+    #[test]
+    fn combining_marks_are_trimmed_in_a_hidden_tab_too() {
+        let sessions = Sessions::default();
+        let rx = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                "sleep 0.3; printf a; yes \"$(printf '\\314\\201')\" | tr -d '\\n' | head -c 2000000; printf ' done'; sleep 30",
+            ],
+        );
+        sessions.send(1, WorkerMsg::Visible(false)).unwrap();
+        // Hidden, it draws nothing; it trims all the same.
+        let until = Instant::now() + Duration::from_secs(20);
+        let most = loop {
+            let most = peek(&sessions, 1, |worker| {
+                let term = worker.term.screen();
+                let line = &term.grid()[Line(0)];
+                let marks = (0..term.columns())
+                    .map(|col| {
+                        line[alacritty_terminal::index::Column(col)]
+                            .zerowidth()
+                            .map_or(0, <[char]>::len)
+                    })
+                    .max();
+                let done = (0..term.columns())
+                    .any(|col| line[alacritty_terminal::index::Column(col)].c == 'd');
+                (marks.unwrap_or(0), done)
+            });
+            if most.1 || Instant::now() > until {
+                break most.0;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(most <= term_core::repair::MAX_MARKS, "{most} marks");
+        sessions.send(1, WorkerMsg::Visible(true)).unwrap();
+        let frame = shows(&rx, "done");
+        let longest = frame
+            .lines
+            .iter()
+            .flat_map(|row| &row.1)
+            .map(|run| run.1.chars().count())
+            .max();
+        assert!(longest.unwrap_or(0) <= 1 + term_core::repair::MAX_MARKS + " done".len());
+    }
+
+    #[test]
+    fn a_program_that_never_reads_holds_up_nothing() {
+        let sessions = Sessions::default();
+        let _stuck = spawn(&sessions, "/bin/sleep", &["30"]);
+        let other = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", "read line; printf 'got:%s' \"$line\""],
+        );
+        // Far more than the terminal holds: the rest waits in the event loop's queue.
+        for _ in 0..16 {
+            sessions
+                .send(1, WorkerMsg::Input(vec![b'x'; 64 * 1024]))
+                .unwrap();
+        }
+        let asked = Instant::now();
+        sessions.request(1, WorkerMsg::Copy).unwrap();
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "its own worker answers"
+        );
+        sessions
+            .send(2, WorkerMsg::Input(b"ping\r".to_vec()))
+            .unwrap();
+        let (text, _) = collect_until_exit(&other);
+        assert!(text.contains("got:ping"), "frames were: {text:?}");
+        assert!(asked.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -2571,6 +3361,7 @@ mod tests {
             {
                 SessionEvent::Ready => return (true, start.elapsed(), text),
                 SessionEvent::Exited { .. } => return (false, start.elapsed(), text),
+                SessionEvent::Failed => panic!("the session failed"),
                 SessionEvent::Frame(frame) => {
                     for row in frame.lines {
                         text.extend(row.1.into_iter().map(|run| run.1));
@@ -2675,7 +3466,7 @@ mod tests {
         let sessions = Sessions::default();
         let _rx = spawn(&sessions, "/bin/sleep", &["30"]);
         sessions.close_window("win-test");
-        assert!(sessions.sessions.lock().unwrap().is_empty());
+        assert!(lock(&sessions.sessions).is_empty());
     }
 
     #[test]
@@ -2703,7 +3494,7 @@ mod tests {
     fn a_shell_set_in_settings_must_exist() {
         let sessions = Sessions::default();
         let (tx, _rx) = mpsc::channel();
-        let sink: Sink = Box::new(move |event| {
+        let sink: Sink = Arc::new(move |event| {
             let _ = tx.send(event);
         });
         let launch = Launch::LoginShell(Some(PathBuf::from("/no/such/shell")));
@@ -2756,7 +3547,7 @@ mod tests {
             let mut harness =
                 Harness::with_config(10, 2, term_config(100, allow_writes), events.clone());
             harness.feed(b"\x1b]52;c;?\x07\x1b]52;p;?\x07\x1b]52;c;aGk=\x07");
-            let events = events.0.lock().unwrap();
+            let events = lock(&events.0);
             assert!(
                 !events
                     .iter()
@@ -2950,7 +3741,7 @@ mod tests {
                 size.cell_width,
                 size.cell_height
             ),
-            (1, 1000, 1, 60)
+            (term_core::MIN_COLUMNS as u16, 1000, 1, 60)
         );
     }
 
@@ -3226,9 +4017,15 @@ mod tests {
             self.line.1
         }
 
+        /// Acts at the prompt last heard of.
         fn act(&self, action: LineAction) -> Result<(), String> {
+            self.act_at(self.line.1, action)
+        }
+
+        fn act_at(&self, seq: u32, action: LineAction) -> Result<(), String> {
             self.sessions
                 .request(1, |reply| WorkerMsg::CommandLine {
+                    seq,
                     action,
                     reply: Some(reply),
                 })
@@ -3580,6 +4377,39 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         bash.exit();
     }
 
+    /// Of a run and a hand-off for one prompt, the first acts, whichever it is, and an action
+    /// for a prompt gone by does nothing at the next (REL-04).
+    #[test]
+    fn a_line_reaches_the_shell_once_and_at_its_own_prompt() {
+        let files = [(".bash_profile", BASH_PROFILE)];
+        let mut bash = ShellSession::start("/bin/bash", "bash-once", &files, true);
+        let seq = bash.prompt_after(0);
+        let run = |text: &str| LineAction::Run { text: text.into() };
+        let hand_off = |text: &str| LineAction::HandOff {
+            before: text.into(),
+            after: String::new(),
+            key: "\r".into(),
+        };
+
+        bash.act_at(seq, run("printf run >> once")).unwrap();
+        assert!(bash.act_at(seq, hand_off("printf off >> once")).is_err());
+        let seq = bash.prompt_after(seq);
+        assert_eq!(bash.read("once"), "run");
+
+        bash.act_at(seq, hand_off("printf off >> once")).unwrap();
+        assert!(bash.act_at(seq, run("printf run >> once")).is_err());
+        let next = bash.prompt_after(seq);
+        assert_eq!(bash.read("once"), "runoff");
+
+        // At the next prompt, both are for one gone by.
+        assert!(bash.act_at(seq, run("printf late >> once")).is_err());
+        assert!(bash.act_at(seq, hand_off("printf late >> once")).is_err());
+        bash.act_at(next, run("printf next >> once")).unwrap();
+        bash.prompt_after(next);
+        assert_eq!(bash.read("once"), "runoffnext");
+        bash.exit();
+    }
+
     /// Runs programs at `shell`'s prompt as ⌥H and ⌥E do (SCL-63, SCL-64): each has the terminal
     /// and its keys, then the shell gives back the same line, at the same prompt. The editor is
     /// the one the shell's `VISUAL` names, and what it leaves comes back. The directories the
@@ -3604,9 +4434,7 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
 
         // The keys typed meanwhile are the program's.
         let read = "read -r typed; printf %s \"$typed\" > typed";
-        session
-            .sessions
-            .program(1, Program::Run(read.into()))
+        tauri::async_runtime::block_on(session.sessions.program(1, Program::Run(read.into())))
             .unwrap();
         session.type_keys(b"to the program\r");
         back(&mut session, "the program to read", &|s| {
@@ -3615,9 +4443,7 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
 
         let (done, edited) = mpsc::channel();
         let text = "echo one\necho 'two'".to_owned();
-        session
-            .sessions
-            .program(1, Program::Edit { text, done })
+        tauri::async_runtime::block_on(session.sessions.program(1, Program::Edit { text, done }))
             .unwrap();
         back(&mut session, "the editor", &|s| !s.read("seen").is_empty());
         let edited = edited
@@ -3632,15 +4458,18 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         let home = session.home.canonicalize().unwrap();
         session.run("cd sub");
         assert_eq!(
-            session.sessions.directory_step(1, true),
+            tauri::async_runtime::block_on(session.sessions.directory_step(1, true)),
             Ok(Some(home.clone()))
         );
         session.run("cd ..");
         assert_eq!(
-            session.sessions.directory_step(1, false),
+            tauri::async_runtime::block_on(session.sessions.directory_step(1, false)),
             Ok(Some(home.join("sub")))
         );
-        assert_eq!(session.sessions.directory_step(1, false), Ok(None));
+        assert_eq!(
+            tauri::async_runtime::block_on(session.sessions.directory_step(1, false)),
+            Ok(None)
+        );
         session.exit();
     }
 

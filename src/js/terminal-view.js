@@ -147,15 +147,23 @@ export function exitMessage(code) {
 
 /**
  * Why the shell didn't start (SPL-09): the error from starting it, or how it ended before it
- * was ready.
+ * was ready. Or why a tab's session stopped: Twominal ran into a problem of its own (REL-02).
  *
- * @param {{error: string} | {code: number|null}} cause
+ * @param {{error: string} | {code: number|null} | {failed: true}} cause
  */
 export function failureReason(cause) {
+  if (cause.failed) {
+    return "This tab’s session stopped because Twominal ran into a problem. A report was kept on this Mac.";
+  }
   if ("error" in cause) return String(cause.error);
   if (cause.code === null || cause.code === undefined) return "The shell was terminated while starting.";
   if (cause.code === 0) return "The shell exited while starting.";
   return `The shell exited with status ${cause.code} while starting.`;
+}
+
+/** The heading of the error view for `cause`, as `failureReason` takes it. */
+export function failureTitle(cause) {
+  return cause.failed ? "This tab stopped" : "The shell didn’t start";
 }
 
 /** The text of a row of runs, with blank cells as spaces and trailing blanks trimmed. */
@@ -224,11 +232,11 @@ export function measureCell(container) {
   return cell;
 }
 
-/** How many cells fit in `container`. */
+/** How many cells fit in `container`: two columns at least, as the terminal has (REL-01). */
 export function fitGrid(container, cell) {
   const rect = container.getBoundingClientRect();
   return {
-    cols: Math.max(1, Math.floor(rect.width / cell.width)),
+    cols: Math.max(2, Math.floor(rect.width / cell.width)),
     rows: Math.max(1, Math.floor(rect.height / cell.height)),
   };
 }
@@ -719,14 +727,14 @@ export class TerminalView {
    *
    * @param {{reason: string, detail?: string, actions: {label: string, run: () => void}[]}} failure
    */
-  showFailure({ reason, detail = "", actions }) {
+  showFailure({ title: heading = "The shell didn’t start", reason, detail = "", actions }) {
     this.hideStarting();
     this.clearFailure();
     const failure = document.createElement("div");
     failure.className = "failure";
     failure.setAttribute("role", "alert");
     const title = document.createElement("strong");
-    title.textContent = "The shell didn’t start";
+    title.textContent = heading;
     const message = document.createElement("span");
     message.textContent = reason;
     failure.append(title, message);
@@ -764,6 +772,8 @@ export class TerminalView {
     if (!this.failure) return;
     this.failure.remove();
     this.failure = null;
+    // A session that failed after its shell exited leaves that said, too.
+    this.element.querySelector(".exit-banner")?.remove();
     this.setRowCount(0);
     this.commandLine = null;
     this.frameCursor = null;

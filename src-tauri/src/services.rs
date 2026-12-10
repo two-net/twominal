@@ -1,6 +1,6 @@
 //! Commands that give the frontend the platform services it uses directly: the clipboard
 //! (SI-05), installed fonts (SI-06), the default handler for links and files (SI-09), the
-//! alert sound (TERM-16) and the shells to choose from (SPL-09).
+//! alert sound (TERM-16), the shells to choose from (SPL-09) and crash reports (REL-05).
 
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -75,4 +75,24 @@ pub async fn shells_list(settings: State<'_, SettingsStore>) -> Result<ShellChoi
         account: platform::account_shell().map(text),
         current: settings.get().shell,
     })
+}
+
+/// Keeps a report of a failure the page caught (REL-05): the smart command line falling back
+/// to plain input (REL-04), or an error nothing else caught. Never sent anywhere.
+#[tauri::command]
+pub async fn report_failure(what: String, message: String, stack: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = platform::reports::page_failure(&what, &message, &stack) {
+            eprintln!("A report couldn’t be kept: {err}");
+        }
+    })
+    .await;
+}
+
+/// Shows the newest crash report in the Finder, or the folder they are kept in if there is none.
+#[tauri::command]
+pub async fn report_reveal() -> Result<(), String> {
+    let dir = platform::reports::dir();
+    let target = platform::reports::newest(&dir).unwrap_or(dir);
+    platform::open::reveal(&target)
 }

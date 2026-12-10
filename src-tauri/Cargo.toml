@@ -12,7 +12,10 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "twominal_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Only the Rust library the app's binary links: Twominal has no mobile targets, which are what
+# the static and dynamic libraries are for, and the fuzz target can't link a dynamic library
+# built for coverage (REL-01).
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -83,5 +86,11 @@ unicode-width = "0.2"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# A panic unwinds, so a bug one session meets stops that session alone, and the others go on
+# (REL-02). One on the main thread still ends the app, as Tauri's event loop can't unwind.
+panic = "unwind"
 strip = true
+
+# The fuzz target is built with `--cfg fuzzing` (REL-01).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

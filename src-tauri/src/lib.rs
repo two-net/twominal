@@ -2,6 +2,8 @@ mod command_line;
 mod copy_mode;
 mod directories;
 mod editor;
+#[cfg(any(test, fuzzing))]
+pub mod fuzz;
 mod keymap;
 mod manpage;
 mod menu;
@@ -73,6 +75,8 @@ fn finish_setup(app: &tauri::AppHandle, settings_path: std::path::PathBuf) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // First, so that no panic goes unreported (REL-05).
+    platform::reports::install(platform::paths::logs_dir());
     perf::mark("main");
     // The settings file comes first: the splash screen, the menu and history all depend on it.
     let settings_path = platform::paths::config_dir().join("settings.toml");
@@ -191,6 +195,8 @@ pub fn run() {
             services::fonts_monospaced,
             services::open_external,
             services::shells_list,
+            services::report_failure,
+            services::report_reveal,
             perf::perf_record,
             command_line::command_line_suggest,
             command_line::command_line_complete,
@@ -259,8 +265,14 @@ pub fn run() {
         RunEvent::ExitRequested {
             code: None, api, ..
         } => api.prevent_exit(),
-        // Usually saved already, when the quit was allowed.
-        RunEvent::Exit => windows::save_for_relaunch(app),
+        RunEvent::Exit => {
+            // Usually saved already, when the quit was allowed.
+            windows::save_for_relaunch(app);
+            // Commands still on their way to the history file are saved first (REL-03).
+            if let Some(history) = app.try_state::<command_line::history::History>() {
+                history.flush(std::time::Duration::from_secs(1));
+            }
+        }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
             has_visible_windows: false,

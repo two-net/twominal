@@ -74,6 +74,12 @@ pub fn select_all<T>(term: &mut Term<T>) {
 /// The selected text, one line per row: soft-wrapped lines are joined and trailing blanks
 /// dropped. Blank lines after the last text are left out.
 pub fn text<T>(term: &Term<T>) -> Option<String> {
+    // A block that starts on the right half of the last column starts past it, where
+    // alacritty_terminal 0.26 reads the line out of the grid (REL-01). It holds nothing.
+    let range = term.selection.as_ref()?.to_range(term)?;
+    if range.is_block && range.start.column > term.last_column() {
+        return None;
+    }
     let text = term.selection_to_string()?;
     let text = text.trim_end_matches('\n');
     (!text.is_empty()).then(|| text.to_owned())
@@ -107,6 +113,19 @@ mod tests {
         let mut harness = Harness::new(10, 4);
         harness.feed(bytes);
         harness
+    }
+
+    #[test]
+    fn a_block_from_the_right_of_the_last_column_copies_nothing() {
+        let mut h = harness(b"abcdefghij\r\nklmnopqrst\r\nuvwxyz");
+        start(&mut h.term, SelectionKind::Block, 0, 9, true);
+        extend(&mut h.term, 2, 9, true);
+        assert_eq!(text(&h.term), None);
+        h.frame();
+        // From its left half, the column is copied.
+        start(&mut h.term, SelectionKind::Block, 0, 9, false);
+        extend(&mut h.term, 1, 9, true);
+        assert_eq!(text(&h.term).as_deref(), Some("j\nt"));
     }
 
     #[test]

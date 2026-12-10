@@ -11,7 +11,9 @@ pub mod find;
 pub mod keyboard;
 pub mod links;
 pub mod navigate;
+pub mod osc;
 pub mod queries;
+pub mod repair;
 pub mod select;
 
 use alacritty_terminal::event::EventListener;
@@ -27,6 +29,11 @@ use serde::Serialize;
 pub use alacritty_terminal::vte::ansi::Rgb;
 pub use find::FindStatus;
 use select::SelectionKind;
+
+/// The fewest columns a grid has. alacritty_terminal can't take fewer: a wide character
+/// written into one column lands outside the line, and narrowing to one column with a wide
+/// character on screen never ends (REL-01).
+pub const MIN_COLUMNS: usize = 2;
 
 /// Grid size in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,7 +457,8 @@ fn row_runs<T>(term: &Term<T>, line: Line) -> Vec<Run> {
         } else {
             text.push(cell.c);
             if let Some(zerowidth) = cell.zerowidth() {
-                text.extend(zerowidth);
+                // A line in the scrollback may hold more than the screen keeps (REL-01).
+                text.extend(zerowidth.iter().take(repair::MAX_MARKS));
             }
         }
 

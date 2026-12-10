@@ -1261,6 +1261,8 @@ mod tests {
     #[test]
     fn edits_made_elsewhere_are_read_once() {
         let path = temp_path("edits");
+        // A file there already, so none is made in the background meanwhile, over the edit.
+        fs::write(&path, file::HEADER).unwrap();
         let store = SettingsStore::load(path.clone());
         fs::write(&path, "[appearance]\ntheme = \"light\"\n").unwrap();
         let Reread::Changed {

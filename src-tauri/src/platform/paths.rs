@@ -21,6 +21,23 @@ fn config_dir_from(xdg_config_home: Option<OsString>, home: &Path) -> PathBuf {
         .join("twominal")
 }
 
+/// Where crash reports are kept (REL-05): `~/Library/Logs/Twominal`, where Console lists them.
+#[cfg(target_os = "macos")]
+pub fn logs_dir() -> PathBuf {
+    super::home_dir().join("Library/Logs/Twominal")
+}
+
+/// Where crash reports are kept (REL-05): `$XDG_STATE_HOME/twominal/logs`, else
+/// `~/.local/state/twominal/logs`.
+#[cfg(not(target_os = "macos"))]
+pub fn logs_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| super::home_dir().join(".local/state"))
+        .join("twominal/logs")
+}
+
 /// Expands a leading `~` to `home`. `~user` is left alone.
 pub fn expand_tilde(path: &str, home: &Path) -> PathBuf {
     match path.strip_prefix('~') {

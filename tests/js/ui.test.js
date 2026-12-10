@@ -11,6 +11,7 @@ import {
   cursorScales,
   exitMessage,
   failureReason,
+  failureTitle,
   glide,
   rowText,
   runCells,
@@ -175,6 +176,12 @@ test("the error view says why the shell didn't start", () => {
   assert.equal(failureReason({ code: 1 }), "The shell exited with status 1 while starting.");
   assert.equal(failureReason({ code: 0 }), "The shell exited while starting.");
   assert.equal(failureReason({ code: null }), "The shell was terminated while starting.");
+  assert.equal(failureTitle({ code: 1 }), "The shell didn’t start");
+});
+
+test("a session that failed says so, and that a report was kept (REL-02, REL-05)", () => {
+  assert.equal(failureTitle({ failed: true }), "This tab stopped");
+  assert.match(failureReason({ failed: true }), /Twominal ran into a problem\. A report was kept on this Mac\./);
 });
 
 test("a row's text keeps its gaps and wide characters, without trailing blanks", () => {

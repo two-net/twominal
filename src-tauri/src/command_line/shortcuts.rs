@@ -40,7 +40,9 @@ pub async fn command_line_edit(
     text: String,
 ) -> Result<Option<String>, String> {
     let (done, edited) = mpsc::channel();
-    sessions.program(session, Program::Edit { text, done })?;
+    sessions
+        .program(session, Program::Edit { text, done })
+        .await?;
     let edited = tauri::async_runtime::spawn_blocking(move || edited.recv())
         .await
         .map_err(|err| err.to_string())?;
@@ -89,7 +91,7 @@ pub async fn command_line_manual(
         return Ok(Manual::NotFound { name: found.name });
     }
     let command = format!("man {}", shell::quote(&found.page));
-    sessions.program(session, Program::Run(command))?;
+    sessions.program(session, Program::Run(command)).await?;
     Ok(Manual::Opened { name: found.name })
 }
 
@@ -268,12 +270,12 @@ fn directory_to_list(
 /// the one the prompt is in, among those it was in, for the page to show and run; `None` when
 /// there is none (SCL-66).
 #[tauri::command]
-pub fn command_line_directory(
+pub async fn command_line_directory(
     sessions: State<'_, Sessions>,
     session: u64,
     back: bool,
 ) -> Result<Option<String>, String> {
-    let dir = sessions.directory_step(session, back)?;
+    let dir = sessions.directory_step(session, back).await?;
     Ok(dir.map(|dir| format!("cd {}", cd_target(&dir, &platform::home_dir()))))
 }
 

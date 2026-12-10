@@ -90,7 +90,10 @@ impl Installed {
         let slot = Arc::new(OnceLock::new());
         let filled = slot.clone();
         let install = move || {
-            let scripts = Scripts::install(dir)
+            // A panic counts as failing to install, so sessions never wait for scripts that
+            // will never come (REL-02).
+            let scripts = std::panic::catch_unwind(|| Scripts::install(dir))
+                .unwrap_or_else(|_| Err(std::io::Error::other("a bug stopped it")))
                 .map_err(|err| eprintln!("The shell integration couldn’t be installed: {err}"))
                 .ok()
                 .map(Arc::new);
