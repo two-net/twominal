@@ -11,11 +11,24 @@
 //! prompt-marker filter (A-02), whose findings reach the worker ahead of anything the parser
 //! makes of the same output. The worker follows the shell from prompt to prompt, and hands it
 //! what the smart command line finished (§4.6).
+//!
+//! The interface (ARC-01): `Sessions` starts a session from `SpawnOptions` and sends what it
+//! draws and hears as `SessionEvent`s to a `Sink`. Its methods pass input, pastes, resizes,
+//! scrolls, visibility and focus to the worker; select and copy, run Find and look up links on
+//! the screen; take the smart command line's `LineAction`s and run programs at the prompt; and
+//! close. What App and UI and the smart command line keep of a tab runs in the session's `hook`
+//! (§6 rule 6), reached through `Sessions::call`. Each shell is known through its adapter in
+//! `shell`, and `title` names the tab.
+
+pub mod hook;
+pub mod shell;
+#[cfg(test)]
+pub mod testing;
+pub mod title;
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
-use std::ops::DerefMut;
+use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, RawFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -27,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State as LoopState};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Line, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::search::{Match, RegexSearch};
@@ -37,27 +50,24 @@ use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use alacritty_terminal::Term;
 use polling::{Event as PollEvent, PollMode, Poller};
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
-use tauri::{AppHandle, State, WebviewWindow};
 
-use crate::copy_mode::{CopyCommand, CopyMode, Follow, Outcome};
-use crate::directories::DirHistory;
-use crate::editor::{editor_line, EditBuffer};
+use self::hook::{Ctx, Hook, ShellEvent};
 use crate::perf;
-use crate::platform::{self, Command, PtySpec};
-use crate::settings::SettingsStore;
-use crate::shell::markers::{Marker, MarkerFilter};
-use crate::shell::names::ShellNames;
-use crate::shell::prompt::{PromptTracker, State as LineState};
-use crate::shell::{self, Adapter, Scripts};
+use crate::platform::{self, Command, PtyFile, PtySpec};
+use crate::settings::theme::TerminalColors;
+use self::shell::markers::{Marker, MarkerFilter};
+use self::shell::names::ShellNames;
+use self::shell::prompt::{PromptTracker, State as LineState};
+use self::shell::words::Dialect;
+use self::shell::{Integration, Scripts, ShellAdapter};
 use crate::term_core::find::{self, FindStatus};
 use crate::term_core::keyboard::{self, KeyboardModes};
-use crate::term_core::links::{self, Target};
+use crate::term_core::links;
 use crate::term_core::osc::OscLimit;
 use crate::term_core::queries::{self, QueryFilter, Request};
 use crate::term_core::select::{self, SelectionKind};
-use crate::term_core::{self, Frame, Palette, Size, Span};
-use crate::title::{TitleState, Titles};
+use crate::term_core::{self, Palette, Screen, Scroll, Size, Span};
+use crate::session::title::{TitleState, Titles};
 
 /// Minimum time between two frames of one session.
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
@@ -77,8 +87,6 @@ const RECOUNT_STALE: Duration = Duration::from_secs(1);
 const FIND_REPLY_BUDGET: Duration = Duration::from_millis(10);
 /// How long a command waits for the worker to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long looking at a directory ⌥← or ⌥→ might go to may take (SCL-66).
-const DIRECTORY_TIMEOUT: Duration = Duration::from_millis(200);
 /// How often a starting session checks whether its shell waits at the prompt.
 const READY_POLL: Duration = Duration::from_millis(25);
 /// A shell without a line editor counts as ready once it holds the terminal and has printed
@@ -113,6 +121,55 @@ pub enum Launch {
         shell: PathBuf,
         env: Vec<(String, String)>,
     },
+}
+
+/// What a tab draws: the Terminal Core's screen, and what the session and its hook show over it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame {
+    #[serde(flatten)]
+    pub screen: Screen,
+    /// The last scroll the page asked for that this frame shows.
+    pub scroll_seq: u32,
+    /// Find matches in view and the focused one (TERM-10), or those of the hook's own search.
+    pub matches: Vec<Span>,
+    pub focused: Option<Span>,
+    /// Where Find stands, while it is open.
+    pub find: Option<FindStatus>,
+    /// Output arrived while the view was scrolled back (TERM-07).
+    pub new_output: bool,
+    /// What the hook shows over the screen, by name, such as copy mode's `copy` (§6 rule 6).
+    #[serde(flatten)]
+    pub overlays: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Frame {
+    /// The screen, with nothing over it yet.
+    pub fn of(screen: Screen) -> Self {
+        Self {
+            screen,
+            scroll_seq: 0,
+            matches: Vec::new(),
+            focused: None,
+            find: None,
+            new_output: false,
+            overlays: serde_json::Map::new(),
+        }
+    }
+}
+
+impl Deref for Frame {
+    type Target = Screen;
+
+    fn deref(&self) -> &Screen {
+        &self.screen
+    }
+}
+
+impl DerefMut for Frame {
+    fn deref_mut(&mut self) -> &mut Screen {
+        &mut self.screen
+    }
 }
 
 /// Messages from a session to its tab.
@@ -165,7 +222,7 @@ pub enum LineAction {
 }
 
 /// Where a tab takes in its session's events.
-type Sink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+pub type Sink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
 /// Where a session's events go: to its tab, or nowhere while the tab moves to another window
 /// (USA-02). Shared by the worker and what watches over it, which tells the tab if the worker
@@ -287,7 +344,6 @@ enum WorkerMsg {
     SelectAll,
     Copy(Sender<Option<String>>),
     /// A copy mode key, as the page read it (VIM-10 – VIM-14).
-    CopyMode(CopyCommand),
     Find {
         query: String,
         case_sensitive: bool,
@@ -328,15 +384,12 @@ enum WorkerMsg {
         reply: Option<Sender<Result<(), String>>>,
     },
     /// The smart command line has the shell run a program at its prompt (SCL-63, SCL-64).
-    Program {
-        program: Program,
+    RunAtPrompt {
+        command: String,
         reply: Sender<Result<(), String>>,
     },
-    /// ⌥← or ⌥→ on an empty line: the directory to go to (SCL-66).
-    DirectoryStep {
-        back: bool,
-        reply: Sender<Option<PathBuf>>,
-    },
+    /// Work of App and UI or the smart command line on the tab, done through the hook.
+    Call(Box<dyn FnOnce(&mut dyn Hook, &mut Ctx) + Send>),
     /// The event loop's thread is ending on a panic: the session has failed.
     PtyFailed,
     Close,
@@ -387,7 +440,7 @@ impl Failure {
 /// that first repair what alacritty_terminal's own code can't take (REL-01): the screen on every
 /// lock, and the whole grid, scrollback included, for what may read that.
 #[derive(Clone)]
-struct Terminal {
+pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
     /// Counts the reads that handed output on to the parser.
     output: Arc<AtomicU64>,
@@ -397,12 +450,12 @@ struct Terminal {
 
 impl Terminal {
     /// Locked, for what reads or changes the screen alone.
-    fn screen(&self) -> impl DerefMut<Target = Term<Listener>> + '_ {
+    pub fn screen(&self) -> impl DerefMut<Target = Term<Listener>> + '_ {
         self.lock(|_| false)
     }
 
     /// Locked, for what may read the scrollback.
-    fn all(&self) -> impl DerefMut<Target = Term<Listener>> + '_ {
+    pub fn all(&self) -> impl DerefMut<Target = Term<Listener>> + '_ {
         self.lock(|_| true)
     }
 
@@ -439,23 +492,10 @@ fn let_go(thread: PtyThread) {
         .spawn(move || drop(thread.join()));
 }
 
-/// A program the smart command line has the shell run at its prompt, with the terminal, after
-/// which it takes back its line as it was (SCL-63, SCL-64).
-pub enum Program {
-    /// A command Twominal made, such as `man ls`.
-    Run(String),
-    /// The user's editor on `text`. The edited text comes on `done` once the editor exits; the
-    /// sender goes unused if the shell's prompt or the shell itself goes first.
-    Edit {
-        text: String,
-        done: Sender<io::Result<String>>,
-    },
-}
-
 /// Forwards terminal events to the worker. alacritty sends some of them while holding the
 /// terminal lock, so this must never lock the terminal itself.
 #[derive(Clone)]
-struct Listener(Sender<WorkerMsg>);
+pub struct Listener(Sender<WorkerMsg>);
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
@@ -477,7 +517,7 @@ struct FilteredPty {
 /// a query, a write fails, and alacritty's event loop would stop on that before it reports the
 /// exit: the bytes, which have nowhere to go, are dropped instead.
 struct PtyWriter {
-    file: File,
+    file: PtyFile,
     /// Counts the bytes written, or dropped, for the worker to tell how many still wait.
     written: Arc<AtomicU64>,
 }
@@ -514,7 +554,7 @@ const PTY_KEY: usize = 0;
 /// pseudo-terminal, and the reader goes on with the output after the query.
 struct FilteredReader {
     /// The master side, shared with the pseudo-terminal.
-    file: File,
+    file: PtyFile,
     filters: Filters,
     /// Filtered output not yet handed on, from `pos`.
     out: Vec<u8>,
@@ -559,6 +599,8 @@ pub(crate) struct Filters {
     /// Output between filters.
     between: Vec<u8>,
     marked: Vec<u8>,
+    /// The start of a character the last output cut off, to go before the next.
+    cut: Vec<u8>,
 }
 
 impl Filters {
@@ -569,6 +611,7 @@ impl Filters {
             osc: OscLimit::default(),
             between: Vec::new(),
             marked: Vec::new(),
+            cut: Vec::new(),
         }
     }
 
@@ -577,11 +620,13 @@ impl Filters {
         self.queries.holding()
             || self.markers.as_ref().is_some_and(MarkerFilter::holding)
             || self.osc.holding()
+            || !self.cut.is_empty()
     }
 
-    /// Appends to `out` what of `input` goes on to the parser, and adds what the filters found
-    /// to `requests` and `found`. Returns how much of `input` was taken: all of it, unless the
-    /// filters stopped after a query that reads the terminal.
+    /// Appends to `out` what of `input` goes on to the parser, in whole characters
+    /// (`term_core::whole_chars`), and adds what the filters found to `requests` and `found`.
+    /// Returns how much of `input` was taken: all of it, unless the filters stopped after a query
+    /// that reads the terminal.
     pub(crate) fn filter(
         &mut self,
         input: &[u8],
@@ -599,7 +644,12 @@ impl Filters {
             }
             None => &self.between,
         };
+        let start = out.len();
+        out.append(&mut self.cut);
         self.osc.filter(marked, out);
+        let whole = start + term_core::whole_chars(&out[start..]);
+        self.cut.extend_from_slice(&out[whole..]);
+        out.truncate(whole);
         took
     }
 }
@@ -690,8 +740,15 @@ impl FilteredReader {
     fn read_filtered(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.pos < self.out.len() {
-                let len = buf.len().min(self.out.len() - self.pos);
-                buf[..len].copy_from_slice(&self.out[self.pos..self.pos + len]);
+                let rest = &self.out[self.pos..];
+                let mut len = buf.len().min(rest.len());
+                // A read too small for the rest ends on a whole character, if it can hold one.
+                if len < rest.len() {
+                    len = Some(term_core::whole_chars(&rest[..len]))
+                        .filter(|&whole| whole > 0)
+                        .unwrap_or(len);
+                }
+                buf[..len].copy_from_slice(&rest[..len]);
                 self.pos += len;
                 return Ok(len);
             }
@@ -718,8 +775,11 @@ impl FilteredReader {
             {
                 panic!("a bug in the event loop's thread, for a test");
             }
-            // Most output has no escape at all and goes on as it is.
-            if !self.filters.holding() && !buf[..got].contains(&0x1b) {
+            // Most output has no escape at all and ends on a whole character: it goes on as it is.
+            if !self.filters.holding()
+                && !buf[..got].contains(&0x1b)
+                && term_core::whole_chars(&buf[..got]) == got
+            {
                 return Ok(got);
             }
             self.take_in(&buf[..got]);
@@ -797,7 +857,7 @@ struct Session {
     moving: Option<String>,
     outlet: Arc<Outlet>,
     tx: Sender<WorkerMsg>,
-    master: Arc<File>,
+    master: Arc<PtyFile>,
     cwd: Arc<Mutex<Option<PathBuf>>>,
     /// The shell's `PATH`, as its integration last reported it.
     path_env: Arc<Mutex<Option<String>>>,
@@ -805,7 +865,7 @@ struct Session {
     /// them.
     names: SharedNames,
     /// The shell's adapter, when it runs with integration.
-    adapter: Option<Adapter>,
+    adapter: Option<&'static dyn ShellAdapter>,
     /// The first process on the terminal: `login`, or the program itself.
     child: i32,
     exited: Arc<AtomicBool>,
@@ -834,6 +894,8 @@ pub struct SpawnOptions {
     /// A private tab's session: nothing typed in it is stored, by Twominal or by the shell
     /// (SCL-45). `on_command` is never told.
     pub private: bool,
+    /// The tab's work on the session's thread (§6 rule 6).
+    pub hook: Box<dyn Hook>,
 }
 
 /// The terminal's configuration. Programs may at most write the clipboard, never read it
@@ -858,24 +920,22 @@ pub(crate) fn term_config(scrollback: usize, allow_clipboard_writes: bool) -> Co
 }
 
 /// A link or path under the pointer, as found in the grid, before it is checked.
-struct FoundLink {
+pub struct FoundLink {
     /// An explicit OSC 8 hyperlink, rather than text that looks like one.
-    explicit: bool,
-    text: String,
-    span: Option<Span>,
+    pub explicit: bool,
+    pub text: String,
+    pub span: Option<Span>,
 }
 
-/// A link the user can ⌘-click: what opens, the cells to underline, and what opening it does,
-/// decided before it is shown so what is shown is what opens (SEC-06).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Link {
-    pub target: String,
-    pub span: Option<Span>,
-    /// It is shown in the Finder rather than opened: an app, or a program that would run.
-    pub reveals: bool,
-    /// Why it doesn't open, when it doesn't.
-    pub refused: Option<String>,
+/// The Terminal Core's palette, from the theme's colours.
+pub fn palette(colors: &TerminalColors) -> Palette {
+    let rgb = |[r, g, b]: [u8; 3]| term_core::Rgb { r, g, b };
+    Palette {
+        fg: rgb(colors.fg),
+        bg: rgb(colors.bg),
+        cursor: rgb(colors.cursor),
+        ansi: colors.ansi.map(rgb),
+    }
 }
 
 /// All sessions of the app, keyed by an id that is never reused.
@@ -886,7 +946,7 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    fn spawn(&self, window: &str, options: SpawnOptions, sink: Sink) -> io::Result<u64> {
+    pub fn spawn(&self, window: &str, options: SpawnOptions, sink: Sink) -> io::Result<u64> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let size = options.size;
 
@@ -930,9 +990,6 @@ impl Sessions {
         let token = integration
             .as_ref()
             .map(|integration| integration.token.clone());
-        let program_file = integration
-            .as_ref()
-            .and_then(|integration| integration.program_file.clone());
         let output = Arc::new(AtomicU64::new(0));
         let written = Arc::new(AtomicU64::new(0));
         let pty = FilteredPty::new(
@@ -985,9 +1042,8 @@ impl Sessions {
             new_output: false,
             scroll_seq: 0,
             find: None,
-            copy: None,
+            hook: Some(options.hook),
             scrollback: options.scrollback,
-            restore_history: false,
             last_frame: Instant::now() - FRAME_INTERVAL,
             frame_in_flight: None,
             next_poll: Instant::now() + ACTIVE_POLL,
@@ -1009,12 +1065,9 @@ impl Sessions {
             scheme_subscribed: false,
             keyboard: KeyboardModes::default(),
             clipboard_writes: options.allow_clipboard_writes,
-            adapter,
+            integration,
             tracker: PromptTracker::new(token.is_some(), off),
             editor: None,
-            program_file,
-            editing: None,
-            directories: DirHistory::default(),
             published_line: None,
             confirm_by: None,
             shell_group: None,
@@ -1078,18 +1131,143 @@ impl Sessions {
         )
     }
 
-    /// Has the shell run `program` at its prompt, then take back the smart command line's line as
-    /// it was (SCL-63, SCL-64). A shell no longer waiting at its prompt runs nothing.
-    pub async fn program(&self, id: u64, program: Program) -> Result<(), String> {
-        let asked = self.ask(id, |reply| WorkerMsg::Program { program, reply })?;
-        answer(id, asked).await?
+    /// Has the shell run `command` at its prompt, then take back the smart command line's line as
+    /// it was (SCL-63, SCL-64). A shell no longer waiting at its prompt runs nothing. Waits for
+    /// the session, so never on a thread that others wait on.
+    pub fn run_at_prompt(&self, id: u64, command: String) -> Result<(), String> {
+        let asked = self.ask(id, |reply| WorkerMsg::RunAtPrompt { command, reply })?;
+        answer(id, asked)?
     }
 
-    /// Moves through the directories the session's prompts were in, back or forth, and returns
-    /// the one to go to; `None` when there is none (SCL-66).
-    pub async fn directory_step(&self, id: u64, back: bool) -> Result<Option<PathBuf>, String> {
-        let asked = self.ask(id, |reply| WorkerMsg::DirectoryStep { back, reply })?;
-        answer(id, asked).await
+    /// Does `work` on session `id`'s thread, with its hook, in order with what was sent before
+    /// and after (§6 rule 6). Not waited for.
+    pub fn call(
+        &self,
+        id: u64,
+        work: impl FnOnce(&mut dyn Hook, &mut Ctx) + Send + 'static,
+    ) -> Result<(), String> {
+        self.send(id, WorkerMsg::Call(Box::new(work)))
+    }
+
+    /// Does `work` as `call` does, and waits for what it gives.
+    pub fn ask_hook<R: Send + 'static>(
+        &self,
+        id: u64,
+        work: impl FnOnce(&mut dyn Hook, &mut Ctx) -> R + Send + 'static,
+    ) -> Result<R, String> {
+        let (tx, rx) = mpsc::channel();
+        self.call(id, move |hook, ctx| {
+            let _ = tx.send(work(hook, ctx));
+        })?;
+        answer(id, rx)
+    }
+
+    /// Sends what the user typed, as the program reads it.
+    pub fn input(&self, id: u64, bytes: Vec<u8>) -> Result<(), String> {
+        self.send(id, WorkerMsg::Input(bytes))
+    }
+
+    /// Sends a mouse report (TERM-03), as raw bytes: legacy reports are not UTF-8.
+    pub fn report(&self, id: u64, bytes: Vec<u8>) -> Result<(), String> {
+        self.send(id, WorkerMsg::Report(bytes))
+    }
+
+    /// Pastes `text`. One the program would run line by line comes back as `confirmPaste` to be
+    /// asked about, and is sent once `confirmed` (SEC-04).
+    pub fn paste(&self, id: u64, text: String, confirmed: bool) -> Result<(), String> {
+        self.send(id, WorkerMsg::Paste { text, confirmed })
+    }
+
+    /// The view is now `size`.
+    pub fn resize(&self, id: u64, size: WindowSize) -> Result<(), String> {
+        self.send(id, WorkerMsg::Resize(size))
+    }
+
+    /// Scrolls the view. Frames echo `seq` from the first one that shows this scroll.
+    pub fn scroll(&self, id: u64, scroll: Scroll, seq: Option<u32>) -> Result<(), String> {
+        self.send(id, WorkerMsg::Scroll(scroll, seq))
+    }
+
+    /// Whether the tab is shown: a hidden one gets no frames.
+    pub fn set_visible(&self, id: u64, visible: bool) -> Result<(), String> {
+        self.send(id, WorkerMsg::Visible(visible))
+    }
+
+    /// The page has taken in the last frame, so the next may come.
+    pub fn frame_shown(&self, id: u64) -> Result<(), String> {
+        self.send(id, WorkerMsg::FrameShown)
+    }
+
+    /// Tells a program that asked (mode 1004) that its tab gained or lost focus.
+    pub fn focus(&self, id: u64, focused: bool) -> Result<(), String> {
+        self.send(id, WorkerMsg::Focus(focused))
+    }
+
+    /// Starts a selection at a viewport cell. `right`: the pointer is in the cell's right half.
+    pub fn select(
+        &self,
+        id: u64,
+        kind: SelectionKind,
+        (row, col): (usize, usize),
+        right: bool,
+    ) -> Result<(), String> {
+        self.send(
+            id,
+            WorkerMsg::Select {
+                kind,
+                row,
+                col,
+                right,
+            },
+        )
+    }
+
+    /// Extends the selection to a viewport cell.
+    pub fn extend_selection(
+        &self,
+        id: u64,
+        (row, col): (usize, usize),
+        right: bool,
+    ) -> Result<(), String> {
+        self.send(id, WorkerMsg::ExtendSelection { row, col, right })
+    }
+
+    pub fn clear_selection(&self, id: u64) -> Result<(), String> {
+        self.send(id, WorkerMsg::ClearSelection)
+    }
+
+    pub fn select_all(&self, id: u64) -> Result<(), String> {
+        self.send(id, WorkerMsg::SelectAll)
+    }
+
+    /// The selection as plain text, if there is one. Waits for the session.
+    pub fn selected_text(&self, id: u64) -> Result<Option<String>, String> {
+        answer(id, self.ask(id, WorkerMsg::Copy)?)
+    }
+
+    /// Opens Find with `query`, or updates it as the query changes. Waits for the session.
+    pub fn find(&self, id: u64, query: String, case_sensitive: bool) -> Result<FindStatus, String> {
+        let asked = self.ask(id, |reply| WorkerMsg::Find {
+            query,
+            case_sensitive,
+            reply,
+        })?;
+        answer(id, asked)
+    }
+
+    /// Focuses the next match up (older) or down (newer). Waits for the session.
+    pub fn find_step(&self, id: u64, up: bool) -> Result<FindStatus, String> {
+        answer(id, self.ask(id, |reply| WorkerMsg::FindStep { up, reply })?)
+    }
+
+    pub fn find_close(&self, id: u64) -> Result<(), String> {
+        self.send(id, WorkerMsg::FindClose)
+    }
+
+    /// The link at a viewport cell, as the screen shows it, before it is resolved. Waits for the
+    /// session.
+    pub fn link_at(&self, id: u64, row: usize, col: usize) -> Result<Option<FoundLink>, String> {
+        answer(id, self.ask(id, |reply| WorkerMsg::LinkAt { row, col, reply })?)
     }
 
     /// Sends a message that carries a reply channel: where the worker's answer comes.
@@ -1138,9 +1316,9 @@ impl Sessions {
         names
     }
 
-    /// The adapter of the session's shell, if it runs with integration.
-    pub fn adapter(&self, id: u64) -> Option<Adapter> {
-        lock(&self.sessions).get(&id)?.adapter
+    /// How the session's shell reads a line, if it runs with integration.
+    pub fn dialect(&self, id: u64) -> Option<&'static Dialect> {
+        Some(lock(&self.sessions).get(&id)?.adapter?.dialect())
     }
 
     /// The name of the program running in the session, or `None` while the shell is idle at
@@ -1172,14 +1350,16 @@ impl Sessions {
             .collect()
     }
 
-    fn close(&self, id: u64) {
+    /// Ends the session: its shell is hung up on.
+    pub fn close(&self, id: u64) {
         if let Some(session) = lock(&self.sessions).remove(&id) {
             let _ = session.tx.send(WorkerMsg::Close);
         }
     }
 
     /// Gives every session the colours of the effective theme (THM-02, THM-06).
-    pub fn set_palette(&self, palette: Palette, dark: bool) {
+    pub fn set_palette(&self, colors: TerminalColors, dark: bool) {
+        let palette = palette(&colors);
         for session in lock(&self.sessions).values() {
             let _ = session.tx.send(WorkerMsg::Palette { palette, dark });
         }
@@ -1310,13 +1490,12 @@ impl Sessions {
     }
 }
 
-/// Waits for session `id`'s worker to answer. Never on the main thread or the async runtime's
-/// threads, which every session's commands share: a session whose worker is stuck or gone holds
-/// up only the command waiting on it, and that for [`REPLY_TIMEOUT`] at most (REL-02).
-async fn answer<R: Send + 'static>(id: u64, answer: Receiver<R>) -> Result<R, String> {
-    tauri::async_runtime::spawn_blocking(move || answer.recv_timeout(REPLY_TIMEOUT))
-        .await
-        .map_err(|err| err.to_string())?
+/// Waits for session `id`'s worker to answer, for [`REPLY_TIMEOUT`] at most: a session whose
+/// worker is stuck or gone holds up only the caller waiting on it (REL-02). Callers wait off the
+/// main thread and the threads others' commands share.
+fn answer<R>(id: u64, answer: Receiver<R>) -> Result<R, String> {
+    answer
+        .recv_timeout(REPLY_TIMEOUT)
         .map_err(|_| format!("session {id} did not answer"))
 }
 
@@ -1463,7 +1642,7 @@ struct Worker {
     /// Until it has ended and been looked at.
     pty_thread: Option<PtyThread>,
     failure: Failure,
-    master: Arc<File>,
+    master: Arc<PtyFile>,
     outlet: Arc<Outlet>,
     clipboard: ClipboardSink,
     size: WindowSize,
@@ -1480,12 +1659,10 @@ struct Worker {
     /// frame first shows it (smooth scrolling, ANI-01).
     scroll_seq: u32,
     find: Option<FindState>,
-    copy: Option<CopyMode>,
-    /// History's usual limit, which copy mode raises while it is on.
+    /// The tab's work on this thread; out only while it is called.
+    hook: Option<Box<dyn Hook>>,
+    /// History's usual limit.
     scrollback: usize,
-    /// Copy mode ended while the alternate screen showed: history's usual limit is put back once
-    /// the main screen is back.
-    restore_history: bool,
     last_frame: Instant,
     /// When the last frame was sent, until the page says it has taken it in.
     frame_in_flight: Option<Instant>,
@@ -1517,18 +1694,11 @@ struct Worker {
     /// Whether programs may write the clipboard (SEC-05), as XTGETTCAP tells them (VIM-23).
     clipboard_writes: bool,
     /// How to hand the shell a command, when it runs with integration.
-    adapter: Option<Adapter>,
+    integration: Option<Integration>,
     /// Whether the shell waits at its prompt for the smart command line (SCL-02).
     tracker: PromptTracker,
     /// The editor the shell's `VISUAL`, else its `EDITOR`, names, as it last reported (SI-08).
     editor: Option<String>,
-    /// Where bash finds a program to run at its prompt.
-    program_file: Option<PathBuf>,
-    /// The command line in the user's editor, and where its text goes once the editor exits
-    /// (SCL-63).
-    editing: Option<(EditBuffer, Sender<io::Result<String>>)>,
-    /// The directories the shell's prompts were in (SCL-66).
-    directories: DirHistory,
     /// What the tab was last told of the tracker.
     published_line: Option<(LineState, u32)>,
     /// When to stop waiting for a marker from a shell started with integration.
@@ -1615,10 +1785,10 @@ impl Worker {
                 self.pty_thread_ended();
             }
             if self.running {
-                // A hidden tab draws no frames; copy mode keeps to its text all the same.
-                if self.copy.is_some() && self.dirty && !self.visible {
+                // A hidden tab draws no frames; what holds the view keeps to its text all the same.
+                if self.holds_view() && self.dirty && !self.visible {
                     let shared = self.term.clone();
-                    self.follow_copy(&mut shared.all());
+                    self.follow(&mut shared.all());
                 }
                 self.trim_marks();
                 self.titles_if_due();
@@ -1661,16 +1831,12 @@ impl Worker {
         };
         let shared = self.term.clone();
         let mut term = shared.all();
-        let cell = match self.follow_copy(&mut term) {
-            true => self.copy.as_ref().map(|copy| copy.view_cell(&term)),
-            false => None,
-        };
+        self.follow(&mut term);
+        self.hook(|hook, ctx| hook.resizing(ctx, &mut term));
         term.resize(grid);
         // Narrowing can move a wide character's spacer to the start of a line.
         term_core::repair::all(&mut term);
-        if let (Some(copy), Some(cell)) = (&mut self.copy, cell) {
-            copy.resized(&mut term, cell);
-        }
+        self.hook(|hook, ctx| hook.resized(ctx, &mut term));
         self.offset = term.grid().display_offset();
         drop(term);
         let _ = self.pty.send(Msg::Resize(size));
@@ -1803,7 +1969,7 @@ impl Worker {
                 col,
                 right,
             } => {
-                self.end_copy();
+                self.release_view();
                 select::start(&mut self.term.all(), kind, row, col, right);
                 self.dirty = true;
             }
@@ -1816,14 +1982,21 @@ impl Worker {
                 self.dirty = true;
             }
             WorkerMsg::SelectAll => {
-                self.end_copy();
+                self.release_view();
                 select::select_all(&mut self.term.all());
                 self.dirty = true;
             }
             WorkerMsg::Copy(reply) => {
                 let _ = reply.send(select::text(&self.term.all()));
             }
-            WorkerMsg::CopyMode(command) => self.copy_mode(command),
+            WorkerMsg::Call(work) => {
+                let held = self.holds_view();
+                self.hook(work);
+                if held || self.holds_view() {
+                    self.offset = self.term.screen().grid().display_offset();
+                }
+                self.dirty = true;
+            }
             WorkerMsg::Find {
                 query,
                 case_sensitive,
@@ -1861,7 +2034,7 @@ impl Worker {
                 let mut term = shared.all();
                 // Copy mode keeps more history while it is on; it ends here, as the limit
                 // changes under it.
-                self.leave_copy(&mut term);
+                self.hook(|hook, ctx| hook.release(ctx, &mut term));
                 self.scrollback = scrollback;
                 self.clipboard_writes = clipboard_writes;
                 term.set_options(term_config(scrollback, clipboard_writes));
@@ -1885,7 +2058,7 @@ impl Worker {
                     Marker::Resumed => self.program_finished(),
                     Marker::PromptStart => {
                         // A program at the prompt never draws a new one.
-                        self.editing = None;
+                        self.hook(|hook, ctx| hook.shell(ctx, ShellEvent::PromptStart));
                         // The command may have changed files completion has read.
                         platform::fs::forget_listings();
                     }
@@ -1913,22 +2086,14 @@ impl Worker {
                     }
                 }
             }
-            WorkerMsg::Program { program, reply } => {
-                let _ = reply.send(self.program(program));
-            }
-            WorkerMsg::DirectoryStep { back, reply } => {
-                // A directory on a slow file system counts as gone rather than hold up the
-                // terminal (SCL-09).
-                let found = self.directories.step(back, |dir| {
-                    let dir = dir.to_owned();
-                    platform::fs::with_deadline(DIRECTORY_TIMEOUT, move || dir.is_dir())
-                        .unwrap_or(false)
-                });
-                let _ = reply.send(found);
+            WorkerMsg::RunAtPrompt { command, reply } => {
+                let _ = reply.send(self.run_at_prompt(&command));
             }
             WorkerMsg::Close => {
                 let _ = self.pty.send(Msg::Shutdown);
+                // What the program at the prompt left, such as an edited line, still goes back.
                 self.program_finished();
+                self.hook(|hook, ctx| hook.shell(ctx, ShellEvent::Exited));
                 self.running = false;
             }
             WorkerMsg::PtyFailed => self.fail(),
@@ -1993,7 +2158,7 @@ impl Worker {
                 self.exited.store(true, Ordering::Relaxed);
                 self.startup = None;
                 self.tracker.exited();
-                self.editing = None;
+                self.hook(|hook, ctx| hook.shell(ctx, ShellEvent::Exited));
                 self.outlet.send(SessionEvent::Exited {
                     code: self.exit_code,
                 });
@@ -2097,65 +2262,50 @@ impl Worker {
         front.is_some() && front == self.shell_group()
     }
 
-    /// Has the shell run `program` at its prompt, while it waits there for the smart command
+    /// Has the shell run `command` at its prompt, while it waits there for the smart command
     /// line (SCL-63, SCL-64). Keys go to the program until the shell reports its line back.
-    fn program(&mut self, program: Program) -> Result<(), String> {
-        let Some(adapter) = self.adapter else {
+    fn run_at_prompt(&mut self, command: &str) -> Result<(), String> {
+        let Some(integration) = &mut self.integration else {
             return Err("The shell runs without integration.".into());
         };
         if self.tracker.state() != LineState::Prompt {
             return Err("The shell isn’t waiting at its prompt.".into());
         }
-        let (command, editing) = match program {
-            Program::Run(command) => (command, None),
-            Program::Edit { text, done } => {
-                let buffer =
-                    EditBuffer::create(&text, Some(adapter.name())).map_err(|e| e.to_string())?;
-                let command = editor_line(self.editor.as_deref(), buffer.path());
-                (command, Some((buffer, done)))
-            }
-        };
-        let bytes = adapter
-            .program(&command, self.program_file.as_deref())
-            .map_err(|e| e.to_string())?;
+        let bytes = integration.program(command).map_err(|e| e.to_string())?;
         self.write(bytes);
         self.tracker.program_started();
-        self.editing = editing;
         self.dirty = true;
         Ok(())
     }
 
-    /// The program run at the prompt finished: the edited command line, if it was the editor,
-    /// goes back to the page, and bash's copy of the command is removed.
+    /// The program run at the prompt finished: the hook hears of it, and bash's copy of the
+    /// command is removed.
     fn program_finished(&mut self) {
-        if let Some((buffer, done)) = self.editing.take() {
-            let _ = done.send(buffer.finish());
-        }
-        if let Some(file) = &self.program_file {
-            let _ = std::fs::remove_file(file);
+        self.hook(|hook, ctx| hook.shell(ctx, ShellEvent::ProgramFinished));
+        if let Some(integration) = &mut self.integration {
+            integration.program_finished();
         }
     }
 
-    /// A new prompt for the smart command line: the directory it is in joins those visited
-    /// (SCL-66).
+    /// A new prompt for the smart command line, in the directory the hook hears of.
     fn prompted(&mut self) {
-        if let Some(cwd) = self.shell_group().and_then(platform::process_cwd) {
-            self.directories.visit(cwd);
-        }
+        let cwd = self.shell_group().and_then(platform::process_cwd);
+        self.hook(|hook, ctx| hook.shell(ctx, ShellEvent::Prompted { cwd }));
     }
 
     /// Hands the shell what the smart command line finished, while it waits at prompt `seq`.
     fn command_line(&mut self, seq: u32, action: LineAction) -> Result<(), String> {
-        let Some(adapter) = self.adapter else {
+        if self.integration.is_none() {
             return Err("The shell runs without integration.".into());
-        };
+        }
         self.check_hidden_input();
         if self.tracker.state() != LineState::Prompt || self.tracker.seq() != seq {
             return Err("The shell isn’t waiting at that prompt.".into());
         }
         match action {
             LineAction::Run { text } => {
-                self.write(adapter.run(&text));
+                let bytes = self.integration.as_ref().map(|i| i.run(&text));
+                self.write(bytes.unwrap_or_default());
                 self.tracker.submitted();
                 if self.on_command.is_some() {
                     let cwd = self.shell_group().and_then(platform::process_cwd);
@@ -2166,7 +2316,8 @@ impl Worker {
                 }
             }
             LineAction::HandOff { before, after, key } => {
-                let mut bytes = adapter.hand_off(&before, &after);
+                let handed = self.integration.as_ref().map(|i| i.hand_off(&before, &after));
+                let mut bytes = handed.unwrap_or_default();
                 bytes.extend_from_slice(key.as_bytes());
                 self.write(bytes);
                 self.tracker.handed_off();
@@ -2191,7 +2342,7 @@ impl Worker {
             return;
         }
         // Typing returns the view to the bottom (TERM-07), unless copy mode holds it.
-        if self.offset > 0 && self.copy.is_none() {
+        if self.offset > 0 && !self.holds_view() {
             self.scroll(Scroll::Bottom);
         }
         self.input(bytes);
@@ -2201,11 +2352,9 @@ impl Worker {
     fn scroll(&mut self, scroll: Scroll) {
         let shared = self.term.clone();
         let mut term = shared.all();
-        let copying = self.follow_copy(&mut term);
+        self.follow(&mut term);
         term.scroll_display(scroll);
-        if let Some(copy) = self.copy.as_mut().filter(|_| copying) {
-            copy.scrolled(&mut term);
-        }
+        self.hook(|hook, ctx| hook.scrolled(ctx, &mut term));
         self.offset = term.grid().display_offset();
         if self.offset == 0 {
             self.new_output = false;
@@ -2217,7 +2366,7 @@ impl Worker {
     /// Starts a search. It counts for a moment, so the nearest match shows at once if it is
     /// near, and answers; the count goes on a chunk a turn (PERF-09).
     fn find(&mut self, query: &str, case_sensitive: bool) -> FindStatus {
-        self.end_copy();
+        self.release_view();
         self.dirty = true;
         let Some(regex) = find::regex(query, case_sensitive) else {
             self.find = None;
@@ -2311,111 +2460,35 @@ impl Worker {
         })
     }
 
-    /// Runs a copy mode command (VIM-10 – VIM-14).
-    fn copy_mode(&mut self, command: CopyCommand) {
-        self.dirty = true;
-        let shared = self.term.clone();
-        let mut term = shared.all();
-        if let CopyCommand::Enter { seq } = command {
-            self.leave_copy(&mut term);
-            self.find = None;
-            self.copy = Some(CopyMode::enter(&mut term, seq, self.scrollback));
+    /// Lends the hook to `work`, with what it may use of the session.
+    fn hook<R>(&mut self, work: impl FnOnce(&mut dyn Hook, &mut Ctx) -> R) -> R {
+        let mut hook = self.hook.take().expect("the hook is back after every call");
+        let result = work(&mut *hook, &mut Ctx { worker: self });
+        self.hook = Some(hook);
+        result
+    }
+
+    /// Whether the hook holds the view where it is, as copy mode does.
+    fn holds_view(&self) -> bool {
+        self.hook.as_ref().is_some_and(|hook| hook.holds_view())
+    }
+
+    /// Has the hook keep up with the screen, and the view follow it while the hook holds it.
+    fn follow(&mut self, term: &mut Term<Listener>) {
+        let held = self.holds_view();
+        self.hook(|hook, ctx| hook.follow(ctx, term));
+        if held && self.holds_view() {
             self.offset = term.grid().display_offset();
-            return;
-        }
-        if !self.follow_copy(&mut term) {
-            return;
-        }
-        let Some(copy) = &mut self.copy else { return };
-        let outcome = copy.apply(&mut term, command);
-        self.offset = term.grid().display_offset();
-        match outcome {
-            Outcome::Stay => {}
-            Outcome::Leave => self.leave_copy(&mut term),
-            Outcome::Yank(text) => {
-                self.leave_copy(&mut term);
-                if let Some(text) = text {
-                    (self.clipboard)(text);
-                }
-            }
-            // `gx` shows what the link opens first (SEC-06).
-            Outcome::Found { found, explicit } => {
-                let link = FoundLink {
-                    explicit,
-                    text: found.text.clone(),
-                    span: None,
-                };
-                let checked = check_link(link, self.current_dir(), self.home.clone());
-                let Some(copy) = &mut self.copy else { return };
-                match checked {
-                    Some(Link {
-                        target,
-                        refused: None,
-                        ..
-                    }) => copy.show_link(target, &found),
-                    Some(Link {
-                        refused: Some(err), ..
-                    }) => copy.set_message(err),
-                    None => copy.set_message(format!("Nothing to open at {}", found.text)),
-                }
-            }
-            Outcome::Open(target) => {
-                let home = self.home.clone();
-                let cwd = self.current_dir().unwrap_or_else(|| home.clone());
-                let _ = std::thread::Builder::new()
-                    .name("open-link".into())
-                    .spawn(move || {
-                        if let Err(err) = platform::open::open(&target, &cwd, &home) {
-                            eprintln!("{err}");
-                        }
-                    });
-            }
         }
     }
 
-    /// Keeps copy mode on its text as output arrives, or ends it when the screen it showed is
-    /// gone. Returns whether copy mode is on.
-    fn follow_copy(&mut self, term: &mut Term<Listener>) -> bool {
-        self.settle_history(term);
-        let Some(copy) = &mut self.copy else {
-            return false;
-        };
-        match copy.follow(term) {
-            Follow::Stay(pushed) => {
-                if pushed > 0 {
-                    self.new_output = true;
-                }
-                self.offset = term.grid().display_offset();
-                true
-            }
-            Follow::Leave => {
-                self.leave_copy(term);
-                false
-            }
-        }
-    }
-
-    fn leave_copy(&mut self, term: &mut Term<Listener>) {
-        if let Some(copy) = self.copy.take() {
-            self.restore_history |= copy.leave(term);
-            self.dirty = true;
-        }
-        self.settle_history(term);
-    }
-
-    /// Ends copy mode, if it is on, for the mouse or Find.
-    fn end_copy(&mut self) {
-        if self.copy.is_some() {
+    /// Something else takes the view, such as the mouse or Find: what holds it lets go.
+    fn release_view(&mut self) {
+        if self.holds_view() {
             let shared = self.term.clone();
-            self.leave_copy(&mut shared.all());
-        }
-    }
-
-    /// Puts history's usual limit back once the main screen copy mode raised it on shows again.
-    fn settle_history(&mut self, term: &mut Term<Listener>) {
-        if self.restore_history && !term.mode().contains(TermMode::ALT_SCREEN) {
-            term.grid_mut().update_history(self.scrollback);
-            self.restore_history = false;
+            let mut term = shared.all();
+            self.hook(|hook, ctx| hook.release(ctx, &mut term));
+            self.offset = term.grid().display_offset();
         }
     }
 
@@ -2474,11 +2547,11 @@ impl Worker {
     fn render(&mut self) {
         let shared = self.term.clone();
         // A frame reads the scrollback when it shows some, or when what it marks may be there.
-        let marking = self.find.is_some() || self.copy.is_some();
+        let marking = self.find.is_some() || self.holds_view();
         let mut term = shared
             .lock(|term| marking || term.selection.is_some() || term.grid().display_offset() > 0);
-        self.follow_copy(&mut term);
-        let mut frame = term_core::frame(&mut term, self.force_full);
+        self.follow(&mut term);
+        let mut frame = Frame::of(term_core::screen(&mut term, self.force_full));
         // While scrolled back, output keeps the view still by raising the display offset as it
         // pushes lines into history. Text found earlier has moved up by as many lines.
         let pushed = frame.offset as i32 - self.offset as i32;
@@ -2501,9 +2574,8 @@ impl Worker {
                 .and_then(|(found, _)| Span::in_view(&term, *found.start(), *found.end(), false));
             frame.find = Some(find.status());
         }
-        if let Some(copy) = &mut self.copy {
-            frame.copy = Some(copy.status(&term));
-            (frame.matches, frame.focused) = copy.matches(&term);
+        if let Some(hook) = &mut self.hook {
+            hook.decorate(&term, &mut frame);
         }
         drop(term);
         if self.keyboard.flags() & keyboard::DISAMBIGUATE != 0 {
@@ -2646,7 +2718,7 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 
 /// Converts the frontend's measurements to a PTY size. Pixel sizes are clamped so their products
 /// fit the kernel's 16-bit window size fields.
-fn window_size(cols: u16, rows: u16, cell_width: f64, cell_height: f64) -> WindowSize {
+pub fn window_size(cols: u16, rows: u16, cell_width: f64, cell_height: f64) -> WindowSize {
     let cell = |px: f64| px.round().clamp(1.0, 60.0) as u16;
     WindowSize {
         num_cols: cols.clamp(term_core::MIN_COLUMNS as u16, 1000),
@@ -2656,463 +2728,12 @@ fn window_size(cols: u16, rows: u16, cell_width: f64, cell_height: f64) -> Windo
     }
 }
 
-/// Decides what a found link opens. URLs open as they are, explicit hyperlinks with a scheme
-/// too. A path opens by its absolute path, relative to the session's directory as it is now,
-/// when the link is shown, so a change of directory before the click can't change what opens;
-/// a path in text must exist to be a link.
-fn resolve_link(found: FoundLink, cwd: Option<PathBuf>) -> Option<Link> {
-    let target = if found.explicit && platform::open::has_scheme(&found.text) {
-        found.text
-    } else if found.explicit {
-        let home = platform::home_dir();
-        let path = platform::paths::expand_tilde(&found.text, &home);
-        cwd.unwrap_or(home)
-            .join(path)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        match links::classify(&found.text)? {
-            Target::Url(url) => url,
-            Target::Path(path) => {
-                let home = platform::home_dir();
-                let path = platform::paths::expand_tilde(&path, &home);
-                let path = cwd.unwrap_or(home).join(path);
-                if !path.exists() {
-                    return None;
-                }
-                path.to_string_lossy().into_owned()
-            }
-        }
-    };
-    Some(Link {
-        target,
-        span: found.span,
-        reveals: false,
-        refused: None,
-    })
-}
-
-/// Resolves a found link and decides what opening it does, before it is shown (SEC-06): for
-/// ⌘-hover, ⌘-click and `gx` alike. Files are looked up with a deadline, so a slow file system
-/// can't hold up the terminal; past it, there is no link.
-fn check_link(found: FoundLink, cwd: Option<PathBuf>, home: PathBuf) -> Option<Link> {
-    platform::fs::with_deadline(DIRECTORY_TIMEOUT, move || {
-        let mut link = resolve_link(found, cwd.clone())?;
-        let cwd = cwd.unwrap_or_else(|| home.clone());
-        match platform::open::classify(&link.target, &cwd, &home) {
-            Ok(action) => link.reveals = matches!(action, platform::open::Action::Reveal(_)),
-            Err(err) => link.refused = Some(err),
-        }
-        Some(link)
-    })
-    .flatten()
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn session_spawn(
-    app: AppHandle,
-    window: WebviewWindow,
-    sessions: State<'_, Sessions>,
-    settings: State<'_, SettingsStore>,
-    scripts: State<'_, shell::Installed>,
-    log: State<'_, CommandLog>,
-    on_event: Channel<SessionEvent>,
-    cols: u16,
-    rows: u16,
-    cell_width: f64,
-    cell_height: f64,
-    cwd: Option<String>,
-    cwd_from: Option<u64>,
-    private: Option<bool>,
-) -> Result<u64, String> {
-    let appearance = settings.appearance();
-    let settings = settings.get();
-    let cwd = cwd_from
-        .and_then(|id| sessions.cwd(id))
-        .or_else(|| cwd.map(PathBuf::from))
-        .filter(|dir| dir.is_dir())
-        .unwrap_or_else(platform::home_dir);
-    let info = app.package_info();
-    let options = SpawnOptions {
-        size: window_size(cols, rows, cell_width, cell_height),
-        cwd,
-        launch: Launch::LoginShell(settings.shell.map(PathBuf::from)),
-        scrollback: settings.scrollback_lines,
-        allow_clipboard_writes: settings.allow_clipboard_writes,
-        clipboard: Box::new(|text| {
-            platform::clipboard::write_text(&text);
-        }),
-        app_name: info.name.clone(),
-        app_version: info.version.to_string(),
-        palette: appearance.colors.terminal(),
-        dark: appearance.dark(),
-        // Turned off, the smart command line leaves new shells as they are (SCL-06, ARC-04).
-        integration: settings.smart_command_line.then(|| scripts.get()).flatten(),
-        on_command: Some(log.0.clone()),
-        private: private.unwrap_or(false),
-    };
-    let sink: Sink = Arc::new(move |event| {
-        let _ = on_event.send(event);
-    });
-    sessions
-        .spawn(window.label(), options, sink)
-        .map_err(|err| err.to_string())
-}
-
-/// A tab moved here from another window (USA-02) takes over session `id`, whose events now come
-/// to `on_event`; its view here is `cols` × `rows` cells, and shown or not.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub fn session_attach(
-    window: WebviewWindow,
-    sessions: State<'_, Sessions>,
-    on_event: Channel<SessionEvent>,
-    id: u64,
-    cols: u16,
-    rows: u16,
-    cell_width: f64,
-    cell_height: f64,
-    visible: bool,
-) -> Result<(), String> {
-    let sink: Sink = Arc::new(move |event| {
-        let _ = on_event.send(event);
-    });
-    let size = window_size(cols, rows, cell_width, cell_height);
-    sessions.attach(id, window.label(), sink, size, visible)
-}
-
-#[tauri::command]
-pub fn session_input(sessions: State<'_, Sessions>, id: u64, data: String) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::Input(data.into_bytes()))
-}
-
-/// Hands the shell what the smart command line finished (SCL-04). Like typing, it is not
-/// waited for, so it stays in order with the keys typed after it. A shell no longer waiting at
-/// its prompt gets nothing.
-#[tauri::command]
-pub fn session_command_line(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    seq: u32,
-    action: LineAction,
-) -> Result<(), String> {
-    sessions.command_line(id, seq, action)
-}
-
-/// Sends a mouse report (TERM-03), as raw bytes: legacy reports are not UTF-8.
-#[tauri::command]
-pub fn session_report(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    bytes: Vec<u8>,
-) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::Report(bytes))
-}
-
-/// Pastes `text`. One the program would run line by line comes back as `confirmPaste` to be
-/// asked about, and is sent once `confirmed` (SEC-04).
-#[tauri::command]
-pub fn session_paste(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    text: String,
-    confirmed: Option<bool>,
-) -> Result<(), String> {
-    let confirmed = confirmed.unwrap_or(false);
-    sessions.send(id, WorkerMsg::Paste { text, confirmed })
-}
-
-#[tauri::command]
-pub fn session_resize(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    cols: u16,
-    rows: u16,
-    cell_width: f64,
-    cell_height: f64,
-) -> Result<(), String> {
-    sessions.send(
-        id,
-        WorkerMsg::Resize(window_size(cols, rows, cell_width, cell_height)),
-    )
-}
-
-/// Scrolls the view by `delta` lines (positive is up, into history), or to the bottom. Frames
-/// echo `seq` from the first one that shows this scroll.
-/// Scrolls the view by `delta` lines, up for positive; or to the bottom; or, with `to`, to the top
-/// or bottom or by a page, as View ▸ Scroll does (USA-01).
-#[tauri::command]
-pub fn session_scroll(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    delta: i32,
-    to_bottom: Option<bool>,
-    to: Option<String>,
-    seq: Option<u32>,
-) -> Result<(), String> {
-    let scroll = match to.as_deref() {
-        Some("top") => Scroll::Top,
-        Some("bottom") => Scroll::Bottom,
-        Some("page-up") => Scroll::PageUp,
-        Some("page-down") => Scroll::PageDown,
-        Some(other) => return Err(format!("can’t scroll to {other}")),
-        None if to_bottom == Some(true) => Scroll::Bottom,
-        None => Scroll::Delta(delta),
-    };
-    sessions.send(id, WorkerMsg::Scroll(scroll, seq))
-}
-
-#[tauri::command]
-pub fn session_set_visible(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    visible: bool,
-) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::Visible(visible))
-}
-
-/// The page has taken in session `id`'s last frame, so the next may come. Not on the main
-/// thread, where typing is handled.
-#[tauri::command]
-pub async fn session_frame_shown(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::FrameShown)
-}
-
-/// Tells a program that asked (mode 1004) that its tab gained or lost focus.
-#[tauri::command]
-pub fn session_focus(sessions: State<'_, Sessions>, id: u64, focused: bool) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::Focus(focused))
-}
-
-/// Starts a selection at a viewport cell. `right`: the pointer is in the cell's right half.
-#[tauri::command]
-pub fn session_select(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    kind: SelectionKind,
-    row: usize,
-    col: usize,
-    right: bool,
-) -> Result<(), String> {
-    sessions.send(
-        id,
-        WorkerMsg::Select {
-            kind,
-            row,
-            col,
-            right,
-        },
-    )
-}
-
-#[tauri::command]
-pub fn session_select_extend(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    row: usize,
-    col: usize,
-    right: bool,
-) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::ExtendSelection { row, col, right })
-}
-
-#[tauri::command]
-pub fn session_select_clear(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::ClearSelection)
-}
-
-#[tauri::command]
-pub fn session_select_all(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::SelectAll)
-}
-
-/// Copies the selection as plain text. Returns whether there was anything to copy.
-#[tauri::command]
-pub async fn session_copy(sessions: State<'_, Sessions>, id: u64) -> Result<bool, String> {
-    match answer(id, sessions.ask(id, WorkerMsg::Copy)?).await? {
-        Some(text) if platform::clipboard::write_text(&text) => Ok(true),
-        Some(_) => Err("Couldn’t write to the clipboard.".into()),
-        None => Ok(false),
-    }
-}
-
-/// Hands copy mode a key's meaning. Like typing, it is not waited for, so commands stay in order.
-#[tauri::command]
-pub fn session_copy_mode(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    command: CopyCommand,
-) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::CopyMode(command))
-}
-
-/// Opens Find with `query`, or updates it as the query changes.
-#[tauri::command]
-pub async fn session_find(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    query: String,
-    case_sensitive: bool,
-) -> Result<FindStatus, String> {
-    let asked = sessions.ask(id, |reply| WorkerMsg::Find {
-        query,
-        case_sensitive,
-        reply,
-    })?;
-    answer(id, asked).await
-}
-
-/// Focuses the next match up (older) or down (newer).
-#[tauri::command]
-pub async fn session_find_step(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    up: bool,
-) -> Result<FindStatus, String> {
-    let asked = sessions.ask(id, |reply| WorkerMsg::FindStep { up, reply })?;
-    answer(id, asked).await
-}
-
-#[tauri::command]
-pub fn session_find_close(sessions: State<'_, Sessions>, id: u64) -> Result<(), String> {
-    sessions.send(id, WorkerMsg::FindClose)
-}
-
-/// The link or existing file path at a viewport cell, for ⌘-hover (TERM-11), with what opening
-/// it would do (SEC-06).
-#[tauri::command]
-pub async fn session_link_at(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    row: usize,
-    col: usize,
-) -> Result<Option<Link>, String> {
-    let asked = sessions.ask(id, |reply| WorkerMsg::LinkAt { row, col, reply })?;
-    let Some(found) = answer(id, asked).await? else {
-        return Ok(None);
-    };
-    Ok(check_link(found, sessions.cwd(id), platform::home_dir()))
-}
-
-/// Opens the link at a viewport cell on ⌘-click, if it is the one shown there: `shown` is the
-/// target its bubble shows (SEC-06). A link that changed since, as the screen or the directory
-/// did, isn't opened; it comes back to be shown instead.
-#[tauri::command]
-pub async fn session_open_link(
-    sessions: State<'_, Sessions>,
-    id: u64,
-    row: usize,
-    col: usize,
-    shown: String,
-) -> Result<Option<Link>, String> {
-    let asked = sessions.ask(id, |reply| WorkerMsg::LinkAt { row, col, reply })?;
-    let gone = || "The link is no longer there.".to_owned();
-    let found = answer(id, asked).await?.ok_or_else(gone)?;
-    let home = platform::home_dir();
-    let cwd = sessions.cwd(id);
-    let link = check_link(found, cwd.clone(), home.clone()).ok_or_else(gone)?;
-    match click(link, &shown)? {
-        Click::Show(link) => Ok(Some(*link)),
-        Click::Open(target) => {
-            platform::open::open(&target, &cwd.unwrap_or_else(|| home.clone()), &home)?;
-            Ok(None)
-        }
-    }
-}
-
-/// What a ⌘-click does.
-#[derive(Debug, PartialEq, Eq)]
-enum Click {
-    Open(String),
-    /// The link there isn't the one shown: it is shown instead.
-    Show(Box<Link>),
-}
-
-/// What a ⌘-click on `link` does, its bubble having shown `shown` (SEC-06): it opens only the
-/// target shown, and only one that opens.
-fn click(link: Link, shown: &str) -> Result<Click, String> {
-    if link.target != shown {
-        return Ok(Click::Show(Box::new(link)));
-    }
-    match link.refused {
-        Some(refused) => Err(refused),
-        None => Ok(Click::Open(link.target)),
-    }
-}
-
-/// The program running in the session, if any, so closing it can ask first (TERM-13).
-#[tauri::command]
-pub async fn session_busy_program(
-    sessions: State<'_, Sessions>,
-    id: u64,
-) -> Result<Option<String>, String> {
-    Ok(sessions.busy_program(id))
-}
-
-#[tauri::command]
-pub fn session_close(sessions: State<'_, Sessions>, id: u64) {
-    sessions.close(id);
-}
-
 #[cfg(test)]
 mod tests {
+    use super::testing::*;
     use super::*;
-    use crate::copy_mode::Motion;
     use alacritty_terminal::term::ClipboardType;
     use alacritty_terminal::vte::ansi::NamedColor;
-
-    fn options(launch: Launch) -> SpawnOptions {
-        SpawnOptions {
-            size: window_size(40, 5, 8.0, 16.0),
-            cwd: std::env::temp_dir(),
-            launch,
-            scrollback: 100,
-            allow_clipboard_writes: true,
-            clipboard: Box::new(|_| panic!("unexpected clipboard write")),
-            app_name: "Twominal".into(),
-            app_version: "0.0.0".into(),
-            palette: test_palette(),
-            dark: true,
-            integration: None,
-            on_command: None,
-            private: false,
-        }
-    }
-
-    fn test_palette() -> Palette {
-        let rgb = |r, g, b| term_core::Rgb { r, g, b };
-        Palette {
-            fg: rgb(0xd9, 0xdc, 0xe3),
-            bg: rgb(0x16, 0x18, 0x1d),
-            cursor: rgb(0xe8, 0xb0, 0x4a),
-            ansi: std::array::from_fn(|n| rgb(n as u8 * 16, 0x80, 0x40)),
-        }
-    }
-
-    fn program(program: &str, args: &[&str]) -> Launch {
-        Launch::Program(
-            program.into(),
-            args.iter().map(|arg| arg.to_string()).collect(),
-        )
-    }
-
-    /// Starts a session whose frames are taken in as soon as they come, as the page takes them.
-    fn spawn_with(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
-        let (tx, rx) = mpsc::channel();
-        let worker: Arc<std::sync::OnceLock<Sender<WorkerMsg>>> = Arc::default();
-        let acknowledge = worker.clone();
-        let sink: Sink = Arc::new(move |event| {
-            if let (SessionEvent::Frame(_), Some(worker)) = (&event, acknowledge.get()) {
-                let _ = worker.send(WorkerMsg::FrameShown);
-            }
-            let _ = tx.send(event);
-        });
-        let id = sessions.spawn("win-test", options, sink).unwrap();
-        // A frame before this goes unacknowledged; the next comes after `FRAME_ACK_TIMEOUT`.
-        let _ = worker.set(sessions.worker(id).unwrap());
-        rx
-    }
 
     /// Starts a session whose frames the page never says it has taken in.
     fn spawn_unacknowledged(sessions: &Sessions, options: SpawnOptions) -> Receiver<SessionEvent> {
@@ -3225,33 +2846,7 @@ mod tests {
         );
     }
 
-    fn spawn(sessions: &Sessions, program_name: &str, args: &[&str]) -> Receiver<SessionEvent> {
-        spawn_with(sessions, options(program(program_name, args)))
-    }
 
-    fn collect_until_exit(rx: &Receiver<SessionEvent>) -> (String, Option<i32>) {
-        let mut text = String::new();
-        loop {
-            match rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("session should exit")
-            {
-                SessionEvent::Frame(frame) => {
-                    for row in frame.lines {
-                        text.extend(row.1.into_iter().map(|run| run.1));
-                        text.push('\n');
-                    }
-                }
-                SessionEvent::Exited { code } => return (text, code),
-                SessionEvent::Failed => panic!("the session failed"),
-                SessionEvent::Title(_)
-                | SessionEvent::Bell
-                | SessionEvent::Ready
-                | SessionEvent::CommandLine { .. }
-                | SessionEvent::ConfirmPaste { .. } => {}
-            }
-        }
-    }
 
     /// Waits for `Failed` from `rx`; what came before it, and whether anything but frames came
     /// after it, within a moment.
@@ -3361,18 +2956,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Waits for a frame from `rx` that shows `text`.
-    fn shows(rx: &Receiver<SessionEvent>, text: &str) -> Frame {
-        frame_where(rx, |frame| {
-            frame.lines.iter().any(|row| {
-                row.1
-                    .iter()
-                    .map(|run| run.1.as_str())
-                    .collect::<String>()
-                    .contains(text)
-            })
-        })
-    }
 
     #[test]
     fn a_flood_of_bells_rings_a_few_times_a_second() {
@@ -3529,7 +3112,8 @@ mod tests {
             &["-c", "printf '\\033[H中\\033[H\\033[Pok\\033[H'; sleep 30"],
         );
         shows(&rx, "ok");
-        // Drawing, ⌘-hover, selecting and copying, Find and copy mode, all from column 0.
+        // Drawing, ⌘-hover, selecting and copying and Find, all from column 0. Copy mode's turn
+        // is in `app::tab`.
         assert!(sessions
             .request(1, |reply| WorkerMsg::LinkAt {
                 row: 0,
@@ -3555,19 +3139,6 @@ mod tests {
             reply,
         });
         assert!(found.is_ok());
-        sessions
-            .send(1, WorkerMsg::CopyMode(CopyCommand::Enter { seq: 1 }))
-            .unwrap();
-        sessions
-            .send(
-                1,
-                WorkerMsg::CopyMode(CopyCommand::Search {
-                    pattern: "中".into(),
-                    backward: true,
-                    count: 2,
-                }),
-            )
-            .unwrap();
         sessions
             .send(1, WorkerMsg::Resize(window_size(1, 3, 8.0, 16.0)))
             .unwrap();
@@ -3696,19 +3267,6 @@ mod tests {
         assert_eq!(code, Some(0));
     }
 
-    /// The next frame that `matches`, within 10 s.
-    fn frame_where(rx: &Receiver<SessionEvent>, matches: impl Fn(&Frame) -> bool) -> Frame {
-        loop {
-            match rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("a matching frame should arrive")
-            {
-                SessionEvent::Frame(frame) if matches(&frame) => return *frame,
-                SessionEvent::Exited { .. } => panic!("the session exited first"),
-                _ => {}
-            }
-        }
-    }
 
     #[test]
     fn frames_say_which_scroll_they_show() {
@@ -3760,7 +3318,7 @@ mod tests {
                 SessionEvent::Exited { .. } => return (false, start.elapsed(), text),
                 SessionEvent::Failed => panic!("the session failed"),
                 SessionEvent::Frame(frame) => {
-                    for row in frame.lines {
+                    for row in frame.screen.lines {
                         text.extend(row.1.into_iter().map(|run| run.1));
                     }
                 }
@@ -4078,7 +3636,7 @@ mod tests {
         while !text.contains("ready") {
             match rx.recv_timeout(Duration::from_secs(10)).expect("ready") {
                 SessionEvent::Frame(frame) => {
-                    for row in frame.lines {
+                    for row in frame.screen.lines {
                         text.extend(row.1.into_iter().map(|run| run.1));
                     }
                 }
@@ -4116,8 +3674,8 @@ mod tests {
     fn colours_follow_the_theme() {
         let sessions = Sessions::default();
         let rx = spawn(&sessions, "/bin/sh", &["-c", "sleep 1"]);
-        let mut light = test_palette();
-        light.bg = term_core::Rgb { r: 1, g: 2, b: 3 };
+        let mut light = test_colors();
+        light.bg = [1, 2, 3];
         sessions.set_palette(light, false);
         // The query as alacritty hands it over, after the change reached the worker.
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -4136,7 +3694,7 @@ mod tests {
     fn programs_can_ask_for_the_colour_scheme_and_subscribe() {
         let text = replies_to(
             r"printf '\033[?2031$p\033[?996n\033[?2031h\033[?2031$p'",
-            |sessions| sessions.set_palette(test_palette(), false),
+            |sessions| sessions.set_palette(test_colors(), false),
         );
         let expected = "E[?2031;2$yE[?997;1nE[?2031;1$yE[?997;2n";
         assert!(text.contains(expected), "{expected} in {text:?}");
@@ -4208,7 +3766,7 @@ mod tests {
     #[test]
     fn only_subscribers_hear_of_scheme_changes() {
         let text = replies_to(r"printf '\033[?2031h\033[?2031l\033[?996n'", |sessions| {
-            sessions.set_palette(test_palette(), false)
+            sessions.set_palette(test_colors(), false)
         });
         assert!(text.contains("E[?997;1n"), "{text:?}");
         assert!(!text.contains("997;2n"), "{text:?}");
@@ -4376,233 +3934,6 @@ mod tests {
         check_busy_program(Launch::LoginShell(Some(PathBuf::from("/bin/sh"))));
     }
 
-    /// A shell started like the login shell, in a home of its own, as the smart command line
-    /// sees it.
-    struct ShellSession {
-        sessions: Sessions,
-        rx: Receiver<SessionEvent>,
-        home: PathBuf,
-        screen: Vec<String>,
-        line: (LineState, u32),
-        /// Copy mode as the last frame showed it.
-        copy: Option<term_core::CopyStatus>,
-        /// The commands the smart command line ran, with the shell's directory.
-        ran: Receiver<(String, Option<PathBuf>)>,
-    }
-
-    impl ShellSession {
-        /// Starts `shell` in a new home holding `files`, with integration or without.
-        fn start(shell: &str, name: &str, files: &[(&str, &str)], integrated: bool) -> Self {
-            Self::start_with(shell, name, files, integrated, false)
-        }
-
-        /// The same, in a private tab or not (SCL-45).
-        fn start_with(
-            shell: &str,
-            name: &str,
-            files: &[(&str, &str)],
-            integrated: bool,
-            private: bool,
-        ) -> Self {
-            let base =
-                std::env::temp_dir().join(format!("twominal-scl-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            let home = base.join("home");
-            std::fs::create_dir_all(&home).unwrap();
-            for (file, text) in files {
-                std::fs::write(home.join(file), text).unwrap();
-            }
-            let home_text = home.to_string_lossy().into_owned();
-            let mut env = vec![("HOME".into(), home_text.clone())];
-            // zsh reads its files from ZDOTDIR; with integration, Twominal's own comes first.
-            if shell.ends_with("zsh") {
-                let zdotdir = if integrated {
-                    "TWOMINAL_ZDOTDIR"
-                } else {
-                    "ZDOTDIR"
-                };
-                env.push((zdotdir.into(), home_text));
-            }
-            let launch = Launch::Direct {
-                shell: shell.into(),
-                env,
-            };
-            let mut options = options(launch);
-            options.size = window_size(100, 24, 8.0, 16.0);
-            options.cwd = home.clone();
-            options.integration =
-                integrated.then(|| Arc::new(Scripts::install(base.join("scripts")).unwrap()));
-            let (ran_tx, ran) = mpsc::channel();
-            options.on_command = Some(Arc::new(move |text, cwd| {
-                let _ = ran_tx.send((text.to_owned(), cwd));
-            }));
-            options.private = private;
-            let sessions = Sessions::default();
-            let rx = spawn_with(&sessions, options);
-            Self {
-                sessions,
-                rx,
-                home,
-                screen: Vec::new(),
-                line: (LineState::Starting, 0),
-                copy: None,
-                ran,
-            }
-        }
-
-        /// Takes events, keeping the screen and the line, until `done`; fails after 10 s.
-        fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !done(self) {
-                let left = deadline.saturating_duration_since(Instant::now());
-                match self.rx.recv_timeout(left) {
-                    Ok(SessionEvent::Frame(frame)) => self.apply(&frame),
-                    Ok(SessionEvent::CommandLine { state, seq }) => self.line = (state, seq),
-                    Ok(SessionEvent::Exited { .. }) => {
-                        panic!("exited waiting for {what}:\n{}", self.text())
-                    }
-                    Ok(_) => {}
-                    Err(_) => panic!(
-                        "no {what}; the line is {:?}, the screen:\n{}",
-                        self.line,
-                        self.text()
-                    ),
-                }
-            }
-        }
-
-        /// Takes the events of the next `time`.
-        fn wait(&mut self, time: Duration) {
-            let until = Instant::now() + time;
-            while let Some(left) = until.checked_duration_since(Instant::now()) {
-                match self.rx.recv_timeout(left) {
-                    Ok(SessionEvent::Frame(frame)) => self.apply(&frame),
-                    Ok(SessionEvent::CommandLine { state, seq }) => self.line = (state, seq),
-                    Ok(_) | Err(_) => {}
-                }
-            }
-        }
-
-        fn apply(&mut self, frame: &Frame) {
-            self.copy = frame.copy.clone();
-            self.screen.resize(frame.rows, String::new());
-            if frame.full {
-                self.screen.iter_mut().for_each(String::clear);
-            }
-            for term_core::Row(row, runs) in &frame.lines {
-                let mut text = String::new();
-                for run in runs {
-                    while text.chars().count() < run.0 {
-                        text.push(' ');
-                    }
-                    text.push_str(&run.1);
-                }
-                self.screen[*row] = text;
-            }
-        }
-
-        fn text(&self) -> String {
-            let rows: Vec<&str> = self.screen.iter().map(|row| row.trim_end()).collect();
-            rows.join("\n").trim_end().to_owned()
-        }
-
-        /// Waits for a prompt numbered after `seq` and returns its number.
-        fn prompt_after(&mut self, seq: u32) -> u32 {
-            self.until("prompt", |s| {
-                s.line.0 == LineState::Prompt && s.line.1 > seq
-            });
-            self.line.1
-        }
-
-        /// Acts at the prompt last heard of.
-        fn act(&self, action: LineAction) -> Result<(), String> {
-            self.act_at(self.line.1, action)
-        }
-
-        fn act_at(&self, seq: u32, action: LineAction) -> Result<(), String> {
-            self.sessions
-                .request(1, |reply| WorkerMsg::CommandLine {
-                    seq,
-                    action,
-                    reply: Some(reply),
-                })
-                .unwrap()
-        }
-
-        /// Runs `text` from the smart command line and waits for the next prompt.
-        fn run(&mut self, text: &str) {
-            let seq = self.line.1;
-            self.act(LineAction::Run { text: text.into() }).unwrap();
-            self.prompt_after(seq);
-        }
-
-        fn type_keys(&self, bytes: &[u8]) {
-            self.sessions
-                .send(1, WorkerMsg::Input(bytes.to_vec()))
-                .unwrap();
-        }
-
-        fn read(&self, file: &str) -> String {
-            std::fs::read_to_string(self.home.join(file)).unwrap_or_default()
-        }
-
-        /// The command the smart command line ran last, and where, if it ran one since asked.
-        fn last_ran(&self) -> Option<(String, Option<PathBuf>)> {
-            self.ran.try_iter().last()
-        }
-
-        /// The session's `PATH` as the shell reported it.
-        fn shell_path(&self) -> String {
-            self.sessions.shell_path(1).unwrap_or_default()
-        }
-
-        /// The session's aliases, functions, builtins and options as the shell reported them.
-        fn names(&self) -> Arc<ShellNames> {
-            self.sessions.shell_names(1).expect("the shell's names")
-        }
-
-        fn exit(self) {
-            self.type_keys(b"exit\r");
-            collect_until_exit(&self.rx);
-        }
-
-        fn copy_mode(&self, command: CopyCommand) {
-            self.sessions.send(1, WorkerMsg::CopyMode(command)).unwrap();
-        }
-
-        /// After two commands, `[[` goes back to the prompts they were typed at and `]]` comes
-        /// back down (VIM-13).
-        fn reaches_prompts_in_copy_mode(mut self, prompt: &str) {
-            self.prompt_after(0);
-            self.run("echo one");
-            self.run("echo two");
-            self.copy_mode(CopyCommand::Enter { seq: 1 });
-            let back = || CopyCommand::Move {
-                motion: Motion::PromptBack,
-                count: 0,
-            };
-            self.copy_mode(back());
-            self.copy_mode(back());
-            // The row's text, without zsh's right prompt.
-            let at = |s: &Self, text: &str| {
-                s.copy.as_ref().is_some_and(|copy| {
-                    let [row, col] = copy.cursor;
-                    let shown = s.screen[row].trim_end().trim_end_matches("[right]");
-                    col == prompt.len() && shown.trim_end() == text.trim_end()
-                })
-            };
-            let first = format!("{prompt}echo one");
-            self.until("the cursor on the first prompt", |s| at(s, &first));
-            self.copy_mode(CopyCommand::Move {
-                motion: Motion::PromptForward,
-                count: 2,
-            });
-            self.until("the cursor on the last prompt", |s| at(s, prompt));
-            self.copy_mode(CopyCommand::Leave);
-            self.until("copy mode to end", |s| s.copy.is_none());
-            self.exit();
-        }
-    }
 
     /// AT-10, with a program that reads as sudo reads a password, its terminal not echoing, in
     /// place of sudo itself, which would ask for the user's real password, and `sudo -k` forget
@@ -4681,37 +4012,6 @@ mod tests {
         zsh.exit();
     }
 
-    #[test]
-    fn zsh_prompts_are_reached_in_copy_mode() {
-        ShellSession::start("/bin/zsh", "zsh-copy", &[(".zshrc", ZSHRC)], true)
-            .reaches_prompts_in_copy_mode("% ");
-    }
-
-    #[test]
-    fn bash_prompts_are_reached_in_copy_mode() {
-        let files = [(".bash_profile", BASH_PROFILE), ("history", "earlier\n")];
-        ShellSession::start("/bin/bash", "bash-copy", &files, true)
-            .reaches_prompts_in_copy_mode("$ ");
-    }
-
-    const ZSHRC: &str = r#"
-PS1=$'first line\n%# '
-RPROMPT='[right]'
-path=($HOME/bin $path)
-HISTFILE=$HOME/history
-HISTSIZE=100
-SAVEHIST=100
-setopt inc_append_history
-# Stands in for an autosuggestion plugin: a suggestion after any text on the line.
-alias ll='ls -l'
-mkcd() { mkdir -p $1 && cd $1 }
-setopt autocd
-__suggest() { POSTDISPLAY=${BUFFER:+ (suggestion)} }
-__unsuggest() { POSTDISPLAY= }
-autoload -Uz add-zle-hook-widget
-add-zle-hook-widget line-pre-redraw __suggest
-add-zle-hook-widget line-finish __unsuggest
-"#;
 
     #[test]
     fn zsh_runs_commands_from_the_smart_command_line_exactly() {
@@ -4864,15 +4164,6 @@ add-zle-hook-widget line-finish __unsuggest
         zsh.exit();
     }
 
-    const BASH_PROFILE: &str = r#"
-PS1='first line\n\$ '
-PATH=$HOME/bin:$PATH
-HISTFILE=$HOME/history
-# Ends with `;`, as many do.
-PROMPT_COMMAND='history -a;'
-alias ll='ls -l'
-mkcd() { mkdir -p "$1" && cd "$1"; }
-"#;
 
     #[test]
     fn bash_runs_commands_from_the_smart_command_line_exactly() {
@@ -4984,80 +4275,6 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         bash.exit();
     }
 
-    /// Runs programs at `shell`'s prompt as ⌥H and ⌥E do (SCL-63, SCL-64): each has the terminal
-    /// and its keys, then the shell gives back the same line, at the same prompt. The editor is
-    /// the one the shell's `VISUAL` names, and what it leaves comes back. The directories the
-    /// prompt was in can be gone back through (SCL-66).
-    fn programs_run_beside_the_line(shell: &str, files: &[(&str, &str)]) {
-        let name = format!("{}-program", shell.rsplit('/').next().unwrap());
-        let edit = "#!/bin/sh\ncp \"$1\" \"$HOME/seen\"\nprintf 'echo edited' > \"$1\"\n";
-        let files: Vec<(&str, &str)> = files.iter().copied().chain([("edit", edit)]).collect();
-        let mut session = ShellSession::start(shell, &name, &files, true);
-        session.prompt_after(0);
-        session.run("chmod +x edit; export VISUAL=\"$HOME/edit\" EDITOR=nowhere; mkdir sub");
-        session.last_ran();
-        let seq = session.line.1;
-        // A quick program may be done before the line was ever seen to go: what it did shows it
-        // ran, then the same line is back, and stays.
-        let back = |session: &mut ShellSession, what: &str, ran: &dyn Fn(&ShellSession) -> bool| {
-            session.until(what, |s| ran(s));
-            session.until("the line back", |s| s.line == (LineState::Prompt, seq));
-            session.wait(Duration::from_millis(200));
-            assert_eq!(session.line, (LineState::Prompt, seq), "{}", session.text());
-        };
-
-        // The keys typed meanwhile are the program's.
-        let read = "read -r typed; printf %s \"$typed\" > typed";
-        tauri::async_runtime::block_on(session.sessions.program(1, Program::Run(read.into())))
-            .unwrap();
-        session.type_keys(b"to the program\r");
-        back(&mut session, "the program to read", &|s| {
-            s.read("typed") == "to the program"
-        });
-
-        let (done, edited) = mpsc::channel();
-        let text = "echo one\necho 'two'".to_owned();
-        tauri::async_runtime::block_on(session.sessions.program(1, Program::Edit { text, done }))
-            .unwrap();
-        back(&mut session, "the editor", &|s| !s.read("seen").is_empty());
-        let edited = edited
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        assert_eq!(edited, "echo edited");
-        assert_eq!(session.read("seen").trim_end(), "echo one\necho 'two'");
-        assert_eq!(session.last_ran(), None, "nothing went into the history");
-
-        // Back through the directories, and forth.
-        let home = session.home.canonicalize().unwrap();
-        session.run("cd sub");
-        assert_eq!(
-            tauri::async_runtime::block_on(session.sessions.directory_step(1, true)),
-            Ok(Some(home.clone()))
-        );
-        session.run("cd ..");
-        assert_eq!(
-            tauri::async_runtime::block_on(session.sessions.directory_step(1, false)),
-            Ok(Some(home.join("sub")))
-        );
-        assert_eq!(
-            tauri::async_runtime::block_on(session.sessions.directory_step(1, false)),
-            Ok(None)
-        );
-        session.exit();
-    }
-
-    #[test]
-    fn zsh_runs_programs_beside_the_line() {
-        programs_run_beside_the_line("/bin/zsh", &[(".zshrc", ZSHRC)]);
-    }
-
-    #[test]
-    fn bash_runs_programs_beside_the_line() {
-        let files = [(".bash_profile", BASH_PROFILE), ("history", "earlier\n")];
-        programs_run_beside_the_line("/bin/bash", &files);
-    }
-
     /// Runs a command in a private tab's `shell` and leaves: neither Twominal nor the shell's
     /// history file keeps it (SCL-45). The shell's `HISTFILE` reads `histfile` meanwhile. Returns
     /// the history file as the shell left it.
@@ -5105,148 +4322,6 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         let mut zsh = ShellSession::start("/bin/zsh", "zsh-undone", &files, true);
         zsh.until("giving up", |s| s.line.0 == LineState::Unavailable);
         zsh.exit();
-    }
-
-    /// AT-13 through the session: what a search found is copied by line, and copy mode ends. All
-    /// the while, output goes on and the view stays on the text (VIM-10).
-    #[test]
-    fn at_13_copy_mode_copies_the_line_a_search_found() {
-        let sessions = Sessions::default();
-        let (clip_tx, clipboard) = mpsc::channel();
-        let script =
-            "printf 'make\\nmain.c:3: error: boom\\n1 warning\\n'; read x; seq 1 50; sleep 5";
-        let mut options = options(program("/bin/sh", &["-c", script]));
-        options.clipboard = Box::new(move |text| {
-            let _ = clip_tx.send(text);
-        });
-        let rx = spawn_with(&sessions, options);
-        let row = |frame: &Frame, n: usize| {
-            frame
-                .lines
-                .iter()
-                .find(|row| row.0 == n)
-                .map(|row| row.1.iter().map(|run| run.1.as_str()).collect::<String>())
-        };
-        frame_where(&rx, |frame| row(frame, 2).as_deref() == Some("1 warning"));
-        let copy = |command| sessions.send(1, WorkerMsg::CopyMode(command)).unwrap();
-        copy(CopyCommand::Enter { seq: 7 });
-        let frame = frame_where(&rx, |frame| frame.copy.is_some());
-        let status = frame.copy.unwrap();
-        assert_eq!((status.seq, status.cursor), (7, [3, 0]));
-
-        sessions.send(1, WorkerMsg::Input(b"\r".to_vec())).unwrap();
-        frame_where(&rx, |frame| frame.new_output);
-        sessions.send(1, WorkerMsg::Visible(true)).unwrap();
-        let frame = frame_where(&rx, |frame| frame.full);
-        assert_eq!(
-            row(&frame, 0).as_deref(),
-            Some("make"),
-            "the view held still"
-        );
-        assert!(frame.offset > 0 && frame.copy.is_some());
-
-        copy(CopyCommand::Search {
-            pattern: "error".into(),
-            backward: true,
-            count: 0,
-        });
-        copy(CopyCommand::Visual {
-            kind: SelectionKind::Line,
-        });
-        copy(CopyCommand::Yank {
-            motion: None,
-            count: 0,
-        });
-        let copied = clipboard.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(copied, "main.c:3: error: boom");
-        let frame = frame_where(&rx, |frame| frame.copy.is_none());
-        assert_eq!(frame.selection, None);
-        sessions.close(1);
-    }
-
-    #[test]
-    fn links_open_urls_and_existing_paths_only() {
-        let found = |text: &str, explicit| FoundLink {
-            explicit,
-            text: text.into(),
-            span: None,
-        };
-        let dir = std::env::temp_dir().join(format!("twominal-links-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/main.rs"), b"").unwrap();
-        let target = |text: &str, explicit| {
-            resolve_link(found(text, explicit), Some(dir.clone())).map(|link| link.target)
-        };
-        assert_eq!(
-            target("https://example.com", false).as_deref(),
-            Some("https://example.com")
-        );
-        assert_eq!(
-            target("src/main.rs:12:5", false),
-            Some(dir.join("src/main.rs").to_string_lossy().into_owned())
-        );
-        assert_eq!(target("src/missing.rs", false), None);
-        assert_eq!(
-            target("x-custom:thing", true).as_deref(),
-            Some("x-custom:thing"),
-            "explicit links show their real target"
-        );
-        // An explicit link to a path is absolute once shown, so a change of directory before
-        // the click can't change what opens.
-        assert_eq!(
-            target("src/main.rs", true),
-            Some(dir.join("src/main.rs").to_string_lossy().into_owned())
-        );
-
-        // What opening does is known before the link is shown (SEC-06).
-        let checked = |text: &str, explicit| {
-            check_link(found(text, explicit), Some(dir.clone()), dir.clone()).unwrap()
-        };
-        let link = checked("https://example.com/", true);
-        assert_eq!((link.reveals, link.refused), (false, None));
-        for refused in ["javascript:alert(1)", "data:text/html,hi", "x-custom:thing"] {
-            let link = checked(refused, true);
-            assert_eq!(link.target, refused);
-            assert!(
-                link.refused
-                    .as_deref()
-                    .is_some_and(|why| why.contains("doesn’t open")),
-                "{link:?}"
-            );
-        }
-        // Even with a file of the name there.
-        std::fs::write(dir.join("javascript:alert(1)"), b"").unwrap();
-        assert!(checked("javascript:alert(1)", true).refused.is_some());
-        let link = checked("src/gone.rs", true);
-        assert!(link
-            .refused
-            .is_some_and(|why| why.contains("doesn’t exist")));
-        std::fs::write(dir.join("run"), b"").unwrap();
-        std::fs::set_permissions(
-            dir.join("run"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
-        assert!(
-            checked("run", false).reveals,
-            "a program is shown, never run"
-        );
-
-        // A click opens only what was shown: a link that changed since is shown instead.
-        let link = checked("src/main.rs", true);
-        let shown = link.target.clone();
-        assert_eq!(click(link.clone(), &shown), Ok(Click::Open(shown.clone())));
-        let moved = check_link(
-            found("src/main.rs", true),
-            Some(dir.join("src")),
-            dir.clone(),
-        );
-        assert_eq!(
-            click(moved.clone().unwrap(), &shown),
-            Ok(Click::Show(Box::new(moved.unwrap())))
-        );
-        let refused = checked("javascript:alert(1)", true);
-        assert!(click(refused, "javascript:alert(1)").is_err());
     }
 
     /// Arguments that make `yes` print lines of 80 characters.
@@ -5407,6 +4482,36 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         sessions.close(1);
     }
 
+    /// The page reads a frame by these keys: the screen's and the session's side by side, and
+    /// each of the hook's overlays as a key of its own.
+    #[test]
+    fn a_frame_keeps_its_keys() {
+        let mut frame = Frame::of(Screen {
+            full: true,
+            cols: 1,
+            rows: 1,
+            lines: Vec::new(),
+            cursor: None,
+            mode: 0,
+            offset: 0,
+            above: None,
+            below: None,
+            selection: None,
+        });
+        frame.overlays.insert("copy".into(), serde_json::json!({ "seq": 1 }));
+        let json = serde_json::to_value(SessionEvent::Frame(Box::new(frame))).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "above", "below", "cols", "copy", "cursor", "find", "focused", "full", "lines",
+                "matches", "mode", "newOutput", "offset", "rows", "scrollSeq", "selection", "type"
+            ]
+        );
+        assert_eq!(json["copy"]["seq"], 1);
+    }
+
     #[test]
     fn a_moved_tab_draws_no_change_before_the_whole_screen() {
         let (tx, rx) = mpsc::channel();
@@ -5415,7 +4520,7 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         });
         let outlet = Outlet::new(sink.clone());
         let frame = |full| {
-            SessionEvent::Frame(Box::new(Frame {
+            SessionEvent::Frame(Box::new(Frame::of(Screen {
                 full,
                 cols: 1,
                 rows: 1,
@@ -5425,14 +4530,8 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
                 offset: 0,
                 above: None,
                 below: None,
-                scroll_seq: 0,
                 selection: None,
-                matches: Vec::new(),
-                focused: None,
-                find: None,
-                new_output: false,
-                copy: None,
-            }))
+            })))
         };
         outlet.park();
         outlet.send(frame(true));

@@ -6,11 +6,11 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use super::matching::{Matcher, Tier};
+use crate::command_line::matching::{Matcher, Tier};
 use super::{Item, Kind, MAX_ENTRIES};
-use crate::command_line::history::resolve;
+use crate::platform::paths::resolve;
 use crate::platform::fs::{
-    list_dir_cached, list_dir_cached_blocking, with_deadline, Entry, Kind as FileKind,
+    is_dir, list_dir_cached, list_dir_cached_blocking, with_deadline, Entry, Kind as FileKind,
 };
 
 /// At most this many directories an abbreviated path may stand for.
@@ -136,7 +136,7 @@ fn expand(dir: &str, cwd: &Path, home: &Path) -> Vec<String> {
         let mut next = Vec::new();
         for path in &paths {
             let literal = format!("{path}{part}/");
-            if matches!(part, "." | "..") || resolve(&literal, cwd, home).is_dir() {
+            if matches!(part, "." | "..") || is_dir(&resolve(&literal, cwd, home)) {
                 next.push(literal);
                 continue;
             }

@@ -1,6 +1,6 @@
 //! Moving a point through the grid's text: by words, within a line, to a character or to the
-//! matching bracket, and to the shell's prompts. Copy mode builds its keys on these (VIM-11,
-//! VIM-13); they read the grid and know nothing of keys or modes.
+//! matching bracket, and to the shell's prompts (VIM-11, VIM-13). They read the grid and know
+//! nothing of keys or modes.
 //!
 //! Text reads as the user sees it: rows a program's output soft-wrapped continue one line, and
 //! the blanks that pad a row after its last character are not part of it, so a blank row is an
@@ -479,7 +479,7 @@ fn prompt_at<T>(term: &Term<T>, line: Line) -> Option<Point> {
 }
 
 /// The nearest prompt above (`back`) or below the row `from`, at the start of its command. Only
-/// prompts the session tagged count (`links::PROMPT_SCHEME`).
+/// prompts marked with `links::PROMPT_SCHEME` count.
 pub fn prompt<T>(term: &Term<T>, from: Line, back: bool) -> Option<Point> {
     if back {
         (term.topmost_line().0..from.0)

@@ -1,0 +1,42 @@
+{
+  "dark-menu": {
+    "macOS": "27.2.1 (26B131)",
+    "scale": 2,
+    "window": {
+      "width": 800,
+      "height": 560
+    }
+  },
+  "dark-sample": {
+    "macOS": "27.2.1 (26B131)",
+    "scale": 2,
+    "window": {
+      "width": 800,
+      "height": 560
+    }
+  },
+  "light-menu": {
+    "macOS": "27.2.1 (26B131)",
+    "scale": 2,
+    "window": {
+      "width": 800,
+      "height": 560
+    }
+  },
+  "light-sample": {
+    "macOS": "27.2.1 (26B131)",
+    "scale": 2,
+    "window": {
+      "width": 800,
+      "height": 560
+    }
+  },
+  "plain": {
+    "macOS": "27.2.1 (26B131)",
+    "scale": 2,
+    "window": {
+      "width": 800,
+      "height": 560
+    }
+  }
+}

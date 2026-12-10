@@ -15,11 +15,11 @@ use alacritty_terminal::selection::Selection;
 use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::Term;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::term_core::links::{self, Found};
 use crate::term_core::select::{self, SelectionKind};
-use crate::term_core::{find, navigate, CopyStatus, Span};
+use crate::term_core::{find, navigate, Span};
 
 /// Lines history may grow by in copy mode beyond its usual limit, at least: while nothing
 /// leaves history, the lines output pushes into it can be counted exactly.
@@ -199,6 +199,24 @@ struct ShownLink {
     at: Point,
     start: Point,
     end: Point,
+}
+
+/// Copy mode as the renderer shows it (VIM-10 – VIM-14).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyStatus {
+    /// The number the page gave when it asked for copy mode, so it can tell this copy mode from
+    /// one it already left.
+    pub seq: u32,
+    /// The keyboard cursor in the viewport: `[row, col]`.
+    pub cursor: [usize; 2],
+    /// The selection being made, if any.
+    pub visual: Option<SelectionKind>,
+    /// A note for the user, such as a search that found nothing.
+    pub message: Option<String>,
+    /// The link `gx` found, shown before a second `gx` opens it (SEC-06), and its cells in view.
+    pub target: Option<String>,
+    pub link: Option<Span>,
 }
 
 pub struct CopyMode {
@@ -895,7 +913,7 @@ mod tests {
 
         /// The text of the view's rows.
         fn screen(&mut self) -> Vec<String> {
-            let frame = crate::term_core::frame(&mut self.h.term, true);
+            let frame = crate::term_core::screen(&mut self.h.term, true);
             (0..frame.rows)
                 .map(|row| {
                     frame
@@ -1435,5 +1453,26 @@ mod tests {
                 kind: SelectionKind::Block
             }
         );
+    }
+
+    /// A wide character's spacer pushed into the scrollback, as `ESC[H 中 ESC[H ESC[P` leaves it,
+    /// is repaired before copy mode searches over it (REL-01).
+    #[test]
+    fn copy_mode_searches_back_over_a_repaired_scrollback() {
+        let mut harness = Harness::new(10, 3);
+        harness.feed("\x1b[H中\x1b[H\x1b[P".as_bytes()).feed(b"\r\n\n\n\n\nend");
+        crate::term_core::repair::all(&mut harness.term);
+        let mut copy = CopyMode::enter(&mut harness.term, 1, 100);
+        for pattern in ["中", "end", "x"] {
+            copy.apply(
+                &mut harness.term,
+                CopyCommand::Search {
+                    pattern: pattern.into(),
+                    backward: true,
+                    count: 3,
+                },
+            );
+        }
+        harness.frame();
     }
 }

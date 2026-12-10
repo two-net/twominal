@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use super::{Item, Kind, MAX_ENTRIES};
-use crate::platform::fs::{list_dir_blocking, path_kind, with_deadline, Kind as FileKind};
-use crate::shell::names::ShellNames;
+use crate::platform::fs::{self as platform_fs, list_dir_blocking, path_kind, with_deadline, Kind as FileKind};
+use crate::platform::paths::split_paths;
+use crate::session::shell::names::ShellNames;
 
 /// The description of a program on `PATH` until its manual page says what it is.
 pub const COMMAND: &str = "Command";
@@ -64,7 +65,7 @@ impl Commands {
 
     /// The executables in `dir`, from the cache while `dir` is unchanged.
     fn names(&self, dir: &Path) -> Arc<[String]> {
-        let Ok(modified) = std::fs::metadata(dir).and_then(|meta| meta.modified()) else {
+        let Some(modified) = platform_fs::modified(dir) else {
             return Arc::from([]);
         };
         if let Some(cached) = self.0.lock().unwrap().get(dir) {
@@ -107,7 +108,8 @@ pub fn which(path_env: &str, name: &str, commands: &Commands) -> Option<PathBuf>
 /// directory; they are left out.
 fn search_path(path_env: &str) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
-    std::env::split_paths(path_env)
+    split_paths(path_env)
+        .into_iter()
         .filter(|dir| dir.is_absolute() && seen.insert(dir.clone()))
         .collect()
 }

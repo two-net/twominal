@@ -6,11 +6,10 @@
 // the same ones. Edits made to the file elsewhere show here as they apply.
 
 import { tabIndexFor } from "./actions.js";
-import { changeAppearance } from "./appearance.js";
 import { confirmDialog } from "./dialogs.js";
 import { familyOptions, formatFeatures, isFeatureTag, parseFeatures } from "./fonts.js";
 import { currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
-import { menuKey } from "./keys.js";
+import { changeAppearance } from "./motion.js";
 import { AbbreviationsEditor, FontPreview, ShortcutsEditor } from "./settings-editors.js";
 import {
   abbreviationRows,
@@ -22,6 +21,7 @@ import {
   readNumber,
   sectionsWithProblems,
 } from "./settings-form.js";
+import { menuKey } from "./shortcuts.js";
 
 const root = document.documentElement;
 const tablist = document.querySelector(".section-tabs");

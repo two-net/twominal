@@ -3,11 +3,13 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use crate::platform::paths::expand_tilde;
-use crate::platform::process::output_with_timeout;
+use std::ffi::OsStr;
+
+use crate::platform::fs::{exists, is_file, names_in};
+use crate::platform::process;
 
 /// Files larger than this are not read for hosts or targets.
 const MAX_FILE: u64 = 1 << 20;
@@ -86,23 +88,22 @@ fn run_git(
     if !in_repository(dir) {
         return None;
     }
-    let mut command = Command::new(git);
-    command
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut all: Vec<&OsStr> = vec![OsStr::new("-C"), dir.as_os_str()];
+    all.extend(args.iter().map(OsStr::new));
+    let mut env = vec![
+        ("GIT_OPTIONAL_LOCKS", OsStr::new("0")),
+        ("GIT_TERMINAL_PROMPT", OsStr::new("0")),
+    ];
     if let Some(path) = path_env {
-        command.env("PATH", path);
+        env.push(("PATH", OsStr::new(path)));
     }
-    let out = output_with_timeout(command, timeout).ok()?;
+    let out = process::run(git, &all, &env, timeout).ok()?;
     String::from_utf8(out).ok()
 }
 
 /// Whether `dir` is in a git repository's working tree.
 fn in_repository(dir: &Path) -> bool {
-    dir.ancestors().any(|dir| dir.join(".git").exists())
+    dir.ancestors().any(|dir| exists(&dir.join(".git")))
 }
 
 /// The hosts named in the user's ssh configuration, each with the `HostName` it stands for, if
@@ -178,18 +179,13 @@ fn include_files(pattern: &str, home: &Path) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(names) = names_in(dir) else {
         return Vec::new();
     };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|file| wildcard(name, file))
-        })
-        .map(|entry| entry.path())
+    let mut files: Vec<PathBuf> = names
+        .iter()
+        .filter(|file| file.to_str().is_some_and(|file| wildcard(name, file)))
+        .map(|file| dir.join(file))
         .collect();
     files.sort();
     files
@@ -236,7 +232,7 @@ pub fn makefile(dir: &Path, file: Option<&str>, home: &Path) -> Option<PathBuf> 
         None => ["GNUmakefile", "makefile", "Makefile"]
             .iter()
             .map(|name| dir.join(name))
-            .find(|path| path.is_file()),
+            .find(|path| is_file(path)),
     }
 }
 
@@ -291,15 +287,12 @@ pub fn make_targets(path: &Path) -> Vec<(String, Option<String>)> {
 }
 
 fn read_small(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
+    crate::platform::fs::read_small(path, MAX_FILE)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
     use super::*;
     use std::fs;
 

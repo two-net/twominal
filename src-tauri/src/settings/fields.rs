@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use super::{Abbreviation, Settings};
-use crate::keymap;
-use crate::theme;
+use crate::settings::keymap;
+use crate::settings::theme;
 
 /// The Settings window's sections, in order (SET-01): each one's table in the file, and title.
 pub const SECTIONS: [(&str, &str); 8] = [

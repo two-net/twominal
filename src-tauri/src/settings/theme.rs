@@ -10,7 +10,6 @@ use std::fmt;
 
 use serde::{Serialize, Serializer};
 
-use crate::term_core;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,12 +85,8 @@ impl Rgba {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    fn term(self) -> term_core::Rgb {
-        term_core::Rgb {
-            r: self.r,
-            g: self.g,
-            b: self.b,
-        }
+    fn rgb(self) -> [u8; 3] {
+        [self.r, self.g, self.b]
     }
 }
 
@@ -347,14 +342,25 @@ impl Palette {
     }
 
     /// The colours programs see (THM-06), as plain data for the Terminal Core.
-    pub fn terminal(&self) -> term_core::Palette {
-        term_core::Palette {
-            fg: self.get("term-fg").term(),
-            bg: self.get("term-bg").term(),
-            cursor: self.get("cursor").term(),
-            ansi: std::array::from_fn(|n| self.get(&format!("ansi-{n}")).term()),
+    pub fn terminal(&self) -> TerminalColors {
+        TerminalColors {
+            fg: self.get("term-fg").rgb(),
+            bg: self.get("term-bg").rgb(),
+            cursor: self.get("cursor").rgb(),
+            ansi: std::array::from_fn(|n| self.get(&format!("ansi-{n}")).rgb()),
         }
     }
+}
+
+/// The colours programs see when they ask for them (OSC 4, 10, 11 and 12), as red, green and
+/// blue: plain data the Session hands the Terminal Core (ARC-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalColors {
+    pub fg: [u8; 3],
+    pub bg: [u8; 3],
+    pub cursor: [u8; 3],
+    /// The 16 named colours.
+    pub ansi: [[u8; 3]; 16],
 }
 
 #[cfg(test)]
@@ -491,9 +497,9 @@ mod tests {
     fn terminal_colours_come_from_the_theme() {
         let palette = palette(Theme::Light, Contrast::Normal);
         let terminal = palette.terminal();
-        assert_eq!(terminal.bg, palette.get("term-bg").term());
-        assert_eq!(terminal.fg, palette.get("term-fg").term());
-        assert_eq!(terminal.cursor, palette.get("cursor").term());
-        assert_eq!(terminal.ansi[9], palette.get("ansi-9").term());
+        assert_eq!(terminal.bg, palette.get("term-bg").rgb());
+        assert_eq!(terminal.fg, palette.get("term-fg").rgb());
+        assert_eq!(terminal.cursor, palette.get("cursor").rgb());
+        assert_eq!(terminal.ansi[9], palette.get("ansi-9").rgb());
     }
 }

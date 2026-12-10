@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Screenshot test failures (tests/screenshots/capture.mjs)
+tests/screenshots/out/

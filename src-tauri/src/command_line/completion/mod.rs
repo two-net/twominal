@@ -17,7 +17,6 @@ mod builtin;
 mod commands;
 mod context;
 mod files;
-pub mod matching;
 mod options;
 mod tools;
 
@@ -27,25 +26,23 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::command_line::history::resolve;
+use crate::platform::paths::resolve;
 use crate::platform::fs::with_deadline;
 use crate::settings::Abbreviation;
-use crate::shell::names::ShellNames;
-use crate::shell::words::Syntax;
+use crate::session::shell::names::ShellNames;
+use crate::session::shell::words::{escape, escape_in_quotes, variable_at, Syntax};
 use builtin::{Args, Git, GitWant};
 pub use commands::Commands;
 pub use context::{command_at, word_at, CommandAt};
 use context::{Quoting, Target, What};
 use files::Filter;
-use matching::{Matcher, Tier};
+use crate::command_line::matching::{Matcher, Tier};
 pub use options::ManPages;
 
 /// Directories with more entries than this give no candidates, since the ones read might not
 /// be all that match. Hidden entries count, so a directory of 10,000 files and some hidden ones
 /// still completes (PERF-04).
 const MAX_ENTRIES: usize = 50_000;
-/// Characters a shell treats specially, escaped with a backslash in a completed name.
-const SPECIAL: &str = "'\"\\$`&|;<>()*?[]{}!#~^";
 /// At most this many candidates go to the page; `total` still counts them all.
 const MAX_CANDIDATES: usize = 2_000;
 /// How many of the first candidates are described from their manual pages, and in how long.
@@ -343,7 +340,7 @@ fn paths(typed: &str, lead: &str, request: &Request, filter: Filter) -> Option<G
 
 /// The shell's variables for the `$NAME` that ends `text`.
 fn variables(text: &str, names: Option<&ShellNames>) -> Gathered {
-    let at = context::variable_at(text).unwrap_or(0);
+    let at = variable_at(text).unwrap_or(0);
     let (lead, variable) = text.split_at(at);
     let brace = variable.starts_with("${");
     let typed = &variable[if brace { 2 } else { 1 }.min(variable.len())..];
@@ -389,6 +386,7 @@ fn argument(
         let items = options::items(
             command,
             &page,
+            request.syntax.dialect,
             sources.man_pages,
             request.path_env,
             PAGE_TIMEOUT,
@@ -396,7 +394,7 @@ fn argument(
         return Some(Gathered::of(text, items));
     }
     let (positionals, is_value) = positionals(command, args);
-    match builtin::arguments(command) {
+    match builtin::arguments(command, request.syntax.dialect) {
         Args::Files => paths(text, "", request, Filter::All),
         Args::Directories => paths(text, "", request, Filter::Directories),
         Args::Commands => Some(Gathered::of(
@@ -686,17 +684,7 @@ fn escape_in(text: &str, quoting: Quoting, verbatim: bool) -> String {
     match quoting {
         _ if verbatim => text.to_owned(),
         Quoting::Plain => escape(text),
-        Quoting::Open('\'') => text.replace('\'', "'\\''"),
-        Quoting::Open(_) => {
-            let mut escaped = String::with_capacity(text.len());
-            for c in text.chars() {
-                if matches!(c, '"' | '\\' | '$' | '`') {
-                    escaped.push('\\');
-                }
-                escaped.push(c);
-            }
-            escaped
-        }
+        Quoting::Open(quote) => escape_in_quotes(text, quote),
     }
 }
 
@@ -709,18 +697,6 @@ fn shared_prefix<'a>(a: &'a str, b: &str) -> &'a str {
         .last()
         .map_or(0, |((at, c), _)| at + c.len_utf8());
     &a[..len]
-}
-
-/// `text` with the characters the shell would treat specially escaped.
-fn escape(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_whitespace() || SPECIAL.contains(c) {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
 }
 
 #[cfg(test)]

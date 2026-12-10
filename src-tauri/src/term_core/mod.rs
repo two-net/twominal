@@ -1,9 +1,16 @@
-//! Terminal Core: turns `alacritty_terminal` screen state into plain-data frames.
+//! Terminal Core: turns `alacritty_terminal` screen state into plain data.
 //!
 //! Parsing, the grid, scrollback, reflow, selection and search live in `alacritty_terminal`. This
-//! module only extracts what the renderer needs and offers small queries over the grid
-//! (selection, find, links), so it knows nothing about the UI, themes or sessions (ARC-02) and is
-//! deterministic for a given byte stream (ARC-03).
+//! module only extracts what a view of the grid needs and offers small queries over it
+//! (selection, find, links, moving through the text, the queries a program sends), so it depends
+//! on no other component (ARC-02) and is deterministic for a given byte stream, handed on in whole
+//! characters (ARC-03).
+//!
+//! The interface (ARC-01): `screen` gives the `Screen` to draw, from the damage since the last
+//! call; `Size`, `Palette`, `flag` and `mode` describe the grid, its cells and its colours;
+//! `find`, `links`, `navigate` and `select` read and mark the grid; `queries` and `keyboard` take
+//! apart what a program asks, and `osc` caps how long its strings may be; `repair` mends what
+//! the parser leaves amiss; `whole_chars` cuts output for the parser.
 
 #[cfg(test)]
 mod cell_widths;
@@ -26,14 +33,33 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor}
 use alacritty_terminal::Term;
 use serde::Serialize;
 
+pub use alacritty_terminal::grid::Scroll;
 pub use alacritty_terminal::vte::ansi::Rgb;
 pub use find::FindStatus;
-use select::SelectionKind;
 
 /// The fewest columns a grid has. alacritty_terminal can't take fewer: a wide character
 /// written into one column lands outside the line, and narrowing to one column with a wide
 /// character on screen never ends (REL-01).
 pub const MIN_COLUMNS: usize = 2;
+
+/// How much of `bytes` ends on a whole UTF-8 character: all of it, unless it stops partway into
+/// one. Output goes to the parser in whole characters, with the rest of a cut one held for the
+/// next read: the parser (vte 0.15.0) completes a character cut across two reads, but when
+/// another cut one follows within three bytes, it drops what came between them.
+pub fn whole_chars(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=len.min(3) {
+        let needs = match bytes[len - back] {
+            0x80..=0xBF => continue,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return len,
+        };
+        return if needs > back { len - back } else { len };
+    }
+    len
+}
 
 /// Grid size in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,8 +169,8 @@ pub mod mode {
     pub const UTF8_MOUSE: u32 = 1 << 10;
     /// The wheel sends arrow keys on the alternate screen (1007).
     pub const ALTERNATE_SCROLL: u32 = 1 << 11;
-    /// The kitty keyboard protocol's disambiguate flag (VIM-22). Filled in by the session, which
-    /// keeps these flags.
+    /// The kitty keyboard protocol's disambiguate flag (VIM-22). The grid doesn't keep these
+    /// flags (`keyboard::KeyboardModes` does), so `screen` never sets it.
     pub const KITTY_DISAMBIGUATE: u32 = 1 << 12;
 }
 
@@ -203,28 +229,10 @@ impl Span {
     }
 }
 
-/// Copy mode as the renderer shows it (VIM-10 – VIM-14).
+/// What the grid shows, as the renderer needs it to bring its view up to date.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CopyStatus {
-    /// The number the page gave when it asked for copy mode, so it can tell this copy mode from
-    /// one it already left.
-    pub seq: u32,
-    /// The keyboard cursor in the viewport: `[row, col]`.
-    pub cursor: [usize; 2],
-    /// The selection being made, if any.
-    pub visual: Option<SelectionKind>,
-    /// A note for the user, such as a search that found nothing.
-    pub message: Option<String>,
-    /// The link `gx` found, shown before a second `gx` opens it (SEC-06), and its cells in view.
-    pub target: Option<String>,
-    pub link: Option<Span>,
-}
-
-/// Everything the renderer needs to bring its view up to date.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Frame {
+pub struct Screen {
     /// Every row is included and the renderer should drop rows it has not been sent.
     pub full: bool,
     pub cols: usize,
@@ -239,25 +247,14 @@ pub struct Frame {
     /// scrolling (ANI-01) has the line coming in.
     pub above: Option<Vec<Run>>,
     pub below: Option<Vec<Run>>,
-    /// The last scroll the page asked for that this frame shows. Filled in by the session.
-    pub scroll_seq: u32,
     /// The selected cells in view (TERM-09).
     pub selection: Option<Span>,
-    /// Find matches in view and the focused one (TERM-10). Filled in by the session.
-    pub matches: Vec<Span>,
-    pub focused: Option<Span>,
-    /// Where Find stands, while it is open.
-    pub find: Option<FindStatus>,
-    /// Output arrived while the view was scrolled back (TERM-07). Filled in by the session.
-    pub new_output: bool,
-    /// Copy mode, while it is on. Filled in by the session.
-    pub copy: Option<CopyStatus>,
 }
 
-/// Collects damage since the last call and returns it as a frame, then resets the damage.
+/// Collects damage since the last call and returns what the screen shows, then resets the damage.
 ///
-/// `force_full` sends every row regardless of damage, e.g. when a hidden tab becomes visible.
-pub fn frame<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Frame {
+/// `force_full` sends every row regardless of damage, e.g. when a hidden view shows again.
+pub fn screen<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Screen {
     let rows = term.screen_lines();
     let cols = term.columns();
 
@@ -304,7 +301,7 @@ pub fn frame<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Frame {
     let mode = encode_mode(*term.mode());
 
     term.reset_damage();
-    Frame {
+    Screen {
         full,
         cols,
         rows,
@@ -314,13 +311,7 @@ pub fn frame<T: EventListener>(term: &mut Term<T>, force_full: bool) -> Frame {
         offset,
         above,
         below,
-        scroll_seq: 0,
         selection,
-        matches: Vec::new(),
-        focused: None,
-        find: None,
-        new_output: false,
-        copy: None,
     }
 }
 
@@ -588,12 +579,12 @@ pub mod test {
             self
         }
 
-        pub fn frame(&mut self) -> Frame {
-            frame(&mut self.term, false)
+        pub fn frame(&mut self) -> Screen {
+            super::screen(&mut self.term, false)
         }
     }
 
-    fn row(frame: &Frame, row: usize) -> &[Run] {
+    fn row(frame: &Screen, row: usize) -> &[Run] {
         frame
             .lines
             .iter()
@@ -602,11 +593,34 @@ pub mod test {
             .unwrap_or(&[])
     }
 
-    fn text(frame: &Frame, row_index: usize) -> String {
+    fn text(frame: &Screen, row_index: usize) -> String {
         row(frame, row_index)
             .iter()
             .map(|run| run.1.as_str())
             .collect()
+    }
+
+    #[test]
+    fn output_is_cut_between_whole_characters() {
+        assert_eq!(whole_chars(b""), 0);
+        assert_eq!(whole_chars(b"abc"), 3);
+        assert_eq!(whole_chars("été".as_bytes()), 5);
+        assert_eq!(whole_chars(&"été".as_bytes()[..4]), 3);
+        assert_eq!(whole_chars(&"a🎉".as_bytes()[..2]), 1);
+        assert_eq!(whole_chars(&"a🎉".as_bytes()[..4]), 1);
+        assert_eq!(whole_chars("a🎉".as_bytes()), 5);
+        // Bytes that start no character go on: the parser shows them as they are.
+        assert_eq!(whole_chars(b"a\x80\x80\x80"), 4);
+        assert_eq!(whole_chars(b"a\xff"), 2);
+
+        // Handed over whole, a character cut across two reads loses nothing after it.
+        let bytes = "été à Noël".as_bytes();
+        for cut in 1..bytes.len() {
+            let mut h = Harness::new(20, 1);
+            let whole = whole_chars(&bytes[..cut]);
+            h.feed(&bytes[..whole]).feed(&bytes[whole..]);
+            assert_eq!(text(&h.frame(), 0), "été à Noël", "cut at {cut}");
+        }
     }
 
     #[test]
@@ -743,7 +757,7 @@ pub mod test {
     use alacritty_terminal::grid::Scroll;
 
     fn screen(harness: &mut Harness<impl EventListener>) -> Vec<String> {
-        let frame = frame(&mut harness.term, true);
+        let frame = super::screen(&mut harness.term, true);
         (0..frame.rows).map(|r| text(&frame, r)).collect()
     }
 

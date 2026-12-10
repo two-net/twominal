@@ -146,6 +146,6 @@ export function shortcutGroups(bindings) {
   return [...groups].map(([name, rows]) => ({ name, rows }));
 }
 
-// How a key press is named as a shortcut lives with the other keys; the Settings window records
-// shortcuts with it.
-export { acceleratorFromEvent, modifierGlyphs } from "./keys.js";
+// How a key press is named as a shortcut lives with the menu's shortcuts; the Settings window
+// records shortcuts with it.
+export { acceleratorFromEvent, modifierGlyphs } from "./shortcuts.js";

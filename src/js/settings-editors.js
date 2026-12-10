@@ -2,9 +2,10 @@
 // the shortcuts list with its recorder (SET-05), and the font preview (FNT-01).
 
 import { checkAbbreviations } from "./abbreviations.js";
+import { FLAG } from "./cells.js";
 import { featureSettings, fontStack, loadFont } from "./fonts.js";
 import { acceleratorFromEvent, modifierGlyphs, shortcutGroups } from "./settings-form.js";
-import { FLAG, drawRun, measureCell } from "./terminal-view.js";
+import { drawRun, measureCell } from "./terminal-view.js";
 
 /** A text field that the system doesn't correct or complete. */
 function plainField(name, label, value) {

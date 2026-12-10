@@ -4,7 +4,9 @@
 //! the command.
 
 use super::builtin::{self, Git};
-use crate::shell::words::{lex, Lexed, Role, Syntax, TokenKind, Word};
+use crate::session::shell::words::{
+    lex, variable_at, Dialect, Lexed, Role, Syntax, TokenKind, Word,
+};
 
 /// The word being completed: the part of the line from its start to the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,13 +59,13 @@ pub fn target(line: &str, cursor: usize, syntax: &Syntax) -> Option<Target> {
     let before = line.get(..cursor)?;
     let lexed = lex(before, syntax);
     if let Some(index) = innermost_ending_at(&lexed, before.len()) {
-        return Some(read(before, &lexed, index, false));
+        return Some(read(before, &lexed, index, false, syntax.dialect));
     }
     // Nothing typed of it yet: a stand-in shows what kind of word would go here.
     let probe = format!("{before}x");
     let lexed = lex(&probe, syntax);
     let index = innermost_ending_at(&lexed, probe.len())?;
-    (lexed.words[index].start == before.len()).then(|| read(&probe, &lexed, index, true))
+    (lexed.words[index].start == before.len()).then(|| read(&probe, &lexed, index, true, syntax.dialect))
 }
 
 /// The innermost word that ends at `end`: a word inside a substitution comes after the word
@@ -72,7 +74,7 @@ fn innermost_ending_at(lexed: &Lexed, end: usize) -> Option<usize> {
     lexed.words.iter().rposition(|word| word.end == end)
 }
 
-fn read(line: &str, lexed: &Lexed, index: usize, probe: bool) -> Target {
+fn read(line: &str, lexed: &Lexed, index: usize, probe: bool, dialect: &Dialect) -> Target {
     let word = &lexed.words[index];
     let (raw, text) = if probe {
         (String::new(), String::new())
@@ -102,7 +104,7 @@ fn read(line: &str, lexed: &Lexed, index: usize, probe: bool) -> Target {
             Role::Assignment => What::File {
                 lead: text.find('=').map_or(0, |at| at + 1),
             },
-            Role::Argument => argument(lexed, index),
+            Role::Argument => argument(lexed, index, dialect),
             _ => What::File { lead: 0 },
         }
     };
@@ -183,19 +185,9 @@ pub fn command_at(line: &str, cursor: usize, syntax: &Syntax) -> Option<CommandA
     })
 }
 
-/// Where the variable at the end of `text` starts, if it ends with one: `$`, `$NA` or `${NA`.
-pub fn variable_at(text: &str) -> Option<usize> {
-    let at = text.rfind('$')?;
-    let name = &text[at + 1..];
-    let name = name.strip_prefix('{').unwrap_or(name);
-    name.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        .then_some(at)
-}
-
 /// The command whose argument word `index` is, and the arguments before it. Words inside an
 /// earlier substitution belong to another command.
-fn argument(lexed: &Lexed, index: usize) -> What {
+fn argument(lexed: &Lexed, index: usize, dialect: &Dialect) -> What {
     let words = &lexed.words;
     let target = &words[index];
     let inside = |outer: &Word, inner: &Word| outer.start <= inner.start && inner.end <= outer.end;
@@ -214,7 +206,7 @@ fn argument(lexed: &Lexed, index: usize) -> What {
         match word.role {
             Role::Command => {
                 args.reverse();
-                return command_of(word.text.clone(), args);
+                return command_of(word.text.clone(), args, dialect);
             }
             Role::Argument => args.push(word.text.clone()),
             // A redirection's file, or a descriptor, between the arguments.
@@ -227,10 +219,10 @@ fn argument(lexed: &Lexed, index: usize) -> What {
 
 /// What an argument of `command` is, after `args`: past `sudo` and the like, an argument of the
 /// command they run, or that command itself.
-fn command_of(mut command: String, mut args: Vec<String>) -> What {
+fn command_of(mut command: String, mut args: Vec<String>, dialect: &Dialect) -> What {
     loop {
         let name = command.rsplit('/').next().unwrap_or(&command).to_owned();
-        let Some(takes) = builtin::precommand(&name) else {
+        let Some(takes) = builtin::precommand(&name, dialect) else {
             return What::Argument {
                 command: name,
                 args,
@@ -263,10 +255,10 @@ fn command_of(mut command: String, mut args: Vec<String>) -> What {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::Adapter;
+    use crate::session::shell;
 
     fn at_end(line: &str) -> Option<Target> {
-        target(line, line.len(), &Syntax::of(Adapter::Zsh))
+        target(line, line.len(), &shell::testing::zsh())
     }
 
     #[test]
@@ -275,7 +267,7 @@ mod tests {
         let at = |marked: &str| {
             let cursor = marked.find('@').unwrap();
             let line = marked.replacen('@', "", 1);
-            command_at(&line, cursor, &Syntax::of(Adapter::Zsh))
+            command_at(&line, cursor, &shell::testing::zsh())
                 .map(|found| (found.command, found.name, found.page))
         };
         let found = |command: &str, name: &str, page: &str| {
@@ -337,7 +329,7 @@ mod tests {
         assert_eq!(what("echo $(git ch) fo"), argument("echo", &["$(git ch)"]));
         assert_eq!(what("ls > out sr"), argument("ls", &[]));
         // A comment, where the shell reads one: zsh only with `interactivecomments`.
-        assert_eq!(target("ls # comm", 9, &Syntax::of(Adapter::Bash)), None);
+        assert_eq!(target("ls # comm", 9, &shell::testing::bash()), None);
         assert_eq!(what("ls # comm"), argument("ls", &["#"]));
     }
 

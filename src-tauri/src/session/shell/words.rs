@@ -9,34 +9,106 @@
 //! command, or an error, that the shell reads otherwise. It reports as errors only what both the
 //! shell and its `-n` check reject. Anything the shell would expand is left to the shell.
 
-use super::Adapter;
+use super::names::ShellNames;
 
-/// How to read a line: as which shell, and whether `#` starts a comment, which bash's
-/// `interactive_comments` allows by default and zsh's `interactivecomments` does not.
+/// How one shell reads a line, as its adapter describes it (ARC-05). The lexer reads the shells
+/// of the sh family; each rule here names one of their constructs, never a shell, and says
+/// whether this shell knows it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dialect {
+    /// Reserved words in command position.
+    pub keywords: &'static [&'static str],
+    /// The operators that end a command or a `case` item, longest first.
+    pub separators: &'static [&'static str],
+    /// `;` may end an empty command.
+    pub empty_commands: bool,
+    /// `>!`, `>>!`, `>&!` and `&>!`, and `>>|`, `>&|` and `&>|`: redirections that overwrite a
+    /// file whatever `noclobber` says, beyond `>|`.
+    pub clobber_forms: bool,
+    /// `#` starts a comment, unless the shell reports otherwise.
+    pub comments: bool,
+    /// The short forms of blocks: a body without `do` or `then` (`if [[ -f x ]] print yes`,
+    /// `for x (a b) print $x`), or in braces (`if [[ … ]] { … }`), with `elif`, `else` and
+    /// `always` after such a body.
+    pub short_forms: bool,
+    /// A `}` closes a group even stuck to a word, or as an argument.
+    pub brace_closes_anywhere: bool,
+    /// `() { … } args` runs an anonymous function.
+    pub anonymous_functions: bool,
+    /// `time` is read as a command that runs the one after it, rather than a reserved word.
+    pub time_is_precommand: bool,
+    /// What follows `=~` in `[[ … ]]` is a regular expression, read up to a blank.
+    pub bare_regex: bool,
+    /// `=(…)` substitutes a file, and a word starting with `=` is a command's path.
+    pub equals_expansion: bool,
+    /// The builtins whose arguments and options completion knows.
+    pub builtins: &'static [&'static Builtin],
+    /// The builtins and reserved words that run the command after them.
+    pub precommands: &'static [&'static str],
+    /// The first characters of command words the shell reads specially, such as a job (`%1`)
+    /// or a history substitution (`^old^new`), which are never unknown commands.
+    pub special_starts: &'static [char],
+}
+
+impl Dialect {
+    /// The builtin called `name`, if completion knows it.
+    pub fn builtin(&self, name: &str) -> Option<&'static Builtin> {
+        self.builtins.iter().find(|builtin| builtin.name == name).copied()
+    }
+}
+
+/// A builtin, for completion: what its arguments are, and its options with what each does.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Builtin {
+    pub name: &'static str,
+    pub takes: Takes,
+    pub options: &'static [(&'static [&'static str], &'static str)],
+}
+
+/// What a builtin's arguments are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    Directories,
+    /// Names of commands, as for `type`.
+    Commands,
+    /// Names of variables, without the `$`, as for `export`.
+    Variables,
+    /// Whatever the command's own rules say.
+    Other,
+}
+
+/// How to read a line: in which shell's dialect, and whether `#` starts a comment, as the
+/// shell's options say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Syntax {
-    pub shell: Adapter,
+    pub dialect: &'static Dialect,
     pub comments: bool,
 }
 
 impl Syntax {
-    /// `shell`'s syntax with its default options, as before it reports its own.
-    pub fn of(shell: Adapter) -> Self {
+    /// `dialect` with its shell's default options, as before the shell reports its own.
+    pub fn of(dialect: &'static Dialect) -> Self {
         Self {
-            shell,
-            comments: shell == Adapter::Bash,
+            dialect,
+            comments: dialect.comments,
         }
     }
 
-    fn zsh(self) -> bool {
-        self.shell == Adapter::Zsh
+    /// The syntax of the shell with `dialect`, if it has one, with the options it reported.
+    /// A line no shell claims is read in the fallback shell's dialect.
+    pub fn reported(dialect: Option<&'static Dialect>, names: Option<&ShellNames>) -> Self {
+        let mut syntax = Self::of(dialect.unwrap_or(super::FALLBACK.dialect()));
+        if let Some(names) = names {
+            syntax.comments = names.comments;
+        }
+        syntax
     }
 }
 
 impl Default for Syntax {
-    /// bash's, with comments.
+    /// The fallback shell's, with its default options.
     fn default() -> Self {
-        Self::of(Adapter::Bash)
+        Self::reported(None, None)
     }
 }
 
@@ -157,18 +229,62 @@ fn read<'a>(line: &'a str, syntax: &Syntax) -> Lexer<'a> {
     lexer
 }
 
-/// The words of `line`, read as bash reads it.
+/// The words of `line`, read in the fallback shell's dialect.
 pub fn words(line: &str) -> Vec<Word> {
     lex(line, &Syntax::default()).words
 }
 
-/// Reserved words both shells know in command position.
-const KEYWORDS: &[&str] = &[
-    "!", "{", "}", "[[", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
-    "function", "if", "select", "then", "time", "until", "while",
-];
-/// zsh's own.
-const ZSH_KEYWORDS: &[&str] = &["repeat", "foreach", "end", "nocorrect", "noglob"];
+/// Characters the shells treat specially, escaped with a backslash in a word written out.
+const SPECIAL: &str = "'\"\\$`&|;<>()*?[]{}!#~^";
+
+/// `word` written so the shell reads it as it is: words of only plain characters as they are,
+/// others in single quotes.
+pub fn quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// `text` with the characters the shell would treat specially escaped with a backslash.
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_whitespace() || SPECIAL.contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// `text` written inside quotes opened with `quote`, `'` or `"`, so it reaches the shell as it
+/// is.
+pub fn escape_in_quotes(text: &str, quote: char) -> String {
+    if quote == '\'' {
+        return text.replace('\'', "'\\''");
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// Where the variable at the end of `text` starts, if it ends with one: `$`, `$NA` or `${NA`.
+pub fn variable_at(text: &str) -> Option<usize> {
+    let at = text.rfind('$')?;
+    let name = &text[at + 1..];
+    let name = name.strip_prefix('{').unwrap_or(name);
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        .then_some(at)
+}
+
 /// Keywords after which `coproc`'s next word is a name rather than the command.
 const COMPOUND: &[&str] = &["while", "until", "if", "for", "case", "select", "repeat"];
 
@@ -279,11 +395,11 @@ struct Open {
 }
 
 impl Open {
-    /// Whether the shell still waits for the block to close. Before its body, zsh may yet read
-    /// `if`, `while` and `until` in a short form (`if [[ -f x ]] print yes`), so only a head of
-    /// words counts there.
-    fn waits(&self, zsh: bool) -> bool {
-        self.body || !zsh || self.words
+    /// Whether the shell still waits for the block to close. Before its body, a shell with short
+    /// forms may yet read `if`, `while` and `until` in one (`if [[ -f x ]] print yes`), so only
+    /// a head of words counts there.
+    fn waits(&self, short_forms: bool) -> bool {
+        self.body || !short_forms || self.words
     }
 }
 
@@ -315,8 +431,8 @@ impl State {
     }
 
     /// Whether a block still waits for its closing keyword.
-    fn blocks_wait(&self, zsh: bool) -> bool {
-        self.blocks.iter().any(|open| open.waits(zsh))
+    fn blocks_wait(&self, short_forms: bool) -> bool {
+        self.blocks.iter().any(|open| open.waits(short_forms))
     }
 
     /// A command comes next. `need` says whether one must come before a separator.
@@ -522,7 +638,7 @@ impl Lexer<'_> {
         for &open in &st.groups {
             self.token(open, open + 1, TokenKind::Error);
         }
-        let open = !st.groups.is_empty() || st.waiting || st.blocks_wait(self.syntax.zsh());
+        let open = !st.groups.is_empty() || st.waiting || st.blocks_wait(self.syntax.dialect.short_forms);
         if ended {
             self.unended |= open || !self.heredocs.is_empty();
         } else {
@@ -570,20 +686,11 @@ impl Lexer<'_> {
     /// `;`, `&`, `|` and their kin.
     fn separator(&mut self, st: &mut State) {
         let at = self.pos;
-        let zsh = self.syntax.zsh();
-        const OPERATORS: &[&str] = &[
-            ";;&", ";;", ";&", ";|", ";", "||", "|&", "|", "&&", "&|", "&!", "&",
-        ];
-        let op = OPERATORS
+        let dialect = self.syntax.dialect;
+        let op = dialect
+            .separators
             .iter()
-            .find(|op| {
-                self.looking_at(op)
-                    && match **op {
-                        ";|" | "&|" | "&!" => zsh,
-                        ";;&" => !zsh,
-                        _ => true,
-                    }
-            })
+            .find(|op| self.looking_at(op))
             .copied()
             .unwrap_or(";");
         self.pos += op.len();
@@ -602,8 +709,7 @@ impl Lexer<'_> {
             }
             return;
         }
-        // zsh lets an empty command end with `;`; bash does not.
-        let error = st.need_command && (op != ";" || !zsh);
+        let error = st.need_command && (op != ";" || !dialect.empty_commands);
         if error {
             self.reject(at, self.pos);
         } else {
@@ -638,10 +744,10 @@ impl Lexer<'_> {
             ("&>!", true, File),
             ("&>", false, File),
         ];
-        let zsh = self.syntax.zsh();
+        let clobber_forms = self.syntax.dialect.clobber_forms;
         let (op, _, kind) = OPERATORS
             .iter()
-            .find(|(op, zsh_only, _)| (zsh || !zsh_only) && self.looking_at(op))
+            .find(|(op, clobber, _)| (clobber_forms || !clobber) && self.looking_at(op))
             .copied()
             .unwrap_or((">", false, File));
         let at = self.pos;
@@ -659,8 +765,10 @@ impl Lexer<'_> {
             return;
         }
         let Scanned { index, closer } = self.word();
-        // In zsh, a `}` stuck to the end of a word closes a group.
-        let closer = closer.filter(|&at| self.syntax.zsh() && at > self.out.words[index].start);
+        // A `}` stuck to the end of a word may close a group.
+        let closer = closer.filter(|&at| {
+            self.syntax.dialect.brace_closes_anywhere && at > self.out.words[index].start
+        });
         if let Some(at) = closer {
             let word = &mut self.out.words[index];
             word.end = at;
@@ -770,11 +878,13 @@ impl Lexer<'_> {
                 st.command(true);
             }
             Expect::Closed { brace } => {
-                let zsh = self.syntax.zsh();
+                let short_forms = self.syntax.dialect.short_forms;
                 match raw {
                     _ if quoted => self.argument(st, index),
-                    "{" if zsh => self.keyword(st, index, "{"),
-                    "always" | "elif" | "else" if zsh && brace => self.keyword(st, index, raw),
+                    "{" if short_forms => self.keyword(st, index, "{"),
+                    "always" | "elif" | "else" if short_forms && brace => {
+                        self.keyword(st, index, raw)
+                    }
                     "}" | "do" => self.keyword(st, index, raw),
                     _ => self.argument(st, index),
                 }
@@ -787,8 +897,7 @@ impl Lexer<'_> {
         let line = self.line;
         let (start, end, quoted) = self.word_at(index);
         let raw = &line[start..end];
-        let zsh = self.syntax.zsh();
-        if !quoted && (KEYWORDS.contains(&raw) || zsh && ZSH_KEYWORDS.contains(&raw)) {
+        if !quoted && self.syntax.dialect.keywords.contains(&raw) {
             self.keyword(st, index, raw);
             return;
         }
@@ -836,17 +945,17 @@ impl Lexer<'_> {
         let (start, end, _) = self.word_at(index);
         self.set_role(index, Role::Keyword);
         self.token(start, end, TokenKind::Keyword);
-        let zsh = self.syntax.zsh();
+        let short_forms = self.syntax.dialect.short_forms;
         match word {
             // These go on or end a block, or a group.
             "do" | "then" | "elif" | "else" | "fi" | "done" | "esac" | "end" | "}" | "always" => {}
             // A group straight after a block's head is its body, as in `for x in a; { … }`, or
-            // zsh's `if [[ … ]] { … }`; the group closes it.
+            // the short form `if [[ … ]] { … }`; the group closes it.
             "{" => {
                 if st
                     .blocks
                     .last()
-                    .is_some_and(|open| !open.body && (open.words || zsh))
+                    .is_some_and(|open| !open.body && (open.words || short_forms))
                 {
                     st.blocks.pop();
                 }
@@ -900,7 +1009,7 @@ impl Lexer<'_> {
                 st.expect = Expect::RepeatCount;
                 st.need_command = false;
             }
-            "time" if !self.syntax.zsh() => {
+            "time" if self.syntax.dialect.time_is_precommand => {
                 st.command(true);
                 st.expect = Expect::Precommand {
                     exec: false,
@@ -928,15 +1037,15 @@ impl Lexer<'_> {
         }
     }
 
-    /// A command where a block's head of words ended: in zsh the short form's body, which ends
-    /// the block with it (`for x (a b) print $x`); bash wants `do`.
+    /// A command where a block's head of words ended: with short forms, the body, which ends the
+    /// block with it (`for x (a b) print $x`); without, an error, as `do` must come first.
     fn after_head(&mut self, st: &mut State) {
         if st
             .blocks
             .last()
             .is_some_and(|open| open.words && !open.body)
         {
-            if self.syntax.zsh() {
+            if self.syntax.dialect.short_forms {
                 st.blocks.pop();
             } else {
                 self.rejected = true;
@@ -945,14 +1054,14 @@ impl Lexer<'_> {
     }
 
     /// A keyword that closes `block`: the innermost one open must be such a block, its body
-    /// begun. In zsh, blocks never past their head are short forms that ended on their own.
+    /// begun. With short forms, blocks never past their head are ones that ended on their own.
     fn close_block(&mut self, st: &mut State, block: Block) {
-        let zsh = self.syntax.zsh();
+        let short_forms = self.syntax.dialect.short_forms;
         while let Some(open) = st.blocks.pop() {
             if open.block == block && open.body {
                 return;
             }
-            if !zsh || open.body {
+            if !short_forms || open.body {
                 break;
             }
         }
@@ -968,12 +1077,12 @@ impl Lexer<'_> {
         st.closed(true);
     }
 
-    /// An argument of the command, or in zsh a `}` closing a group.
+    /// An argument of the command, or a `}` closing a group where it may.
     fn argument(&mut self, st: &mut State, index: usize) {
         let line = self.line;
         let (start, end, quoted) = self.word_at(index);
         let raw = &line[start..end];
-        if self.syntax.zsh() && raw == "}" && !quoted {
+        if self.syntax.dialect.brace_closes_anywhere && raw == "}" && !quoted {
             self.set_role(index, Role::Keyword);
             self.out.words[index].command = false;
             self.token(start, end, TokenKind::Keyword);
@@ -1001,7 +1110,7 @@ impl Lexer<'_> {
     /// a zsh loop's word list, or the start of an argument.
     fn open_paren(&mut self, st: &mut State) {
         let at = self.pos;
-        let zsh = self.syntax.zsh();
+        let dialect = self.syntax.dialect;
         if let Some(close) = self.empty_parens() {
             let definition = match st.expect {
                 // `name () …`, or in zsh `a b () …`: the words so far are the names.
@@ -1013,8 +1122,8 @@ impl Lexer<'_> {
                         })
                 }
                 Expect::FunctionNames => true,
-                // zsh's anonymous function, `() { … } args`.
-                Expect::Command => zsh && st.simple.is_empty(),
+                // An anonymous function, `() { … } args`.
+                Expect::Command => dialect.anonymous_functions && st.simple.is_empty(),
                 _ => false,
             };
             if definition {
@@ -1053,8 +1162,8 @@ impl Lexer<'_> {
             {
                 st.command(false);
             }
-            // zsh's `for x (a b c) …`.
-            Expect::LoopNames if zsh => {
+            // The short form `for x (a b c) …`.
+            Expect::LoopNames if dialect.short_forms => {
                 self.pos += 1;
                 self.token(at, at + 1, TokenKind::Operator);
                 loop {
@@ -1241,7 +1350,7 @@ impl Lexer<'_> {
                         self.pair((open, open + 2), (start, end));
                         return;
                     }
-                    if raw == "=~" && !self.syntax.zsh() {
+                    if raw == "=~" && self.syntax.dialect.bare_regex {
                         regex = true;
                         self.set_role(index, Role::Other);
                         self.token(start, end, TokenKind::Operator);
@@ -1316,7 +1425,7 @@ impl Lexer<'_> {
             after_precommand: false,
             role: Role::Other,
         });
-        let zsh = self.syntax.zsh();
+        let equals = self.syntax.dialect.equals_expansion;
         let mut text = String::new();
         let mut quoted = false;
         let mut expands = false;
@@ -1324,8 +1433,8 @@ impl Lexer<'_> {
         let mut braces = 0usize;
         let mut closer = None;
 
-        // Process substitution: `<(…)`, `>(…)`, zsh's `=(…)`.
-        if (matches!(self.peek(), Some(b'<' | b'>')) || zsh && self.peek() == Some(b'='))
+        // Process substitution: `<(…)`, `>(…)`, and where known `=(…)`.
+        if (matches!(self.peek(), Some(b'<' | b'>')) || equals && self.peek() == Some(b'='))
             && self.at(1) == Some(b'(')
         {
             self.substitution(start, 2);
@@ -1407,8 +1516,8 @@ impl Lexer<'_> {
                         .is_some_and(|next| !ends_word(next) && next != b'=' && next != b'(');
                     self.take_char(&mut text);
                 }
-                // zsh's `=cmd`, the path of a command.
-                b'=' if at == start && zsh => {
+                // `=cmd`, the path of a command, where known.
+                b'=' if at == start && equals => {
                     expands |= self.at(1).is_some_and(|next| !ends_word(next));
                     self.take_char(&mut text);
                 }
@@ -1713,6 +1822,7 @@ fn assignment(word: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::shell::testing::{bash, zsh};
 
     /// The words' texts, with `*` after those in command position.
     fn split(line: &str) -> Vec<String> {
@@ -1777,7 +1887,7 @@ mod tests {
         assert_eq!(split("ls # list it\npwd"), ["ls*", "pwd*"]);
         assert_eq!(split("echo a#b"), ["echo*", "a#b"]);
         // zsh reads `#` as a comment only with `interactivecomments`.
-        let zsh = Syntax::of(Adapter::Zsh);
+        let zsh = zsh();
         assert_eq!(lex("ls # it", &zsh).words.len(), 3);
         let on = Syntax {
             comments: true,
@@ -1786,13 +1896,6 @@ mod tests {
         assert_eq!(lex("ls # it", &on).words.len(), 1);
     }
 
-    fn zsh() -> Syntax {
-        Syntax::of(Adapter::Zsh)
-    }
-
-    fn bash() -> Syntax {
-        Syntax::of(Adapter::Bash)
-    }
 
     /// The words of `line` that are commands to look up.
     fn commands(line: &str, syntax: Syntax) -> Vec<String> {

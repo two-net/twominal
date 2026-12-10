@@ -25,6 +25,27 @@ The JavaScript tests use Node's built-in test runner with no packages. They live
 
 The performance tests are left out of `cargo test`, as is fuzzing for longer than a few seconds; see [Performance](#performance) and [Reliability](#reliability).
 
+Where each area of SRS ARC-08 is tested:
+
+| Area | Tests |
+|---|---|
+| Terminal conformance (TERM-03 – TERM-08) | The Core's conformance tests in `term_core/mod.rs`, one per feature of TERM-03, plus attributes, Unicode widths, reflow and scrollback; the queries programs send in `term_core/queries.rs`; the keys and mouse reports programs get in `keys.test.js` and `mouse.test.js`; and that the Core gives the same screen whatever the chunks its bytes come in (ARC-03), in `fuzz.rs`. |
+| Smart command line | Highlighting in `command_line/highlight.rs` and `session/shell/words.rs`; completion in `command_line/completion/` and `completion-menu.test.js`; history in `command_line/history.rs` and `history.test.js`; the line itself in `command-line.test.js`; real zsh and bash at the prompt in `session/mod.rs` and `app/tab.rs`. |
+| Vim keys | `vim.test.js` for the smart command line, `copy-mode.test.js`, `app/copy_mode.rs` and `app/tab.rs` for copy mode. |
+| Each feature off (ARC-04, AT-18) | `input.test.js` routes every key, click and paste with the splash, animation, the smart command line and Vim mode off; `app/tab.rs` runs zsh and bash as plain terminals; the `plain` screenshot shows the app so. |
+| The architecture (ARC-01, ARC-02, ARC-05, ARC-07) | `architecture.rs` and `architecture.test.js`; see [Architecture](#architecture). |
+| Screenshots of both themes | Outside the test runners, as they launch the app: below. |
+
+The screenshots compare the release build with reference images in `tests/screenshots/`: each theme with colours, attributes, ligatures, box drawing and a highlighted command line with a suggestion, each theme with the completion menu, and the plain terminal of AT-18:
+
+```sh
+node tests/screenshots/capture.mjs              # builds, then compares every case
+node tests/screenshots/capture.mjs --no-build plain
+node tests/screenshots/capture.mjs --update     # writes new references; look at each before committing
+```
+
+Each case runs in a fresh home with known settings and shell startup files. A failed case leaves its capture and a diff in `tests/screenshots/out/`. The run needs Screen Recording and Accessibility permission for the app it runs from, and Increase Contrast off; `references.json` names the macOS version the references were taken on, as fonts can change between versions.
+
 ## Performance
 
 The targets of SRS §5.1 are measured in three ways:
@@ -63,7 +84,7 @@ cd src-tauri && cargo +nightly fuzz run -s none output -- -dict=fuzz/output.dict
 
 Both drive `src-tauri/src/fuzz.rs`. Output goes through the session's own filters into the terminal, and between reads the fuzzer acts on the result as the user might: resizing, drawing, selecting and copying, looking for links, copy mode, Find and scrolling. `cargo test` runs 2,000 fixed cases of it. The first command fuzzes for `TWOMINAL_FUZZ_SECONDS` (60 by default); a failure names its seed, and `TWOMINAL_FUZZ_SEED=<seed>` runs that case alone. The second uses libFuzzer through the crate in `src-tauri/fuzz/`, and needs nightly Rust and `cargo install cargo-fuzz`. It runs with `-s none` because AddressSanitizer can't link Tauri on macOS; the code it fuzzes is safe Rust, so it looks for panics, overflows (checked in its builds) and hangs.
 
-alacritty_terminal 0.26 can leave the grid in states its own code then steps out of; `src-tauri/src/term_core/repair.rs` lists them, and Twominal repairs each before reading the grid. Output that would flood the app is kept within bounds:
+alacritty_terminal 0.26 can leave the grid in states its own code then steps out of; `src-tauri/src/term_core/repair.rs` lists them, and Twominal repairs each before reading the grid. Its parser, vte 0.15.0, can drop text after a character that one read of the pseudo-terminal cut in two, so output reaches it in whole characters, and the Terminal Core gives the same screen however its output is cut (ARC-03). Output that would flood the app is kept within bounds:
 
 - An OSC sequence that never ends is dropped past a limit: 16 MiB for the clipboard, 4 KiB for a title, 64 KiB otherwise.
 - A cell keeps at most 16 combining marks.
@@ -130,6 +151,46 @@ New output is read as it comes, unless General ▸ "Announce new output with Voi
 Reduce Motion is always honoured (USA-04). With View ▸ Animations ▸ System, the default, turning it on in System Settings ▸ Accessibility ▸ Motion makes animations fades, at once and without a relaunch; Reduced does the same whatever the Mac's setting, and Off has no animation at all. Windows, sheets and full screen are animated by macOS, which follows Reduce Motion itself.
 
 Text can be from 8 to 72 points (USA-06), in Settings ▸ Text or with ⌘+, ⌘- and ⌘0.
+
+## Architecture
+
+Twominal is built from the six components and the thin platform layer of [SRS §6](SRS.md#6-architecture-overview), whose diagram shows how data flows between them (ARC-01, ARC-09). Each component has a folder of the Rust backend, or a set of modules of the page, or both:
+
+| Component | Backend (`src-tauri/src/`) | Page (`src/js/`) |
+|---|---|---|
+| App and UI | `app/` | `main`, `input`, `shortcuts`, `actions`, `tabs`, `tab-move`, `dialogs`, `find-bar`, `splash`, `overlays`, `indicators`, `notice`, `mouse`, `copy-mode`, `link-label`, `screen-reader`, `settings-window`, `settings-editors`, `settings-form` |
+| Smart Command Line | `command_line/` | `command-line`, `completion-menu`, `history`, `info-panel`, `abbreviations`, `vim` |
+| Session | `session/` | `keys` |
+| Terminal Core | `term_core/` | `cells`, `cell-width` |
+| Renderer | | `terminal-view`, `line-layout`, `glyphs`, `scroll`, `motion`, `fonts` |
+| Settings and Theme | `settings/` | `appearance`, `settings-store` |
+| Platform layer | `platform/` | `ipc` |
+| None: the entry point, measuring and testing | `lib.rs`, `main.rs`, `perf.rs`, `fuzz.rs`, `architecture.rs` | `guard`, `perf` |
+
+Each component's interface is listed at the top of its `mod.rs` and of its main modules. In short:
+
+- **App and UI** starts the app (`app::run`) and wires the others together. Every command the page invokes is in `app/ipc/`. In the page, `input.js` decides where each event goes and `main.js` carries it out.
+- **Smart Command Line**: plain functions of the line over what the tab's shell reported (`ShellContext`): `suggestion`, `completion`, `highlight_line`, `entered`, `search_history` and the shortcuts. Its state of a tab is a `LineTab`. In the page, `CommandLine` edits the line and `vim.js` gives it Vim's keys.
+- **Session**: `Sessions` starts a shell on a pseudo-terminal from `SpawnOptions` and sends what happens as `SessionEvent`s, frames among them. Its methods pass input, pastes, resizes, scrolls and focus; select, Find and look up links on the screen; and take the smart command line's line to the shell. Shells differ only in their Shell Adapter in `session/shell/`: a `ShellAdapter` with its `Dialect`, the shell's syntax as data, and a `LineEditor`.
+- **Terminal Core**: `screen` gives what the grid shows as plain data (`Screen`). The rest are pure queries over the grid. It names no other component, needs no window, and gives the same screen for the same bytes.
+- **Renderer**: `TerminalView` draws frames and the command line with `drawRun`; `motion.js` is the one clock every animation runs on.
+- **Settings and Theme**: the `SettingsStore`. `subscribe` first hands a new listener the settings as they are, then every change, from wherever it came. In each window, `settings-store.js` keeps the copy that parts of the page `watch`.
+- **Platform layer**: `platform::*`, and `ipc.js` for the page.
+
+**The session's hook.** Copy mode belongs to App and UI, and the external editor and the directories visited to the Smart Command Line. All three work on a tab's screen and shell, in step with its output, so they run on the session's thread. Each session holds one `Hook`, App's `Tab`, given at spawn. The worker calls it when the view moves, scrolls or resizes, when a frame is built (`decorate`, which adds overlays such as copy mode's status), and when the shell reaches a prompt or finishes a program. The page's commands reach it as closures (`Sessions::call` and `ask_hook`). So the Session names neither App nor the Smart Command Line, while the order of output, keys and copy mode's moves stays the worker's.
+
+**How the rules are kept.** Tests check the rules of §6, reading the table above and §6's "Depends on" column from the documents themselves:
+
+| Rule | Guarded by |
+|---|---|
+| Every input event has one destination | `input.js` decides for every key, text, paste, click and wheel event (`input.test.js`, AT-18 included); only listed modules listen for keys. |
+| Every piece of state has one owner | Only `settings/` and `app/` name the `SettingsStore`; only `settings-store.js` and the Settings window hear its changes. |
+| No cycles; the Terminal Core at the bottom | `architecture.rs` checks every `crate::` path of the backend, and `architecture.test.js` every import of the page, against §6. Each file must be in the table. |
+| Animation is presentation only | `motion.test.js`: every duration is a token of the one clock, only `motion.js` starts animations, and no timer waits on one. |
+| Shell differences live in Shell Adapters | No string outside an adapter names a shell, and a new shell needs only its adapter (`session/shell/`). |
+| Per-tab work runs through the hook | As for cycles: the Session may not name App and UI or the Smart Command Line. |
+
+Beside §6's rules, only App and UI names `tauri`, only the platform layer reaches the operating system, and every crate has a row in [Dependencies](#dependencies) (ARC-07). A known break of a rule would have to be listed in `architecture.rs`, and none is.
 
 ## Dependencies
 

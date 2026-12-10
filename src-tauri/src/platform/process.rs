@@ -1,6 +1,8 @@
 //! Running helper programs, such as `man`, `gzip` and `git`, with a time limit (SCL-09).
 
+use std::ffi::OsStr;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -35,6 +37,22 @@ pub fn output_with_timeout(mut command: Command, timeout: Duration) -> io::Resul
             Err(io::ErrorKind::TimedOut.into())
         }
     }
+}
+
+/// Runs `program` with `args`, its environment changed by `env`, and returns its standard output,
+/// as `output_with_timeout` does.
+pub fn run(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &OsStr)],
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    let mut command = Command::new(program);
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    output_with_timeout(command, timeout)
 }
 
 #[cfg(test)]

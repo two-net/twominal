@@ -33,17 +33,17 @@
 // made of several steps, such as a whole insert, is one for undo (`squash`).
 //
 // This module is plain data and pure functions, tested without a window.
+//
+// Interface: CommandLine, keyAction, indexAtCell, cleanText, invisibleChars, nextBoundary,
+// previousBoundary, editBetween, cellsBetween, indexAtColumn.
 
 import { charWidth } from "./cell-width.js";
+import { FLAG, TAB_STOP } from "./cells.js";
 import { encodeKey, metaChar } from "./keys.js";
-import { FLAG } from "./terminal-view.js";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-/**
- * Theme colours of the highlighting's styles (SCL-20, SCL-21). terminal-view.js, which defines
- * the flags, imports this module, so flags are named here and looked up when used.
- */
+/** Theme colours of the highlighting's styles (SCL-20, SCL-21), with flags named by `FLAG`. */
 const STYLES = {
   command: { fg: "syntax-command" },
   unknown: { fg: "syntax-error" },
@@ -811,93 +811,12 @@ const META_ACTIONS = {
   l: { list: true },
 };
 
-// Characters the Terminal Core puts several of in one run; anything else is a run of its own.
-const PLAIN = /^[\x20-\x7e─-▟]$/;
-const TAB_STOP = 8;
-
-/**
- * Lays out `text` from column `col` of a grid `cols` wide, cell by cell as the terminal would draw
- * the shell's line (TERM-06), with runs packed as the Terminal Core packs them, so ligatures and
- * the characters Twominal draws itself look as in output (FNT-09). Long lines wrap; a newline
- * starts a row at column 0; tabs go to the next tab stop.
- *
- * `suggestion` follows the text in runs of its own, flagged `FLAG.SUGGESTION`, for no more than
- * `maxRows` rows in all, so it never runs past the view.
- *
- * `styles` gives the look of the text's characters by index, as `CommandLine.styles` does: runs
- * join only characters that look alike. An invisible character takes a cell of its own, even
- * one of no width, so its mark shows (SCL-24).
- *
- * @returns {{rows: Array<Array<[number, string, number, number, number, number]>>, cursor: [number, number], height: number}}
- *   `rows[i]` is the runs of the i-th row from the first, in the grid's columns; `cursor` is the
- *   cell of index `cursor` in `text`, as `[row, col]` from the first row; `height` counts the
- *   text's rows, the cursor's included. Rows past it hold only the suggestion.
- */
-export function layoutCommandLine(text, cursor, col, cols, suggestion = "", maxRows = Infinity, styles = []) {
-  cols = Math.max(1, cols);
-  /** Cells by row: `{col, text, wide, suggested, style}`. */
-  const cells = [[]];
-  let row = 0;
-  let at = Math.min(col, cols);
-  let found = null;
-  let suggested = false;
-  const here = () => (at >= cols ? [row + 1, 0] : [row, at]);
-  const newRow = () => {
-    row++;
-    at = 0;
-    cells.push([]);
-  };
-  const place = (char, width, style) => {
-    if (at + width > cols) newRow();
-    cells[row].push({ col: at, text: char, wide: width === 2, suggested, style });
-    at += width;
-  };
-  const lay = (char, style) => {
-    if (char === "\n") {
-      newRow();
-      return;
-    }
-    if (char === "\t") {
-      if (at >= cols) newRow();
-      for (let n = TAB_STOP - (at % TAB_STOP); n > 0 && at < cols; n--) place(" ", 1, style);
-      return;
-    }
-    const width = charWidth(char.codePointAt(0));
-    if (width < 0) return;
-    const last = cells[row].at(-1);
-    // A mark joins the character before it, but never across into the suggestion.
-    if (width === 0 && style?.flags & FLAG.INVISIBLE) place(char, 1, style);
-    else if (width === 0 && last && last.suggested === suggested) last.text += char;
-    else place(char, Math.max(width, 1), style);
-  };
-
-  let index = 0;
-  for (const char of text) {
-    if (index === cursor) found = here();
-    lay(char, styles[index]);
-    index += char.length;
-  }
-  if (found === null) found = here();
-  const height = Math.max(cells.length, found[0] + 1);
-
-  // The suggestion may fill the cursor's row, but adds rows only while the view has them.
-  const limit = Math.max(maxRows, height);
-  suggested = true;
-  for (const char of suggestion) {
-    lay(char);
-    if (cells.length > limit) break;
-  }
-  cells.length = Math.min(cells.length, limit);
-
-  const rows = cells.map(packRuns);
-  return { rows, cursor: found, height };
-}
-
 /**
  * Where a click puts the cursor in `text`, laid out from column `col` of a grid `cols` wide as
- * `layoutCommandLine` lays it (SCL-60): the place between characters nearest cell `[row, column]`
- * of its rows, `right` saying whether the click fell on the cell's right half. A click above the
- * line goes to its start; one below it, or on a row of the suggestion only, to its end.
+ * `layoutCommandLine` (line-layout.js) lays it (SCL-60): the place between characters nearest
+ * cell `[row, column]` of its rows, `right` saying whether the click fell on the cell's right
+ * half. A click above the line goes to its start; one below it, or on a row of the suggestion
+ * only, to its end.
  */
 export function indexAtCell(text, col, cols, row, column, right = false) {
   cols = Math.max(1, cols);
@@ -950,24 +869,4 @@ export function indexAtCell(text, col, cols, row, column, right = false) {
     if (best === null || distance < best.distance) best = { distance, index };
   }
   return best?.index ?? text.length;
-}
-
-/** Joins plain cells that look alike into runs, as the Terminal Core sends them. */
-function packRuns(cells) {
-  const runs = [];
-  let open = null;
-  for (const cell of cells) {
-    const plain = !cell.wide && PLAIN.test(cell.text);
-    const { fg = -1, bg = -2, flags: styled = 0 } = cell.style ?? {};
-    const flags = (cell.wide ? FLAG.WIDE : 0) | (cell.suggested ? FLAG.SUGGESTION : 0) | styled;
-    const alike = open && open[2] === fg && open[3] === bg && open[4] === flags;
-    if (plain && alike && open[0] + open[1].length === cell.col) {
-      open[1] += cell.text;
-      continue;
-    }
-    const run = [cell.col, cell.text, fg, bg, flags, -1];
-    runs.push(run);
-    open = plain ? run : null;
-  }
-  return runs;
 }

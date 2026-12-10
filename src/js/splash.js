@@ -3,24 +3,15 @@
 // frame, already in the effective theme (SPL-02). It closes when its entrance has played and the
 // shell is ready, whichever is later, but after 2 s at most; any key or click closes it at once
 // (SPL-04). Then it cross-fades into the terminal (SPL-05), or, with Animations off, gives way at
-// once.
+// once. The entrance is the styles' own, played on the document's timeline as every animation is
+// (motion.js); the splash only waits for it to end.
+//
+// Interface: SPLASH, splashKey, Splash.
 
-import { FADE_OUT, MOTION, play } from "./motion.js";
+import { FADE_OUT, MOTION, entrance, motionLevel, now, play } from "./motion.js";
 
-/** Timings in ms. The entrance in styles.css plays within ENTRANCE_MS (SPL-01). */
-export const SPLASH = { ENTRANCE_MS: 800, MAX_MS: 2000, FADE_MS: 200 };
-
-/**
- * When the splash closes, in ms since the page started. With reduced motion there is no
- * entrance to wait for, so it closes as soon as the shell is ready (SPL-06).
- *
- * @param {{motion: string, readyAt: number|null}} state `readyAt`: when the shell became ready
- *   or failed to start, or null while it is still starting.
- */
-export function splashCloseTime({ motion, readyAt }) {
-  const entrance = motion === "full" ? SPLASH.ENTRANCE_MS : 0;
-  return Math.min(SPLASH.MAX_MS, Math.max(entrance, readyAt ?? Infinity));
-}
+/** The longest the splash stays, in ms since the page started (SPL-03): a deadline, not an animation. */
+export const SPLASH = { MAX_MS: 2000 };
 
 /**
  * What a key pressed over the splash does besides closing it: Esc only closes it; every other
@@ -34,38 +25,31 @@ export function splashKey(event) {
 }
 
 export class Splash {
-  /**
-   * @param {HTMLElement} element
-   * @param {{motion: string}} options The effective motion: "full", "reduced" or "off".
-   */
-  constructor(element, { motion }) {
+  /** @param {HTMLElement} element */
+  constructor(element) {
     this.element = element;
-    this.motion = motion;
-    this.readyAt = null;
     this.isOpen = true;
-    this.timer = 0;
+    this.isReady = false;
     /** Resolves once the splash has faded out. */
     this.closed = new Promise((resolve) => (this.resolveClosed = resolve));
-    this.schedule();
+    // A shell still starting then gets the window, which says so (SPL-03).
+    this.deadline = setTimeout(() => this.close(), Math.max(0, SPLASH.MAX_MS - now()));
   }
 
-  /** The shell is ready, or failed to start: the splash may go once its entrance has played. */
+  /**
+   * The shell is ready, or failed to start: the splash goes once its entrance has played. With
+   * reduced motion or none, the entrance is a fade at most, which isn't waited for (SPL-06).
+   */
   ready() {
-    if (this.readyAt !== null) return;
-    this.readyAt = performance.now();
-    this.schedule();
+    if (this.isReady) return;
+    this.isReady = true;
+    const played = motionLevel() === "full" ? entrance(this.element) : Promise.resolve();
+    played.then(() => this.close());
   }
 
   /** Closes at once, for a key, a click or a menu action (SPL-04). */
   dismiss() {
     this.close();
-  }
-
-  schedule() {
-    if (!this.isOpen) return;
-    clearTimeout(this.timer);
-    const delay = splashCloseTime(this) - performance.now();
-    this.timer = setTimeout(() => this.close(), Math.max(0, delay));
   }
 
   /**
@@ -75,7 +59,7 @@ export class Splash {
   close() {
     if (!this.isOpen) return;
     this.isOpen = false;
-    clearTimeout(this.timer);
+    clearTimeout(this.deadline);
     this.element.style.pointerEvents = "none";
     const finish = () => {
       this.element.remove();
@@ -85,7 +69,7 @@ export class Splash {
     const fade = play(
       this.element,
       { full: FADE_OUT, reduced: FADE_OUT },
-      { duration: SPLASH.FADE_MS, easing: MOTION.EASE_IN, fill: "forwards" },
+      { duration: MOTION.SPLASH.FADE_OUT_MS, easing: MOTION.EASE_IN, fill: "forwards" },
     );
     if (fade) fade.finished.then(finish, finish);
     else finish();

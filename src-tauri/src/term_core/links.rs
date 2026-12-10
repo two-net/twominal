@@ -16,8 +16,8 @@ const MAX_CELLS: usize = 4096;
 const SCHEMES: &[&str] = &["http://", "https://", "ftp://", "mailto:", "file:"];
 /// Trailing characters that end a sentence rather than a link, e.g. `see https://x.org.`
 const TRAILING: &[char] = &['.', ',', ':', ';', '!', '?', '\'', '"'];
-/// The scheme of the links the session puts on its shell's prompts, so they keep their place in
-/// the grid (VIM-13). They mark prompts, not links: lookups here skip them.
+/// The scheme of the links that mark a shell's prompts, so they keep their place in the grid as
+/// it scrolls and reflows (VIM-13). They mark prompts, not links: lookups here skip them.
 pub const PROMPT_SCHEME: &str = "twominal-prompt:";
 
 /// A range of grid cells and the text they hold.
@@ -36,7 +36,7 @@ pub enum Target {
     Path(String),
 }
 
-/// Whether a cell is part of a shell prompt the session tagged.
+/// Whether a cell is part of a prompt marked with `PROMPT_SCHEME`.
 pub fn is_prompt(cell: &Cell) -> bool {
     cell.hyperlink()
         .is_some_and(|link| link.uri().starts_with(PROMPT_SCHEME))

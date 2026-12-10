@@ -2,7 +2,6 @@
 //! importing the shell's history was offered (SCL-46), and the windows to reopen after a
 //! relaunch (TERM-18).
 
-use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,7 +63,7 @@ impl StateStore {
         if let Some(dir) = path.parent() {
             crate::platform::fs::keep_private(dir);
         }
-        let state = fs::read(&path)
+        let state = crate::platform::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -128,6 +127,7 @@ pub fn tour_mark_seen(state: State<'_, StateStore>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

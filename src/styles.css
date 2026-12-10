@@ -49,13 +49,32 @@
   --cell-h: 16px;
 
   /* Motion (ANI-02): 100–300 ms, ease-out for things appearing, ease-in for things leaving.
-     motion.js has the same values for animations run from script. */
+     Every time an animation or transition takes is one of these tokens, each the value of its
+     name in motion.js's MOTION, the one clock animations run from script use too (§6). */
   --motion-enter: 160ms;
   --motion-leave: 120ms;
   --motion-morph: 100ms;
-  --motion-settle: 120ms;
+  --motion-bell: 180ms;
+  --motion-flash: 150ms;
+  --motion-dialog: 200ms;
+  --motion-crossfade: 250ms;
+  --motion-starting: 200ms;
+  --motion-starting-delay: 400ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
+
+  /* The cursor's blink starts after a pause (MOTION.BLINK). */
+  --blink-delay: 0.5s;
+  --blink-wordmark-delay: 0.6s;
+
+  /* The splash's entrance (SPL-01) and its fade with reduced motion (MOTION.SPLASH). */
+  --splash-logo: 300ms;
+  --splash-type: 480ms;
+  --splash-type-delay: 160ms;
+  --splash-version: 300ms;
+  --splash-version-delay: 400ms;
+  --splash-cursor-delay: 800ms;
+  --splash-fade-in: 150ms;
 
   /* Set from measurement: how a full-cell cursor scales into a bar or an underline. */
   --cursor-beam-x: 0.25;
@@ -66,11 +85,11 @@
   color-scheme: light;
 }
 
-/* A theme change cross-fades the whole window (THM-04). Under reduced motion appearance.js
-   switches at once instead. */
+/* A theme change cross-fades the whole window (THM-04). Under reduced motion motion.js switches
+   at once instead. */
 ::view-transition-old(root),
 ::view-transition-new(root) {
-  animation-duration: 250ms;
+  animation-duration: var(--motion-crossfade);
   animation-timing-function: ease-in-out;
 }
 
@@ -340,7 +359,7 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
 }
 
 #terminal-area.bell::after {
-  animation: bell-flash 180ms var(--ease-out);
+  animation: bell-flash var(--motion-bell) var(--ease-out);
 }
 
 @keyframes bell-flash {
@@ -425,17 +444,12 @@ body:not(.window-focused) .tab[aria-selected="true"] .mark {
 }
 
 /* The transform is the shift that makes room for overlays (UI-04); translate is the smooth
-   scroll, which follows the trackpad directly and eases only as it comes to rest. */
+   scroll, which follows the trackpad directly and eases only as it comes to rest, played from
+   terminal-view.js. */
 .grid {
   position: absolute;
   inset: 0;
   transition: transform var(--motion-enter) var(--ease-out);
-}
-
-.grid.settling {
-  transition:
-    transform var(--motion-enter) var(--ease-out),
-    translate var(--motion-settle) var(--ease-out);
 }
 
 .row {
@@ -667,7 +681,7 @@ body:not(.window-focused) .cursor-char {
 }
 
 body.window-focused .cursor.blink {
-  animation: cursor-blink var(--blink-cycle) ease-in-out 0.5s infinite;
+  animation: cursor-blink var(--blink-cycle) ease-in-out var(--blink-delay) infinite;
 }
 
 /* Fifty blinks of 1.1 s each to an iteration. WebKit does a little work in every process at the
@@ -704,7 +718,7 @@ body.window-focused .cursor.blink {
   color: var(--muted);
   font-family: var(--ui-font);
   pointer-events: none;
-  animation: fade-in 200ms var(--ease-out) 400ms both;
+  animation: fade-in var(--motion-starting) var(--ease-out) var(--motion-starting-delay) both;
 }
 
 /* The shell didn't start (SPL-09): why, its last output, and what to do. */
@@ -1091,7 +1105,7 @@ dialog {
 }
 
 dialog[open] {
-  animation: dialog-in 200ms var(--ease-out);
+  animation: dialog-in var(--motion-dialog) var(--ease-out);
 }
 
 dialog::backdrop {
@@ -1200,7 +1214,7 @@ dialog h2 {
   margin-left: 0.08em;
   vertical-align: -0.12em;
   background: var(--cursor);
-  animation: cursor-blink var(--blink-cycle) ease-in-out 0.6s infinite;
+  animation: cursor-blink var(--blink-cycle) ease-in-out var(--blink-wordmark-delay) infinite;
 }
 
 .tour-lede {
@@ -1393,7 +1407,7 @@ dialog h2 {
 
 .splash-logo {
   display: block;
-  animation: splash-logo-in 300ms var(--ease-out) both;
+  animation: splash-logo-in var(--splash-logo) var(--ease-out) both;
 }
 
 .logo-tile {
@@ -1429,11 +1443,11 @@ dialog h2 {
   width: 8ch;
   overflow: hidden;
   white-space: nowrap;
-  animation: splash-type 480ms steps(8, end) 160ms both;
+  animation: splash-type var(--splash-type) steps(8, end) var(--splash-type-delay) both;
 }
 
 #splash .wordmark-cursor {
-  animation-delay: 800ms;
+  animation-delay: var(--splash-cursor-delay);
 }
 
 .splash-version {
@@ -1445,7 +1459,7 @@ dialog h2 {
   color: var(--muted);
   font-size: 11px;
   text-align: center;
-  animation: fade-in 300ms var(--ease-out) 400ms both;
+  animation: fade-in var(--splash-version) var(--ease-out) var(--splash-version-delay) both;
 }
 
 @keyframes splash-logo-in {
@@ -1492,7 +1506,7 @@ dialog h2 {
 
 :root[data-motion="reduced"] .splash-content,
 :root[data-motion="reduced"] .splash-version {
-  animation: fade-in 150ms var(--ease-out) both;
+  animation: fade-in var(--splash-fade-in) var(--ease-out) both;
 }
 
 @keyframes fade-in {
@@ -1512,11 +1526,11 @@ dialog h2 {
 }
 
 :root[data-motion="off"] body.window-focused .cursor.blink {
-  animation: cursor-blink var(--blink-cycle) step-end 0.5s infinite !important;
+  animation: cursor-blink var(--blink-cycle) step-end var(--blink-delay) infinite !important;
 }
 
 :root[data-motion="off"] #terminal-area.bell::after {
-  animation: bell-flash 150ms step-end !important;
+  animation: bell-flash var(--motion-flash) step-end !important;
 }
 
 /* The backend always sets the motion level before the first frame. Should it ever be missing,

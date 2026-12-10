@@ -4,10 +4,15 @@
 // All terminal text is drawn by `drawRun`, so ligatures (FNT-03 – FNT-08) and the characters
 // Twominal draws itself (FNT-10) look the same wherever it appears: program output, the smart
 // command line (FNT-09) and the Font dialog's preview.
+//
+// Interface: TerminalView, drawRun, measureCell, fitGrid, MODE, rowText, cssColor, restartBlink,
+// and the pure helpers its tests use: splitRunsAt, runPieces, spanRects, cursorScales, glide,
+// firstContent, nextFocus, exitMessage, failureReason, failureTitle.
 
-import { layoutCommandLine } from "./command-line.js";
+import { FLAG, runCells } from "./cells.js";
 import { isGlyph, glyphPaths } from "./glyphs.js";
-import { FADE_IN, MOTION, motionLevel, play, whenFinished } from "./motion.js";
+import { layoutCommandLine } from "./line-layout.js";
+import { FADE_IN, MOTION, motionLevel, now, play, whenFinished } from "./motion.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -15,24 +20,6 @@ const FG = -1;
 const BG = -2;
 const RGB = 0x1000000;
 
-export const FLAG = {
-  BOLD: 1,
-  DIM: 1 << 1,
-  ITALIC: 1 << 2,
-  UNDERLINE: 1 << 3,
-  DOUBLE_UNDERLINE: 1 << 4,
-  CURLY_UNDERLINE: 1 << 5,
-  DOTTED_UNDERLINE: 1 << 6,
-  DASHED_UNDERLINE: 1 << 7,
-  STRIKEOUT: 1 << 8,
-  INVERSE: 1 << 9,
-  HIDDEN: 1 << 10,
-  WIDE: 1 << 11,
-  /** The smart command line's suggestion (SCL-10); the Terminal Core never sends it. */
-  SUGGESTION: 1 << 16,
-  /** An invisible or look-alike character on the smart command line (SCL-24). */
-  INVISIBLE: 1 << 17,
-};
 const ANY_UNDERLINE =
   FLAG.UNDERLINE | FLAG.DOUBLE_UNDERLINE | FLAG.CURLY_UNDERLINE | FLAG.DOTTED_UNDERLINE | FLAG.DASHED_UNDERLINE;
 
@@ -69,16 +56,6 @@ export function cssColor(color) {
 
 function rgb(r, g, b) {
   return "#" + [r, g, b].map((value) => value.toString(16).padStart(2, "0")).join("");
-}
-
-// Characters the Terminal Core may put several of in one run, one cell each. Anything else is a
-// run of its own: one cell, or two when wide.
-const PLAIN = /^[\x20-\x7e─-▟]*$/;
-
-/** How many cells a run covers. */
-export function runCells([, text, , , flags]) {
-  if (flags & FLAG.WIDE) return 2;
-  return PLAIN.test(text) ? text.length : 1;
 }
 
 /**
@@ -332,6 +309,8 @@ export class TerminalView {
     this.shift = 0;
     /** How far the view is drawn from its frame for smooth scrolling, in lines (positive: down). */
     this.pixelScroll = 0;
+    /** The view easing onto a whole line as a scroll comes to rest, while it does. */
+    this.settling = null;
     /** Whether the latest frame has a line above the view, and one below it. */
     this.canUp = false;
     this.canDown = false;
@@ -396,7 +375,7 @@ export class TerminalView {
     // A new suggestion fades in; one that only gets shorter as it is typed does not (ANI-01).
     if (suggestion && line.suggested !== this.shownSuggestion) {
       this.shownSuggestion = line.suggested;
-      this.suggestionSince = performance.now();
+      this.suggestionSince = now();
     }
     this.commandLine = line ? { text: line.text, cursor: line.cursor, suggestion, styles: line.styles ?? [] } : null;
     this.drawCommandLine();
@@ -454,7 +433,7 @@ export class TerminalView {
     }
     // The line is drawn anew with each frame; the suggestion's fade carries on from its start.
     if (line.suggestion) {
-      const age = Math.round(performance.now() - this.suggestionSince);
+      const age = Math.round(now() - this.suggestionSince);
       this.lineElement.style.setProperty("--suggestion-age", `${-age}ms`);
     }
     this.lineElement.replaceChildren(...elements);
@@ -476,9 +455,28 @@ export class TerminalView {
     this.grid.classList.toggle("pixel-scrolled", lines !== 0);
   }
 
-  /** Eases the view to its pixel scroll while `on`, as a scroll comes to rest. */
-  setSettling(on) {
-    this.grid.classList.toggle("settling", on);
+  /**
+   * Eases the view onto its pixel scroll from `from` lines, as a scroll comes to rest, with the
+   * lines beyond its edges drawn meanwhile (ANI-01). Returns the animation, or null when none
+   * plays and the view is drawn where it rests already.
+   */
+  settle(from) {
+    this.stopSettling();
+    const animation = play(
+      this.grid,
+      { full: [{ translate: `0 ${from * this.cell().height}px` }] },
+      { duration: MOTION.SETTLE_MS, easing: MOTION.EASE_OUT },
+    );
+    this.settling = animation;
+    this.grid.classList.toggle("settling", Boolean(animation));
+    return animation;
+  }
+
+  /** Stops easing the view: it is drawn where its pixel scroll puts it. */
+  stopSettling() {
+    this.settling?.cancel();
+    this.settling = null;
+    this.grid.classList.remove("settling");
   }
 
   /** Where the view is drawn now, in lines from its frame, including an easing in progress. */

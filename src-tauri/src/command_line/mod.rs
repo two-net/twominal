@@ -1,5 +1,5 @@
-//! The smart command line's providers (§6) that need the file system, the history or the shell:
-//! for now, autosuggestions (SCL-10 – SCL-14), highlighting (SCL-20 – SCL-24, `highlight`), Tab
+//! The Smart Command Line (§6): what the page's line editor asks of the file system, the history
+//! and the shell. Autosuggestions (SCL-10 – SCL-14), highlighting (SCL-20 – SCL-24, `highlight`), Tab
 //! completion (SCL-30 – SCL-36, `completion`), the history (SCL-40 – SCL-47, `history`) and
 //! abbreviations (SCL-50 – SCL-52, `abbreviations`). The editing itself happens in the page
 //! (`src/js/command-line.js`), which asks for a suggestion and the highlighting after each change,
@@ -8,30 +8,42 @@
 //! it ends with expands on the way to the shell, an unfinished command gets a new line instead
 //! (SCL-61), and a lone directory becomes `cd` to it (SCL-67). The shortcuts that run a program
 //! beside the line or look something up for it are in `shortcuts` (SCL-63 – SCL-66).
+//!
+//! Its interface is plain functions of the line, over what the session's shell reported
+//! (`ShellContext`), the history (`History`), the commands on the shell's path (`Commands`), the
+//! manual pages (`ManPages`) and the abbreviations (`Abbreviations`): `suggestion`, `completion`,
+//! `expand_at`, `entered`, `search_history`, `shell_history_files`, `import_shell_histories`,
+//! `highlight::highlight_line`, and the shortcuts' `manual`, `description`, `listing` and
+//! `cd_command`. Offsets in the line count UTF-16 code units, as the page's strings do. App and
+//! UI carries them to and from the page, and keeps the abbreviations as the settings say.
 
 pub mod abbreviations;
 pub mod completion;
+pub mod directories;
+pub mod editor;
 pub mod highlight;
 pub mod history;
+pub mod line;
+pub mod manpage;
+pub mod matching;
 pub mod shortcuts;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::State;
 
 use crate::platform;
 use crate::platform::fs::{path_kind, with_deadline, Kind};
-use crate::platform::paths::shorten_home;
-use crate::session::{LineAction, Sessions};
-use crate::settings::{Abbreviation, SettingsStore};
-use crate::shell::names::ShellNames;
-use crate::shell::words::{self, Role, Syntax};
-use crate::shell::{self, Adapter, ShellHistory};
-use crate::state::StateStore;
+use crate::platform::paths::{resolve, shorten_home};
+use crate::session::shell::names::ShellNames;
+use crate::session::shell::words::{self, Role, Syntax};
+use crate::session::shell::{self, ShellHistory};
+use crate::session::Sessions;
+use crate::settings::Abbreviation;
 use completion::{Commands, Completion, ManPages, Request, Sources};
-use history::{resolve, Entry, History, Step};
+use history::{Entry, History};
 
 /// How long checking whether a lone path on ↩ is a directory may take (SCL-09, SCL-67).
 const CD_TIMEOUT: Duration = Duration::from_millis(100);
@@ -47,81 +59,146 @@ const MAX_SEARCH: usize = 2_000;
 /// How long importing waits for the imported commands to be saved.
 const IMPORT_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The whole command to suggest for `text` typed at the session's prompt, or `None`.
-#[tauri::command]
-pub async fn command_line_suggest(
-    sessions: State<'_, Sessions>,
-    history: State<'_, History>,
-    commands: State<'_, Commands>,
-    session: u64,
-    text: String,
-) -> Result<Option<String>, String> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    let cwd = sessions.cwd(session);
-    let path_env = sessions.shell_path(session);
-    let names = sessions.shell_names(session);
-    let syntax = syntax(sessions.adapter(session), names.as_deref());
-    let (history, commands) = (history.inner().clone(), commands.inner().clone());
-    tauri::async_runtime::spawn_blocking(move || {
-        let home = platform::home_dir();
-        let shell = Shell {
-            syntax: &syntax,
-            cwd: cwd.as_deref(),
-            home: &home,
-            path_env: path_env.as_deref(),
-            names: names.as_deref(),
-        };
-        suggest(&history, &commands, &text, &shell)
-    })
-    .await
-    .map_err(|err| err.to_string())
+/// What a session's shell has told the smart command line: how it reads a line, the directory
+/// it is in, where it looks for commands, and its own names. Gathered from the session at once,
+/// then read on any thread.
+pub struct ShellContext {
+    pub syntax: Syntax,
+    pub cwd: Option<PathBuf>,
+    pub path_env: Option<String>,
+    pub names: Option<Arc<ShellNames>>,
+    pub home: PathBuf,
 }
 
-/// The completion of the word before the cursor in `text` typed at the session's prompt
-/// (SCL-30 – SCL-36). `cursor` and the offsets returned count UTF-16 code units, as the page's
-/// strings do. `None` where there is nothing to complete.
-#[tauri::command]
-pub async fn command_line_complete(
-    sessions: State<'_, Sessions>,
-    commands: State<'_, Commands>,
-    man_pages: State<'_, ManPages>,
-    settings: State<'_, SettingsStore>,
-    session: u64,
-    text: String,
+impl ShellContext {
+    /// What session `id`'s shell has reported.
+    pub fn of(sessions: &Sessions, id: u64) -> Self {
+        let names = sessions.shell_names(id);
+        Self {
+            syntax: Syntax::reported(sessions.dialect(id), names.as_deref()),
+            cwd: sessions.cwd(id),
+            path_env: sessions.shell_path(id),
+            names,
+            home: platform::home_dir(),
+        }
+    }
+
+    fn shell(&self) -> Shell<'_> {
+        Shell {
+            syntax: &self.syntax,
+            cwd: self.cwd.as_deref(),
+            home: &self.home,
+            path_env: self.path_env.as_deref(),
+            names: self.names.as_deref(),
+        }
+    }
+}
+
+/// The abbreviations (SCL-50), as the settings last said, for the lookups made as the user types.
+#[derive(Default)]
+pub struct Abbreviations(RwLock<Arc<Vec<Abbreviation>>>);
+
+impl Abbreviations {
+    pub fn get(&self) -> Arc<Vec<Abbreviation>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn set(&self, abbreviations: Vec<Abbreviation>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(abbreviations);
+    }
+}
+
+/// The whole command to suggest for `text` typed at the prompt (SCL-10), or `None`.
+pub fn suggestion(
+    history: &History,
+    commands: &Commands,
+    text: &str,
+    context: &ShellContext,
+) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    suggest(history, commands, text, &context.shell())
+}
+
+/// The completion of the word before `cursor` in `text` (SCL-30 – SCL-36). `None` where there is
+/// nothing to complete.
+pub fn completion(
+    text: &str,
     cursor: usize,
-) -> Result<Option<Completion>, String> {
-    let abbreviations = settings.abbreviations();
-    let cwd = sessions.cwd(session);
-    let path_env = sessions.shell_path(session);
-    let names = sessions.shell_names(session);
-    let syntax = syntax(sessions.adapter(session), names.as_deref());
-    let (commands, man_pages) = (commands.inner().clone(), man_pages.inner().clone());
-    tauri::async_runtime::spawn_blocking(move || {
-        let home = platform::home_dir();
-        let utf16 = utf16_offsets(&text);
-        let request = Request {
-            line: &text,
-            cursor: byte_offset(&text, &utf16, cursor),
-            syntax: &syntax,
-            cwd: cwd.as_deref()?,
-            home: &home,
-            path_env: path_env.as_deref(),
-            names: names.as_deref(),
-        };
-        let sources = Sources {
-            commands: &commands,
-            man_pages: &man_pages,
-            abbreviations: &abbreviations,
-        };
-        let mut completion = completion::complete(&request, &sources)?;
-        completion.start = utf16[completion.start];
-        completion.end = utf16[completion.end];
-        Some(completion)
-    })
-    .await
-    .map_err(|err| err.to_string())
+    context: &ShellContext,
+    commands: &Commands,
+    man_pages: &ManPages,
+    abbreviations: &[Abbreviation],
+) -> Option<Completion> {
+    let utf16 = utf16_offsets(text);
+    let request = Request {
+        line: text,
+        cursor: byte_offset(text, &utf16, cursor),
+        syntax: &context.syntax,
+        cwd: context.cwd.as_deref()?,
+        home: &context.home,
+        path_env: context.path_env.as_deref(),
+        names: context.names.as_deref(),
+    };
+    let sources = Sources {
+        commands,
+        man_pages,
+        abbreviations,
+    };
+    let mut completion = completion::complete(&request, &sources)?;
+    completion.start = utf16[completion.start];
+    completion.end = utf16[completion.end];
+    Some(completion)
+}
+
+/// The abbreviation to expand in `text` where a word ends at `end`, as when a Space has just
+/// been typed after it (SCL-50). `None` when that word doesn't expand. Reading the line takes no
+/// lookups, so the answer comes at once; a bug in reading it expands nothing (REL-04).
+pub fn expand_at(
+    text: &str,
+    end: usize,
+    syntax: &Syntax,
+    abbreviations: &[Abbreviation],
+) -> Option<Expansion> {
+    if abbreviations.is_empty() {
+        return None;
+    }
+    std::panic::catch_unwind(|| expansion(text, end, syntax, abbreviations))
+        .ok()
+        .flatten()
+}
+
+/// What ↩ on `text` runs, with the abbreviations that end at `expand` expanded first (SCL-50,
+/// SCL-51): `None` for an unfinished command, such as one with a quote still open or ending in a
+/// pipe, which gets a new line instead (SCL-61); a lone directory path with a `/` in it as `cd`
+/// to it (SCL-67); else the command as it is (SCL-04).
+pub fn entered(
+    text: String,
+    expand: &[usize],
+    context: &ShellContext,
+    abbreviations: &[Abbreviation],
+) -> Option<String> {
+    let syntax = &context.syntax;
+    let text = if abbreviations.is_empty() || expand.is_empty() {
+        text
+    } else {
+        expanded(&text, expand, syntax, abbreviations)
+    };
+    if words::incomplete(&text, syntax) {
+        return None;
+    }
+    let is_dir = |path: PathBuf| {
+        with_deadline(CD_TIMEOUT, move || path_kind(&path))
+            .is_some_and(|kind| matches!(kind, Some((Kind::Dir, _))))
+    };
+    Some(with_cd(
+        text,
+        syntax,
+        context.cwd.as_deref(),
+        &context.home,
+        is_dir,
+    ))
 }
 
 /// Where an abbreviation expands (SCL-50): `text` takes the place of `start` to `end`, in UTF-16
@@ -131,31 +208,6 @@ pub struct Expansion {
     start: usize,
     end: usize,
     text: String,
-}
-
-/// The abbreviation to expand in `text`, typed at the session's prompt, where a word ends at
-/// `end` in UTF-16 code units, as when a Space has just been typed after it (SCL-50). `None` when
-/// that word doesn't expand. Reading the line takes no lookups, so the answer comes at once.
-#[tauri::command]
-pub fn command_line_expand(
-    sessions: State<'_, Sessions>,
-    settings: State<'_, SettingsStore>,
-    session: u64,
-    text: String,
-    end: usize,
-) -> Option<Expansion> {
-    let abbreviations = settings.abbreviations();
-    if abbreviations.is_empty() {
-        return None;
-    }
-    let syntax = syntax(
-        sessions.adapter(session),
-        sessions.shell_names(session).as_deref(),
-    );
-    // On the main thread, where a panic would end the app: a bug here expands nothing (REL-04).
-    std::panic::catch_unwind(|| expansion(&text, end, &syntax, &abbreviations))
-        .ok()
-        .flatten()
 }
 
 fn expansion(
@@ -182,63 +234,6 @@ pub enum Entered {
     Ran,
     /// The command is unfinished, so ↩ starts a new line of it instead, and nothing ran (SCL-61).
     Newline,
-}
-
-/// ↩ on `text` at the session's prompt. With the abbreviations that end at `expand` expanded
-/// first (the cursor's word, and those a Space asked about whose answer hadn't come; SCL-50,
-/// SCL-51), an unfinished command, such as one with a quote still open or ending in a pipe, runs
-/// nothing: the page starts a new line of it (SCL-61). Otherwise the shell runs it as shown
-/// (SCL-04), a lone directory path with a `/` in it as `cd` to it (SCL-67). The shell shows the
-/// command it gets in full on its prompt line, then runs it, and the history holds it in full.
-/// Offsets count UTF-16 code units; one that no longer marks the end of a word is passed over.
-///
-/// The page holds back the keys typed after ↩ until this answers, then sends them on, so they
-/// stay in order after the command. The line is read on a thread of its own: a bug in reading
-/// it fails this, and the page hands the line to the shell's own line editor instead (REL-04).
-/// The command is for prompt `seq` only.
-#[tauri::command]
-pub async fn command_line_run(
-    sessions: State<'_, Sessions>,
-    settings: State<'_, SettingsStore>,
-    session: u64,
-    seq: u32,
-    text: String,
-    expand: Vec<usize>,
-) -> Result<Entered, String> {
-    let abbreviations = settings.abbreviations();
-    let syntax = syntax(
-        sessions.adapter(session),
-        sessions.shell_names(session).as_deref(),
-    );
-    let cwd = sessions.cwd(session);
-    let entered = tauri::async_runtime::spawn_blocking(move || {
-        let text = if abbreviations.is_empty() || expand.is_empty() {
-            text
-        } else {
-            expanded(&text, &expand, &syntax, &abbreviations)
-        };
-        if words::incomplete(&text, &syntax) {
-            return None;
-        }
-        let is_dir = |path: PathBuf| {
-            with_deadline(CD_TIMEOUT, move || path_kind(&path))
-                .is_some_and(|kind| matches!(kind, Some((Kind::Dir, _))))
-        };
-        Some(with_cd(
-            text,
-            &syntax,
-            cwd.as_deref(),
-            &platform::home_dir(),
-            is_dir,
-        ))
-    })
-    .await
-    .map_err(|err| err.to_string())?;
-    let Some(text) = entered else {
-        return Ok(Entered::Newline);
-    };
-    sessions.command_line(session, seq, LineAction::Run { text })?;
-    Ok(Entered::Ran)
 }
 
 /// `text` as the shell is to run it: a lone directory path with a `/` in it, such as `../src/`,
@@ -274,20 +269,6 @@ fn expanded(text: &str, ends: &[usize], syntax: &Syntax, abbreviations: &[Abbrev
     abbreviations::expand_all(text, &ends, syntax, abbreviations)
 }
 
-/// The next command back from ↑ with `query` typed (SCL-41): the newest one before `before`, the
-/// place the last step returned, that contains it. `None` when there are no more.
-#[tauri::command]
-pub async fn command_line_history_step(
-    history: State<'_, History>,
-    query: String,
-    before: Option<u64>,
-) -> Result<Option<Step>, String> {
-    let history = history.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || history.step(&query, before))
-        .await
-        .map_err(|err| err.to_string())
-}
-
 /// A command a history search found (SCL-42): where it ran, home shortened to `~`, when, in
 /// seconds since 1970 (0 when unknown), and the parts that matched, in UTF-16 code units.
 #[derive(Debug, Serialize)]
@@ -305,22 +286,7 @@ pub struct HistorySearch {
     total: usize,
 }
 
-/// The commands that match `query` for interactive history search (SCL-42).
-#[tauri::command]
-pub async fn command_line_history_search(
-    history: State<'_, History>,
-    query: String,
-    limit: usize,
-) -> Result<HistorySearch, String> {
-    let history = history.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        search_history(&history, &query, limit, &platform::home_dir())
-    })
-    .await
-    .map_err(|err| err.to_string())
-}
-
-fn search_history(history: &History, query: &str, limit: usize, home: &Path) -> HistorySearch {
+pub fn search_history(history: &History, query: &str, limit: usize, home: &Path) -> HistorySearch {
     let (found, total) = history.search(query, limit.min(MAX_SEARCH));
     let items = found
         .into_iter()
@@ -345,18 +311,6 @@ fn search_history(history: &History, query: &str, limit: usize, home: &Path) -> 
     HistorySearch { items, total }
 }
 
-/// Removes `cmd` from the history (SCL-44).
-#[tauri::command]
-pub fn command_line_history_delete(history: State<'_, History>, cmd: String) {
-    history.delete(&cmd);
-}
-
-/// Removes every command from the history (SCL-44).
-#[tauri::command]
-pub fn command_line_history_clear(history: State<'_, History>) {
-    history.clear();
-}
-
 /// A shell's history file offered for importing, home shortened to `~`, and how many commands
 /// it holds.
 #[derive(Debug, Serialize)]
@@ -366,70 +320,34 @@ pub struct HistoryFile {
     count: usize,
 }
 
-/// The shell history files to offer importing on first run (SCL-46). None when the offer was
-/// answered, when another window made it this launch, or when there is nothing to import, which
-/// counts as answered.
-#[tauri::command]
-pub async fn history_import_offer(
-    state: State<'_, StateStore>,
-) -> Result<Vec<HistoryFile>, String> {
-    if !state.take_import_offer() {
-        return Ok(Vec::new());
-    }
-    let files = tauri::async_runtime::spawn_blocking(shell_histories)
-        .await
-        .map_err(|err| err.to_string())?;
-    if files.is_empty() {
-        state.mark_import_offered().map_err(|err| err.to_string())?;
-    }
+/// The history files of the user's shells.
+fn shell_histories() -> Vec<ShellHistory> {
+    shell::histories(&platform::home_dir())
+}
+
+/// The shells' history files to offer importing (SCL-46).
+pub fn shell_history_files() -> Vec<HistoryFile> {
     let home = platform::home_dir();
-    Ok(files
+    shell_histories()
         .iter()
         .map(|file| HistoryFile {
             shell: file.shell,
             path: shorten_home(&file.path, &home),
             count: file.commands.len(),
         })
-        .collect())
+        .collect()
 }
 
-/// Imports the commands of the shell history files, and answers the offer. Returns how many
-/// commands the files held.
-#[tauri::command]
-pub async fn history_import(
-    history: State<'_, History>,
-    state: State<'_, StateStore>,
-) -> Result<usize, String> {
-    let files = tauri::async_runtime::spawn_blocking(shell_histories)
-        .await
-        .map_err(|err| err.to_string())?;
-    let commands: Vec<(String, u64)> = files.into_iter().flat_map(|file| file.commands).collect();
+/// Imports the commands of the shells' history files into `history` (SCL-46). Returns how many
+/// commands the files held, and whether they are saved.
+pub fn import_shell_histories(history: &History) -> (usize, bool) {
+    let commands: Vec<(String, u64)> = shell_histories()
+        .into_iter()
+        .flat_map(|file| file.commands)
+        .collect();
     let count = commands.len();
     history.import(commands);
-    // The offer is answered once the commands are saved: should the app end first, it is made
-    // again, and importing twice keeps each command once.
-    let history = history.inner().clone();
-    let saved = tauri::async_runtime::spawn_blocking(move || history.flush(IMPORT_SAVE_TIMEOUT))
-        .await
-        .unwrap_or(false);
-    if saved {
-        state.mark_import_offered().map_err(|err| err.to_string())?;
-    }
-    Ok(count)
-}
-
-/// Answers the offer to import without importing.
-#[tauri::command]
-pub fn history_import_declined(state: State<'_, StateStore>) -> Result<(), String> {
-    state.mark_import_offered().map_err(|err| err.to_string())
-}
-
-/// The user's zsh and bash history files, as the app's environment says where zsh keeps its own.
-fn shell_histories() -> Vec<ShellHistory> {
-    let zdotdir = std::env::var_os("ZDOTDIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from);
-    shell::histories(&platform::home_dir(), zdotdir.as_deref())
+    (count, history.flush(IMPORT_SAVE_TIMEOUT))
 }
 
 /// For each byte of `line`, and its end, how many UTF-16 code units come before it. The bytes
@@ -448,7 +366,7 @@ pub fn utf16_offsets(line: &str) -> Vec<usize> {
 
 /// The byte of `line` at UTF-16 offset `units`, given its `utf16_offsets`: the start of the
 /// character there, or of the next one inside a character, or the end of the line.
-fn byte_offset(line: &str, utf16: &[usize], units: usize) -> usize {
+pub fn byte_offset(line: &str, utf16: &[usize], units: usize) -> usize {
     (0..=line.len())
         .find(|&at| line.is_char_boundary(at) && utf16[at] >= units)
         .unwrap_or(line.len())
@@ -458,16 +376,6 @@ fn byte_offset(line: &str, utf16: &[usize], units: usize) -> usize {
 /// character starts, or the end of the line. `None` inside a character or past the end.
 fn exact_byte(line: &str, utf16: &[usize], units: usize) -> Option<usize> {
     (0..=line.len()).find(|&at| line.is_char_boundary(at) && utf16[at] == units)
-}
-
-/// How a session's shell reads a line: as its adapter does, with the options it reported. A
-/// shell without integration has no smart command line; bash's syntax stands in.
-fn syntax(adapter: Option<Adapter>, names: Option<&ShellNames>) -> Syntax {
-    let mut syntax = Syntax::of(adapter.unwrap_or(Adapter::Bash));
-    if let Some(names) = names {
-        syntax.comments = names.comments;
-    }
-    syntax
 }
 
 /// How the session's shell reads a line, where it runs, and what it would run.
@@ -525,7 +433,7 @@ fn pick(mut candidates: Vec<Entry>, cwd: Option<&Path>, home: &Path) -> String {
     let valid = platform::fs::with_deadline(PATHS_TIMEOUT, move || {
         checks
             .iter()
-            .position(|paths| paths.iter().all(|path| path.exists()))
+            .position(|paths| paths.iter().all(|path| platform::fs::exists(path)))
     });
     let best = valid.flatten().unwrap_or(0);
     candidates.swap_remove(best).cmd
@@ -613,7 +521,7 @@ mod tests {
         let dir = temp_dir("cd");
         fs::create_dir_all(dir.join("src/app")).unwrap();
         fs::write(dir.join("src/run.sh"), b"").unwrap();
-        let syntax = Syntax::of(Adapter::Zsh);
+        let syntax = shell::testing::zsh();
         let home = dir.join("src");
         let run = |text: &str| {
             with_cd(text.to_owned(), &syntax, Some(&dir), &home, |path| {

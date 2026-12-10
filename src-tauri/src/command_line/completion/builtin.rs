@@ -1,6 +1,9 @@
 //! Twominal's own completion definitions (SCL-33, A-03): what the arguments of common commands
-//! are, git's subcommands, and the options of shell builtins, whose manual page is one page for
-//! all of them. Everything else comes from the files, the shell and the manual pages.
+//! are, and git's subcommands. The shell's own builtins, whose manual page is one page for all of
+//! them, are its adapter's to describe (`Dialect::builtins`). Everything else comes from the
+//! files, the shell and the manual pages.
+
+use crate::session::shell::words::{Dialect, Takes};
 
 /// What a command's arguments are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,11 +23,19 @@ pub enum Args {
     Git,
 }
 
-pub fn arguments(command: &str) -> Args {
+/// What the arguments of `command` are, as the shell's `dialect` reads it.
+pub fn arguments(command: &str, dialect: &Dialect) -> Args {
+    if let Some(builtin) = dialect.builtin(command) {
+        return match builtin.takes {
+            Takes::Directories => Args::Directories,
+            Takes::Commands => Args::Commands,
+            Takes::Variables => Args::Variables,
+            Takes::Other => Args::Files,
+        };
+    }
     match command {
-        "cd" | "pushd" | "rmdir" => Args::Directories,
-        "man" | "which" | "type" | "whence" | "where" | "whatis" => Args::Commands,
-        "export" | "unset" | "readonly" => Args::Variables,
+        "rmdir" => Args::Directories,
+        "man" | "which" | "whatis" => Args::Commands,
         "ssh" | "sftp" | "mosh" | "ssh-copy-id" | "autossh" => Args::Hosts,
         "scp" | "rsync" => Args::RemoteFiles,
         "make" | "gmake" => Args::Targets,
@@ -33,16 +44,20 @@ pub fn arguments(command: &str) -> Args {
     }
 }
 
-/// Commands that run the command after them, with the letters of their options that take the
-/// next word as a value. Assignments such as `FOO=1` may come before that command too.
-pub fn precommand(command: &str) -> Option<&'static str> {
+/// Commands that run the command after them, the shell's own as its `dialect` lists them, with
+/// the letters of their options that take the next word as a value. Assignments such as `FOO=1`
+/// may come before that command too.
+pub fn precommand(command: &str, dialect: &Dialect) -> Option<&'static str> {
+    if dialect.precommands.contains(&command) {
+        return Some("");
+    }
     Some(match command {
         "sudo" => "CDghpRrTtUu",
         "env" => "CPSu",
         "nice" => "n",
         "xargs" => "EILJnPRSs",
         "caffeinate" => "tw",
-        "nohup" | "time" | "command" | "builtin" | "exec" | "noglob" | "nocorrect" => "",
+        "nohup" | "time" => "",
         _ => return None,
     })
 }
@@ -69,38 +84,13 @@ pub fn takes_value(command: &str, option: &str) -> bool {
 /// Built-in option definitions: each option's spellings and what it does.
 pub type Options = &'static [(&'static [&'static str], &'static str)];
 
-/// Options of builtins that zsh and bash share. Their manual page is the one page for all
-/// builtins, which documents none of them.
-pub fn options(command: &str) -> Option<Options> {
-    Some(match command {
-        "cd" | "pushd" => &[
-            (&["-L"], "Follow symbolic links (the default)"),
-            (
-                &["-P"],
-                "Use the physical directory, resolving symbolic links",
-            ),
-        ],
-        "echo" => &[
-            (&["-n"], "Do not print the trailing newline"),
-            (&["-e"], "Interpret backslash escapes"),
-            (&["-E"], "Do not interpret backslash escapes"),
-        ],
-        "export" => &[(&["-p"], "List exported variables")],
-        "unset" => &[(&["-f"], "Unset functions"), (&["-v"], "Unset variables")],
-        "type" => &[
-            (&["-a"], "List every place the name is found"),
-            (&["-p"], "Print the file that would run"),
-        ],
-        "kill" => &[
-            (&["-l"], "List signal names"),
-            (&["-s"], "Send the named signal"),
-        ],
-        "jobs" => &[
-            (&["-l"], "List process IDs too"),
-            (&["-p"], "List process group IDs only"),
-        ],
-        _ => return None,
-    })
+/// The options of the shell's builtin `command`, as its `dialect` describes them. Their manual
+/// page is the one page for all builtins, which documents none of them.
+pub fn options(command: &str, dialect: &Dialect) -> Option<Options> {
+    dialect
+        .builtin(command)
+        .map(|builtin| builtin.options)
+        .filter(|options| !options.is_empty())
 }
 
 /// git's commands, as `git help` describes them.
@@ -345,8 +335,10 @@ mod tests {
         assert!(takes_value("ssh", "-i") && takes_value("make", "-C"));
         assert!(!takes_value("ssh", "-v") && !takes_value("ssh", "-iid"));
         assert!(!takes_value("cat", "-i") && !takes_value("ssh", "i"));
-        assert_eq!(precommand("sudo"), Some("CDghpRrTtUu"));
-        assert_eq!(precommand("git"), None);
+        let dialect = crate::session::shell::FALLBACK.dialect();
+        assert_eq!(precommand("sudo", dialect), Some("CDghpRrTtUu"));
+        assert_eq!(precommand("exec", dialect), Some(""));
+        assert_eq!(precommand("git", dialect), None);
         assert!(GIT_SUBCOMMANDS.windows(2).all(|w| w[0].0 < w[1].0));
     }
 }

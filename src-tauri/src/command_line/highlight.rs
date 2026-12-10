@@ -11,19 +11,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::State;
 
 use super::completion::Commands;
-use super::history::resolve;
-use super::utf16_offsets;
-use crate::platform::{
-    self,
-    fs::{path_kind, with_deadline, Kind},
-};
-use crate::session::Sessions;
-use crate::settings::{Abbreviation, SettingsStore};
-use crate::shell::names::ShellNames;
-use crate::shell::words::{lex, Role, Syntax, TokenKind, Word};
+use super::{utf16_offsets, ShellContext};
+use crate::platform::fs::{exists, path_kind, with_deadline, Kind};
+use crate::platform::paths::resolve;
+use crate::session::shell::names::ShellNames;
+use crate::session::shell::words::{lex, Role, Syntax, TokenKind, Word};
+use crate::settings::Abbreviation;
 
 /// How long the file system may take to settle a line's commands and paths (SCL-09), keeping
 /// highlighting within 20 ms of the keystroke (PERF-03).
@@ -75,36 +70,23 @@ pub struct Context<'a> {
     pub abbreviations: &'a [Abbreviation],
 }
 
-/// The highlighting of `text` typed at the session's prompt.
-#[tauri::command]
-pub async fn command_line_highlight(
-    sessions: State<'_, Sessions>,
-    commands: State<'_, Commands>,
-    settings: State<'_, SettingsStore>,
-    session: u64,
-    text: String,
-) -> Result<Highlight, String> {
-    let names = sessions.shell_names(session);
-    let syntax = super::syntax(sessions.adapter(session), names.as_deref());
-    let path_env = sessions.shell_path(session);
-    let cwd = sessions.cwd(session);
-    let commands = commands.inner().clone();
-    let abbreviations = settings.abbreviations();
-    tauri::async_runtime::spawn_blocking(move || {
-        let home = platform::home_dir();
-        let context = Context {
-            names: names.as_deref(),
-            path_env: path_env.as_deref(),
-            commands: &commands,
-            cwd: cwd.as_deref(),
-            home: &home,
-            timeout: LOOKUP_TIMEOUT,
-            abbreviations: &abbreviations,
-        };
-        highlight(&text, &syntax, &context)
-    })
-    .await
-    .map_err(|err| err.to_string())
+/// The highlighting of `text` typed at the prompt of the shell `context` describes.
+pub fn highlight_line(
+    text: &str,
+    context: &ShellContext,
+    commands: &Commands,
+    abbreviations: &[Abbreviation],
+) -> Highlight {
+    let shell = Context {
+        names: context.names.as_deref(),
+        path_env: context.path_env.as_deref(),
+        commands,
+        cwd: context.cwd.as_deref(),
+        home: &context.home,
+        timeout: LOOKUP_TIMEOUT,
+        abbreviations,
+    };
+    highlight(text, &context.syntax, &shell)
 }
 
 /// The highlighting of `line`, read as `syntax`.
@@ -117,7 +99,7 @@ pub fn highlight(line: &str, syntax: &Syntax, context: &Context) -> Highlight {
     for token in &tokens {
         styles[token.start..token.end].fill(Some(style_of(token.kind)));
     }
-    let judged = judge(line, &lexed.words, context);
+    let judged = judge(line, &lexed.words, syntax, context);
     for &(index, style) in &judged.commands {
         let word = &lexed.words[index];
         styles[word.start..word.end].fill(Some(style));
@@ -192,7 +174,7 @@ enum Lookup {
 /// Settles what the words are: each command found or not, each argument an existing path or
 /// not. What the shell reported settles a command at once; the rest goes to the file system
 /// together, under one time limit.
-fn judge(line: &str, words: &[Word], context: &Context) -> Judged {
+fn judge(line: &str, words: &[Word], syntax: &Syntax, context: &Context) -> Judged {
     let mut judged = Judged {
         commands: Vec::new(),
         paths: Vec::new(),
@@ -283,7 +265,7 @@ fn judge(line: &str, words: &[Word], context: &Context) -> Judged {
                             path_env.as_ref().map(|_| false)
                         }
                     }
-                    Lookup::Path(path) => Some(path.try_exists().unwrap_or(false)),
+                    Lookup::Path(path) => Some(exists(&path)),
                 };
                 (index, found)
             })
@@ -293,7 +275,7 @@ fn judge(line: &str, words: &[Word], context: &Context) -> Judged {
         let word = &words[index];
         match (word.role, found) {
             (Role::Command, Some(true)) => judged.commands.push((index, Style::Command)),
-            (Role::Command, Some(false)) if may_be_unknown(line, word, context) => {
+            (Role::Command, Some(false)) if may_be_unknown(line, word, syntax, context) => {
                 judged.commands.push((index, Style::Unknown));
             }
             (Role::Argument | Role::Redirect, Some(true)) => judged.paths.push(index),
@@ -314,12 +296,12 @@ fn suffix_alias(names: &ShellNames, name: &str) -> bool {
 }
 
 /// Whether a command word that wasn't found may be shown as unknown. Not when the shell hasn't
-/// said all it would run, nor for words it reads specially: a job (`%1`), a history
-/// substitution (`^old^new`), or a name starting with `_`, as completion's functions do, which
-/// the shell leaves out of its list.
-fn may_be_unknown(line: &str, word: &Word, context: &Context) -> bool {
+/// said all it would run, nor for words its dialect reads specially, such as a job (`%1`), nor
+/// for a name starting with `_`, as completion's functions do, which the shell leaves out of its
+/// list.
+fn may_be_unknown(line: &str, word: &Word, syntax: &Syntax, context: &Context) -> bool {
     let raw = &line[word.start..word.end];
-    if raw.starts_with(['%', '^', '_']) {
+    if raw.starts_with(syntax.dialect.special_starts) || raw.starts_with('_') {
         return false;
     }
     word.text.contains('/')
@@ -329,7 +311,7 @@ fn may_be_unknown(line: &str, word: &Word, context: &Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::Adapter;
+    use crate::session::shell;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -388,7 +370,7 @@ mod tests {
         fn highlight(&self, line: &str) -> Highlight {
             let syntax = Syntax {
                 comments: true,
-                ..Syntax::of(Adapter::Zsh)
+                ..shell::testing::zsh()
             };
             highlight(line, &syntax, &self.context())
         }
@@ -467,7 +449,7 @@ mod tests {
             names: None,
             ..fixture.context()
         };
-        let lone = highlight("gti", &Syntax::of(Adapter::Zsh), &context);
+        let lone = highlight("gti", &shell::testing::zsh(), &context);
         assert!(lone.spans.is_empty());
         let truncated = ShellNames {
             truncated: true,
@@ -477,10 +459,10 @@ mod tests {
             names: Some(&truncated),
             ..fixture.context()
         };
-        assert!(highlight("gti", &Syntax::of(Adapter::Zsh), &context)
+        assert!(highlight("gti", &shell::testing::zsh(), &context)
             .spans
             .is_empty());
-        let found = highlight("git", &Syntax::of(Adapter::Zsh), &context);
+        let found = highlight("git", &shell::testing::zsh(), &context);
         assert_eq!(found.spans, [(0, 3, Style::Command)]);
     }
 
@@ -497,7 +479,7 @@ mod tests {
             ..fixture.context()
         };
         let style_of = |line: &str, start: usize| {
-            highlight(line, &Syntax::of(Adapter::Zsh), &context)
+            highlight(line, &shell::testing::zsh(), &context)
                 .spans
                 .into_iter()
                 .find(|&(from, _, _)| from == start)

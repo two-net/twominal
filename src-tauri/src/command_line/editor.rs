@@ -5,11 +5,11 @@
 //! the shell's prompt, with `VISUAL` or `EDITOR` as the shell reported it rather than from
 //! Twominal's own environment.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::platform;
 
 /// The program and arguments that edit `file`: `$VISUAL`, else `$EDITOR`, else `vim`.
 ///
@@ -46,7 +46,7 @@ pub fn editor_line(editor: Option<&str>, file: &Path) -> String {
     );
     std::iter::once(program)
         .chain(args)
-        .map(|word| crate::shell::quote(&word))
+        .map(|word| crate::session::shell::words::quote(&word))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -60,27 +60,17 @@ impl EditBuffer {
     /// Saves `text` to a new file only the user can read, named for `shell` so editors
     /// highlight it as that shell's code.
     pub fn create(text: &str, shell: Option<&str>) -> io::Result<Self> {
-        Self::create_in(&std::env::temp_dir(), text, shell)
+        Self::create_in(&platform::paths::temp_dir(), text, shell)
     }
 
     fn create_in(temp: &Path, text: &str, shell: Option<&str>) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = crate::platform::fs::private_temp_dir(temp)?;
-        let extension = match shell {
-            Some("zsh") => "zsh",
-            Some("bash") => "bash",
-            _ => "sh",
-        };
+        let dir = platform::fs::private_temp_dir(temp)?;
+        let extension = shell.unwrap_or("sh");
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("command-{n}.{extension}"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
         // Editors expect text files to end with a newline.
-        file.write_all(text.as_bytes())?;
-        file.write_all(b"\n")?;
+        platform::fs::create_private(&path, format!("{text}\n").as_bytes())?;
         Ok(Self { path })
     }
 
@@ -90,7 +80,7 @@ impl EditBuffer {
 
     /// The text as the editor left it, without the final newline, and removes the file.
     pub fn finish(self) -> io::Result<String> {
-        let text = fs::read_to_string(&self.path)?;
+        let text = platform::fs::read_to_string(&self.path)?;
         let text = text
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
@@ -101,13 +91,14 @@ impl EditBuffer {
 
 impl Drop for EditBuffer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        platform::fs::remove_file(&self.path);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -191,7 +182,7 @@ mod tests {
         assert_eq!(buffer.finish().unwrap(), "ls -l");
         assert!(!path.exists());
 
-        let other = EditBuffer::create_in(&temp, "", Some("fish")).unwrap();
+        let other = EditBuffer::create_in(&temp, "", None).unwrap();
         assert_eq!(other.path().extension().unwrap(), "sh");
         assert_ne!(other.path(), path);
     }

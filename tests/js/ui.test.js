@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createActionRouter, tabIndexFor } from "../../src/js/actions.js";
+import { runCells } from "../../src/js/cells.js";
 import { pasteQuestion, runningMessage, sheetGroups, shellOptions } from "../../src/js/dialogs.js";
 import { fieldKeyAction, statusText } from "../../src/js/find-bar.js";
 import { clampFontSize, FONT_SIZE, zoomedFontSize } from "../../src/js/fonts.js";
@@ -15,7 +16,6 @@ import {
   glide,
   nextFocus,
   rowText,
-  runCells,
   spanRects,
 } from "../../src/js/terminal-view.js";
 

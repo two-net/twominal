@@ -16,7 +16,7 @@ import {
   screenRow,
   wordAt,
 } from "../../src/js/screen-reader.js";
-import { FLAG } from "../../src/js/terminal-view.js";
+import { FLAG } from "../../src/js/cells.js";
 
 const run = (col, text, flags = 0) => [col, text, -1, -2, flags];
 const texts = (lines) => lines.map((line) => line.text);

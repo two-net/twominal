@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use crate::settings::Abbreviation;
-use crate::shell::words::{ends_word, lex, Role, Syntax};
+use crate::session::shell::words::{ends_word, lex, Role, Syntax};
 
 /// The abbreviation to expand in `line` where a word ends at byte `end`: the word's range and
 /// its expansion. Nothing may follow the word but a blank or an operator, so the cursor inside
@@ -65,7 +65,7 @@ pub fn expand_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::Adapter;
+    use crate::session::shell;
 
     fn abbreviations() -> Vec<Abbreviation> {
         let abbreviation = |name: &str, expansion: &str, anywhere| Abbreviation {
@@ -90,8 +90,7 @@ mod tests {
 
     #[test]
     fn expands_where_a_command_goes() {
-        for adapter in [Adapter::Zsh, Adapter::Bash] {
-            let syntax = Syntax::of(adapter);
+        for (shell, syntax) in shell::testing::both() {
             for (marked, expected) in [
                 // AT-09: Space after it.
                 ("gco¦ ", "git checkout "),
@@ -110,7 +109,7 @@ mod tests {
                 assert_eq!(
                     expanded(marked, &syntax),
                     expected,
-                    "{marked:?} in {adapter:?}"
+                    "{marked:?} in {shell}"
                 );
             }
         }
@@ -118,8 +117,7 @@ mod tests {
 
     #[test]
     fn leaves_other_words_alone() {
-        for adapter in [Adapter::Zsh, Adapter::Bash] {
-            let syntax = Syntax::of(adapter);
+        for (shell, syntax) in shell::testing::both() {
             for marked in [
                 "echo gco¦ ",
                 "sudo gco¦ ",
@@ -138,14 +136,14 @@ mod tests {
                 "if¦ ",
             ] {
                 let line = marked.replacen('¦', "", 1);
-                assert_eq!(expanded(marked, &syntax), line, "{marked:?} in {adapter:?}");
+                assert_eq!(expanded(marked, &syntax), line, "{marked:?} in {shell}");
             }
         }
     }
 
     #[test]
     fn some_expand_anywhere() {
-        let syntax = Syntax::of(Adapter::Zsh);
+        let syntax = shell::testing::zsh();
         assert_eq!(expanded("cat log L¦ ", &syntax), "cat log | less ");
         assert_eq!(expanded("L¦ ", &syntax), "| less ");
         assert_eq!(
@@ -157,7 +155,7 @@ mod tests {
 
     #[test]
     fn expands_several_ends_from_the_last() {
-        let syntax = Syntax::of(Adapter::Bash);
+        let syntax = shell::testing::bash();
         let line = "gco main; gco";
         assert_eq!(
             expand_all(line, &[13, 3, 13, 5], &syntax, &abbreviations()),

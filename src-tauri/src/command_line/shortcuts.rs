@@ -6,22 +6,17 @@
 //! the rest comes back for the page to show under the line.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::State;
 
 use super::completion::{command_at, word_at, CommandAt, Commands, ManPages};
-use super::history::resolve;
-use super::{byte_offset, syntax, utf16_offsets};
-use crate::platform;
-use crate::platform::fs::{list_dir, with_deadline, Entry};
-use crate::platform::paths::shorten_home;
-use crate::session::{Program, Sessions};
-use crate::settings::{Abbreviation, SettingsStore};
-use crate::shell::names::ShellNames;
-use crate::shell::{self, words::Syntax};
+use super::{byte_offset, utf16_offsets, ShellContext};
+use crate::platform::fs::{canonical, is_dir, list_dir, with_deadline, Entry};
+use crate::platform::paths::{resolve, shorten_home};
+use crate::session::shell::names::ShellNames;
+use crate::session::shell::words::{self, Syntax};
+use crate::settings::Abbreviation;
 
 /// How long each step of finding and reading a manual page may take.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -29,29 +24,6 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(1);
 const DIRECTORY_TIMEOUT: Duration = Duration::from_millis(500);
 /// The most entries ⌥L lists.
 const MAX_LISTED: usize = 2_000;
-
-/// ⌥E: edits `text`, the command line, in the editor the shell's `VISUAL` or `EDITOR` names, run
-/// at its prompt (SCL-63). Once the editor exits, returns the text as it left it, for the page to
-/// put in the line's place without running it. `None` when the shell's prompt went first.
-#[tauri::command]
-pub async fn command_line_edit(
-    sessions: State<'_, Sessions>,
-    session: u64,
-    text: String,
-) -> Result<Option<String>, String> {
-    let (done, edited) = mpsc::channel();
-    sessions
-        .program(session, Program::Edit { text, done })
-        .await?;
-    let edited = tauri::async_runtime::spawn_blocking(move || edited.recv())
-        .await
-        .map_err(|err| err.to_string())?;
-    match edited {
-        Ok(Ok(text)) => Ok(Some(text)),
-        Ok(Err(err)) => Err(format!("The edited command could not be read: {err}")),
-        Err(_) => Ok(None),
-    }
-}
 
 /// What ⌥H did.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -65,79 +37,12 @@ pub enum Manual {
     NoCommand,
 }
 
-/// ⌥H or F1: shows the manual page of the command at `cursor` (UTF-16 code units) in `text` with
-/// `man`, run at the shell's prompt, after which the line is as it was (SCL-64).
-#[tauri::command]
-pub async fn command_line_manual(
-    sessions: State<'_, Sessions>,
-    man_pages: State<'_, ManPages>,
-    session: u64,
-    text: String,
-    cursor: usize,
-) -> Result<Manual, String> {
-    let Some(found) = command_at_cursor(&sessions, session, &text, cursor) else {
-        return Ok(Manual::NoCommand);
-    };
-    let path_env = sessions.shell_path(session);
-    let (man_pages, page) = (man_pages.inner().clone(), found.page.clone());
-    let exists = tauri::async_runtime::spawn_blocking(move || {
-        man_pages
-            .page(&page, path_env.as_deref(), true, PAGE_TIMEOUT)
-            .is_some()
-    })
-    .await
-    .map_err(|err| err.to_string())?;
-    if !exists {
-        return Ok(Manual::NotFound { name: found.name });
-    }
-    let command = format!("man {}", shell::quote(&found.page));
-    sessions.program(session, Program::Run(command)).await?;
-    Ok(Manual::Opened { name: found.name })
-}
-
 /// The command ⌥W describes, and what it is.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Description {
     pub name: String,
     /// `None` when nothing says.
     pub description: Option<String>,
-}
-
-/// ⌥W: what the command at `cursor` (UTF-16 code units) in `text` is, in a line, as the
-/// completion menu describes it (SCL-64). `None` when the cursor is in no command.
-#[tauri::command]
-pub async fn command_line_describe(
-    sessions: State<'_, Sessions>,
-    man_pages: State<'_, ManPages>,
-    commands: State<'_, Commands>,
-    settings: State<'_, SettingsStore>,
-    session: u64,
-    text: String,
-    cursor: usize,
-) -> Result<Option<Description>, String> {
-    let Some(found) = command_at_cursor(&sessions, session, &text, cursor) else {
-        return Ok(None);
-    };
-    let names = sessions.shell_names(session);
-    let path_env = sessions.shell_path(session);
-    let abbreviations = settings.abbreviations();
-    let (man_pages, commands) = (man_pages.inner().clone(), commands.inner().clone());
-    tauri::async_runtime::spawn_blocking(move || {
-        let path_env = path_env.as_deref();
-        let summary = |page: &str| {
-            man_pages
-                .page(page, path_env, true, PAGE_TIMEOUT)
-                .and_then(|page| page.summary.clone())
-        };
-        let program = |name: &str| path_env.is_some_and(|path| commands.find(path, name));
-        let description = describe(&found, names.as_deref(), &abbreviations, summary, program);
-        Some(Description {
-            name: found.name,
-            description,
-        })
-    })
-    .await
-    .map_err(|err| err.to_string())
 }
 
 /// What `found` is, as the completion menu says: the user's abbreviation (SCL-52), the shell's
@@ -176,23 +81,89 @@ fn describe(
     summary(&found.page).or_else(|| (own_page && program(name)).then(|| "Command".into()))
 }
 
-/// The command at `cursor`, in UTF-16 code units, in `text` typed at the session's prompt.
-fn command_at_cursor(
-    sessions: &Sessions,
-    session: u64,
-    text: &str,
-    cursor: usize,
-) -> Option<CommandAt> {
-    let syntax = session_syntax(sessions, session);
+/// The command at `cursor`, in UTF-16 code units, in `text`.
+fn command_at_cursor(text: &str, cursor: usize, syntax: &Syntax) -> Option<CommandAt> {
     let utf16 = utf16_offsets(text);
-    command_at(text, byte_offset(text, &utf16, cursor), &syntax)
+    command_at(text, byte_offset(text, &utf16, cursor), syntax)
 }
 
-fn session_syntax(sessions: &Sessions, session: u64) -> Syntax {
-    syntax(
-        sessions.adapter(session),
-        sessions.shell_names(session).as_deref(),
-    )
+/// ⌥H or F1 on the command at `cursor` in `text` (SCL-64): what to tell the page, and the `man`
+/// command to run at the shell's prompt, if the command has a page.
+pub fn manual(
+    text: &str,
+    cursor: usize,
+    context: &ShellContext,
+    man_pages: &ManPages,
+) -> (Manual, Option<String>) {
+    let Some(found) = command_at_cursor(text, cursor, &context.syntax) else {
+        return (Manual::NoCommand, None);
+    };
+    let path_env = context.path_env.as_deref();
+    if man_pages.page(&found.page, path_env, true, PAGE_TIMEOUT).is_none() {
+        return (Manual::NotFound { name: found.name }, None);
+    }
+    let command = format!("man {}", words::quote(&found.page));
+    (Manual::Opened { name: found.name }, Some(command))
+}
+
+/// ⌥W: what the command at `cursor` in `text` is, in a line, as the completion menu describes
+/// it (SCL-64). `None` when the cursor is in no command.
+pub fn description(
+    text: &str,
+    cursor: usize,
+    context: &ShellContext,
+    man_pages: &ManPages,
+    commands: &Commands,
+    abbreviations: &[Abbreviation],
+) -> Option<Description> {
+    let found = command_at_cursor(text, cursor, &context.syntax)?;
+    let path_env = context.path_env.as_deref();
+    let summary = |page: &str| {
+        man_pages
+            .page(page, path_env, true, PAGE_TIMEOUT)
+            .and_then(|page| page.summary.clone())
+    };
+    let program = |name: &str| path_env.is_some_and(|path| commands.find(path, name));
+    let names = context.names.as_deref();
+    let description = describe(&found, names, abbreviations, summary, program);
+    Some(Description {
+        name: found.name,
+        description,
+    })
+}
+
+/// ⌥L: what the directory at `cursor` in `text` holds, or the shell's own directory's, for the
+/// page to show under the line (SCL-65).
+pub fn listing(text: &str, cursor: usize, context: &ShellContext) -> Result<DirectoryListing, String> {
+    let cwd = context
+        .cwd
+        .clone()
+        .ok_or("The shell’s directory isn’t known.")?;
+    let utf16 = utf16_offsets(text);
+    let word = word_at(text, byte_offset(text, &utf16, cursor), &context.syntax)
+        .filter(|word| !word.expands)
+        .map(|word| word.text);
+    let home = &context.home;
+    let dir = with_deadline(DIRECTORY_TIMEOUT, {
+        let (cwd, home) = (cwd.clone(), home.clone());
+        move || {
+            let dir = directory_to_list(word.as_deref(), &cwd, &home, is_dir);
+            canonical(&dir).unwrap_or(dir)
+        }
+    })
+    .unwrap_or(cwd);
+    let listing = list_dir(dir.clone(), MAX_LISTED, DIRECTORY_TIMEOUT)
+        .map_err(|err| format!("{}: {err}", shorten_home(&dir, home)))?;
+    Ok(DirectoryListing {
+        dir: shorten_home(&dir, home),
+        entries: listing.entries,
+        truncated: listing.truncated,
+    })
+}
+
+/// The command that goes to `dir`, for ⌥← and ⌥→ on an empty line (SCL-66).
+pub fn cd_command(dir: &Path, home: &Path) -> String {
+    format!("cd {}", cd_target(dir, home))
 }
 
 /// A directory ⌥L lists: its name, short for the page to show, and what it holds.
@@ -203,45 +174,6 @@ pub struct DirectoryListing {
     pub entries: Vec<Entry>,
     /// It holds more than these.
     pub truncated: bool,
-}
-
-/// ⌥L: what the directory at `cursor` (UTF-16 code units) in `text` holds, or the shell's own
-/// directory's, for the page to show under the line, which stays as it is (SCL-65).
-#[tauri::command]
-pub async fn command_line_list(
-    sessions: State<'_, Sessions>,
-    session: u64,
-    text: String,
-    cursor: usize,
-) -> Result<DirectoryListing, String> {
-    let cwd = sessions
-        .cwd(session)
-        .ok_or("The shell’s directory isn’t known.")?;
-    let syntax = session_syntax(&sessions, session);
-    let utf16 = utf16_offsets(&text);
-    let word = word_at(&text, byte_offset(&text, &utf16, cursor), &syntax)
-        .filter(|word| !word.expands)
-        .map(|word| word.text);
-    tauri::async_runtime::spawn_blocking(move || {
-        let home = platform::home_dir();
-        let dir = with_deadline(DIRECTORY_TIMEOUT, {
-            let (cwd, home) = (cwd.clone(), home.clone());
-            move || {
-                let dir = directory_to_list(word.as_deref(), &cwd, &home, Path::is_dir);
-                dir.canonicalize().unwrap_or(dir)
-            }
-        })
-        .unwrap_or(cwd);
-        let listing = list_dir(dir.clone(), MAX_LISTED, DIRECTORY_TIMEOUT)
-            .map_err(|err| format!("{}: {err}", shorten_home(&dir, &home)))?;
-        Ok(DirectoryListing {
-            dir: shorten_home(&dir, &home),
-            entries: listing.entries,
-            truncated: listing.truncated,
-        })
-    })
-    .await
-    .map_err(|err| err.to_string())?
 }
 
 /// The directory ⌥L lists for `word`, the one at the cursor, as fish chooses it: the directory
@@ -266,19 +198,6 @@ fn directory_to_list(
     cwd.to_owned()
 }
 
-/// ⌥← (`back`) or ⌥→ on an empty line: the command that goes to the directory before or after
-/// the one the prompt is in, among those it was in, for the page to show and run; `None` when
-/// there is none (SCL-66).
-#[tauri::command]
-pub async fn command_line_directory(
-    sessions: State<'_, Sessions>,
-    session: u64,
-    back: bool,
-) -> Result<Option<String>, String> {
-    let dir = sessions.directory_step(session, back).await?;
-    Ok(dir.map(|dir| format!("cd {}", cd_target(&dir, &platform::home_dir()))))
-}
-
 /// `dir` as `cd` is to be given it: from `~` when it is in `home`, and quoted where it must be.
 fn cd_target(dir: &Path, home: &Path) -> String {
     match dir.strip_prefix(home) {
@@ -286,10 +205,10 @@ fn cd_target(dir: &Path, home: &Path) -> String {
             if rest.as_os_str().is_empty() {
                 "~".into()
             } else {
-                format!("~/{}", shell::quote(&rest.to_string_lossy()))
+                format!("~/{}", words::quote(&rest.to_string_lossy()))
             }
         }
-        _ => shell::quote(&dir.to_string_lossy()),
+        _ => words::quote(&dir.to_string_lossy()),
     }
 }
 

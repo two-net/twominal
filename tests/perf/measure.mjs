@@ -16,15 +16,27 @@
 // files play no part: zsh starts with empty startup files. With TWOMINAL_PERF the app records
 // what it measures in a log, which this reads. Key presses, completions, scrolling and Find need
 // real input: run the app with TWOMINAL_PERF=<file> and use it, then `--summarize <file>`.
-// Needs only Node's standard library and macOS's own tools.
+// Needs only Node's standard library and macOS's own tools; what launching shares with the
+// screenshot tests is in tests/harness.mjs.
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+import {
+  buildRelease,
+  entries,
+  freshHome,
+  hideApp,
+  launch as launchApp,
+  mark,
+  releaseBinary,
+  sleep,
+  waitFor,
+  watchWindow,
+} from "../harness.mjs";
+
 const SCENARIOS = ["startup", "flood", "idle", "hidden", "memory"];
 
 const args = process.argv.slice(2);
@@ -42,9 +54,11 @@ const flag = (name) => {
 
 // Another build to measure, such as an older one to compare with; it isn't built.
 const given = option("--binary");
-const binary = given ? path.resolve(given) : path.join(root, "src-tauri/target/release/twominal");
+const binary = given ? path.resolve(given) : releaseBinary;
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Launches the app in `home`, recording measurements unless `record` is false. */
+const launch = (home, options) => launchApp(binary, home, options);
+
 const results = [];
 
 /** Records one measurement against its target; `pass` is null when there is no verdict. */
@@ -60,94 +74,6 @@ const percentile = (values, share) => {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * share) - 1))];
 };
-
-/**
- * A home for one launch: settings with the splash on or off and zsh as the shell, the tour and
- * the history import already dealt with, `tabs` tabs in one window, and zsh startup files that
- * are empty but for `zshrc`.
- */
-function freshHome({ splash = false, tabs = 1, zshrc = "" } = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "twominal-perf-"));
-  const config = path.join(home, ".config/twominal");
-  fs.mkdirSync(config, { recursive: true });
-  fs.writeFileSync(
-    path.join(config, "settings.toml"),
-    `[general]\nshow-splash = ${splash}\n\n[shell]\npath = "/bin/zsh"\n`,
-  );
-  const data = path.join(home, "Library/Application Support/com.two.twominal");
-  fs.mkdirSync(data, { recursive: true });
-  const windows = tabs > 1 ? [{ tabs: Array(tabs).fill(home), active: 0 }] : [];
-  fs.writeFileSync(
-    path.join(data, "state.json"),
-    JSON.stringify({ tourVersionSeen: 1, historyImportOffered: true, windows }),
-  );
-  const zdot = path.join(home, "zdot");
-  fs.mkdirSync(zdot);
-  for (const file of [".zshenv", ".zprofile", ".zlogin"]) fs.writeFileSync(path.join(zdot, file), "");
-  fs.writeFileSync(path.join(zdot, ".zshrc"), zshrc);
-  return { home, zdot, log: path.join(home, "perf.jsonl") };
-}
-
-/** Launches the app in `home`, recording measurements unless `record` is false. */
-function launch({ home, zdot, log }, { record = true } = {}) {
-  const env = {
-    ...process.env,
-    HOME: home,
-    XDG_CONFIG_HOME: path.join(home, ".config"),
-    ZDOTDIR: zdot,
-  };
-  delete env.TWOMINAL_PERF;
-  if (record) env.TWOMINAL_PERF = log;
-  const launched = Date.now();
-  const child = spawn(binary, [], { env, stdio: ["ignore", "ignore", "pipe"] });
-  let errors = "";
-  child.stderr.on("data", (data) => (errors += data));
-  const exited = new Promise((resolve) => child.on("exit", resolve));
-  return {
-    child,
-    launched,
-    get errors() {
-      return errors;
-    },
-    async stop() {
-      child.kill("SIGTERM");
-      await Promise.race([exited, sleep(3000)]);
-      if (child.exitCode === null) child.kill("SIGKILL");
-    },
-  };
-}
-
-/** The log's entries so far. */
-function entries(log) {
-  if (!fs.existsSync(log)) return [];
-  return fs
-    .readFileSync(log, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line)];
-      } catch {
-        return [];
-      }
-    });
-}
-
-/** Waits for an entry that `matches`, at most `limit` ms. */
-async function waitFor(log, matches, limit, app) {
-  const until = Date.now() + limit;
-  while (Date.now() < until) {
-    const found = entries(log).find(matches);
-    if (found) return found;
-    if (app?.child.exitCode !== null && app?.child.exitCode !== undefined) {
-      throw new Error(`the app exited: ${app.errors}`);
-    }
-    await sleep(25);
-  }
-  throw new Error(`timed out waiting in ${log}`);
-}
-
-const mark = (name) => (entry) => entry.kind === "mark" && entry.name === name;
 
 /** The WebKit processes started since `launched` (ms since the epoch): the app's own. */
 function webkitProcesses(launched) {
@@ -199,56 +125,6 @@ function footprintMB(pids) {
     }
   }
   return total;
-}
-
-// Watches for a window of the process whose pid `pidFile` will hold to come on screen, and
-// prints when, in ms since the epoch. Run by osascript, so it needs no permission.
-const WINDOW_SHOWN = `
-ObjC.import("CoreGraphics");
-ObjC.import("Foundation");
-function run(argv) {
-  // A process's first question to the window server costs the window server a while, slowing
-  // the launch by some 30 ms: asked now, before the launch, it slows nothing being measured.
-  $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
-  const until = Date.now() + 10000;
-  let pid = 0;
-  while (Date.now() < until) {
-    if (!pid) {
-      const text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
-      pid = text.isNil() ? 0 : Number(text.js);
-      if (!pid) {
-        delay(0.002);
-        continue;
-      }
-    }
-    const windows = ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0));
-    for (let i = 0; i < windows.count; i++) {
-      const window = windows.objectAtIndex(i);
-      const owner = ObjC.unwrap(window.objectForKey("kCGWindowOwnerPID"));
-      const layer = ObjC.unwrap(window.objectForKey("kCGWindowLayer"));
-      if (owner === pid && layer === 0) return String(Date.now());
-    }
-    // Asking the window server without a pause would slow the window it waits for.
-    delay(0.002);
-  }
-  return "";
-}`;
-
-/** Starts watching for the window of the app about to launch; `launched(app)` names it. */
-async function watchWindow() {
-  const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "twominal-window-")), "pid");
-  const shown = new Promise((resolve) => {
-    const watcher = spawn("/usr/bin/osascript", ["-l", "JavaScript", "-e", WINDOW_SHOWN, pidFile]);
-    let out = "";
-    watcher.stdout.on("data", (data) => (out += data));
-    watcher.on("exit", () => resolve(Number(out.trim()) || null));
-  });
-  // osascript takes a moment to start; the window mustn't come before it looks.
-  await sleep(700);
-  return {
-    launched: (app) => fs.writeFileSync(pidFile, String(app.child.pid)),
-    shown,
-  };
 }
 
 async function startup(runs) {
@@ -388,20 +264,6 @@ async function idle() {
   }
 }
 
-/** Hides the app as ⌘H would; whether it could. Needs permission to script System Events. */
-function hideApp(pid) {
-  try {
-    execFileSync(
-      "/usr/bin/osascript",
-      ["-e", `tell application "System Events" to set visible of (first process whose unix id is ${pid}) to false`],
-      { stdio: "ignore", timeout: 10_000 },
-    );
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function hidden() {
   // Output starts once the window is hidden, and goes on for a while.
   const zshrc = `__perf_output() {
@@ -519,7 +381,7 @@ async function main() {
   const build = !flag("--no-build") && !given;
   const chosen = args.length ? args : SCENARIOS;
   for (const name of chosen) if (!SCENARIOS.includes(name)) throw new Error(`no scenario "${name}"`);
-  if (build) execFileSync("cargo", ["tauri", "build", "--no-bundle"], { cwd: root, stdio: "inherit" });
+  if (build) buildRelease();
   if (!fs.existsSync(binary)) throw new Error(`no release build at ${binary}`);
   console.log(`Twominal at ${binary}, on ${os.cpus()[0].model}, macOS ${os.release()}\n`);
   const scenarios = { startup: () => startup(runs), flood, idle, hidden, memory };

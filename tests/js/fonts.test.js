@@ -12,7 +12,8 @@ import {
   needsSyntheticBold,
   parseFeatures,
 } from "../../src/js/fonts.js";
-import { FLAG, rowText, runPieces, splitRunsAt } from "../../src/js/terminal-view.js";
+import { FLAG } from "../../src/js/cells.js";
+import { rowText, runPieces, splitRunsAt } from "../../src/js/terminal-view.js";
 
 const run = (col, text, flags = 0) => [col, text, -1, -2, flags, -1];
 

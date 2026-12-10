@@ -21,11 +21,11 @@ use tauri::{
     WebviewWindowBuilder,
 };
 
-use crate::keymap::{self, Binding};
+use crate::settings::keymap::{self, Binding};
 use crate::platform::keyboard::LayoutMap;
 use crate::session::Sessions;
 use crate::settings::{Appearance, Problems, Settings, SettingsStore, Theme};
-use crate::state::{SavedWindow, StateStore, WindowFrame};
+use crate::app::state::{SavedWindow, StateStore, WindowFrame};
 
 /// The tabs a new window opens with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -508,7 +508,7 @@ pub fn window_init(
     state: State<'_, StateStore>,
 ) -> WindowInit {
     // The first page to ask finishes starting up, the keyboard layout included.
-    crate::finish_setup_once(&app);
+    crate::app::finish_setup_once(&app);
     let settings = store.get();
     WindowInit {
         restore: windows.restore.lock().unwrap().remove(window.label()),

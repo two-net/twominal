@@ -5,31 +5,37 @@
 //! and writes it, and `fields` says what each setting is and takes. The store loads the file at
 //! launch, writes it whenever a setting changes, whether in the Settings window, a menu or a
 //! dialog, and reloads it whenever someone else edits it. Invalid values keep their defaults and
-//! are named in a notice (SET-03). Components hear of every change through `settings-changed`
-//! and the store's listeners.
+//! are named in a notice (SET-03).
 //!
 //! The OS appearance arrives from the platform layer (SI-03, SI-04) and is resolved here, with the
-//! Theme setting (THM-01), into the effective appearance that every window applies, published as
-//! `appearance-changed`. Its colours come from `theme`.
+//! Theme setting (THM-01), into the effective appearance that every window applies. Its colours
+//! come from `theme`; `keymap` is the schema of the menu shortcuts (SET-05).
+//!
+//! Its interface is the `SettingsStore`: `get` and `appearance` read it; `update`, `set`, `bind`,
+//! `set_shell`, `restore_defaults`, `replace` and `reload` change it; and every component hears
+//! of each change, from wherever it came, through `subscribe`, which first tells a new listener
+//! the settings as they are, so components start the way they follow (ARC-06). Problems in the
+//! file reach `subscribe_problems`. Only App and UI holds the store: it hands the other
+//! components their values, and tells the pages.
 
 pub mod fields;
 pub mod file;
+pub mod keymap;
+pub mod theme;
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
-use crate::keymap::{self, BindError, Binding};
+use keymap::{BindError, Binding};
 use crate::platform::appearance::OsAppearance;
-use crate::platform::{self, dialogs::Choose, fs::write_private_atomic};
-use crate::theme::Palette;
-pub use crate::theme::{Contrast, Theme};
+use crate::platform::{self, fs, fs::write_private_atomic};
+use theme::Palette;
+pub use crate::settings::theme::{Contrast, Theme};
 use fields::{Kind, Problem, FIELDS};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -187,6 +193,17 @@ impl Abbreviation {
     }
 }
 
+/// `text` without control characters other than tab and newline, and with line ends as
+/// newlines: what an abbreviation may type into the command line. The Session cleans what it hands
+/// the shell the same way.
+fn plain_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| if c == '\r' { '\n' } else { c })
+        .filter(|&c| c == '\t' || c == '\n' || !c.is_control())
+        .collect()
+}
+
 /// `abbreviations` with every one made valid: fields trimmed, the expansion and description
 /// without control characters but tab and newline, and those without a valid name or an
 /// expansion dropped. Of several with the same name, the first is kept.
@@ -196,8 +213,8 @@ pub fn sanitize_abbreviations(abbreviations: Vec<Abbreviation>) -> Vec<Abbreviat
         .into_iter()
         .map(|abbreviation| Abbreviation {
             name: abbreviation.name.trim().to_owned(),
-            expansion: crate::shell::clean(abbreviation.expansion.trim()),
-            description: crate::shell::clean(abbreviation.description.trim()),
+            expansion: plain_text(abbreviation.expansion.trim()),
+            description: plain_text(abbreviation.description.trim()),
             anywhere: abbreviation.anywhere,
         })
         .filter(|abbreviation| {
@@ -403,15 +420,27 @@ fn name(value: impl Serialize) -> String {
     }
 }
 
-/// A change of settings, as the store's listeners hear of it.
+/// A change of settings or of the effective appearance, as the store's listeners hear of it.
 pub struct Change<'a> {
     pub before: &'a Settings,
     pub after: &'a Settings,
-    /// The effective appearance changed with it.
-    pub appearance: bool,
+    /// The settings changed: not only the OS appearance.
+    pub settings: bool,
+    /// The effective appearance, when it changed.
+    pub appearance: Option<&'a Appearance>,
+    /// The listener's first call, with the settings and appearance as they are.
+    pub seed: bool,
 }
 
-type Listener = Box<dyn Fn(&AppHandle, &Change) + Send + Sync>;
+impl Change<'_> {
+    /// Whether what `part` reads of the settings changed, or this is the listener's first call.
+    pub fn changed<T: PartialEq>(&self, part: impl Fn(&Settings) -> T) -> bool {
+        self.seed || part(self.before) != part(self.after)
+    }
+}
+
+type Listener = Box<dyn Fn(&Change) + Send + Sync>;
+type ProblemsListener = Box<dyn Fn(&Problems) + Send + Sync>;
 
 /// What in the settings file wasn't valid (SET-03), and whether the user dismissed the notice
 /// that names it. A new problem brings the notice back.
@@ -433,6 +462,7 @@ pub struct SettingsStore {
     file: Mutex<Option<Vec<u8>>>,
     problems: RwLock<Problems>,
     listeners: RwLock<Vec<Listener>>,
+    problem_listeners: RwLock<Vec<ProblemsListener>>,
 }
 
 impl SettingsStore {
@@ -482,12 +512,6 @@ impl SettingsStore {
         self.settings.read().unwrap().clone()
     }
 
-    /// The abbreviations (SCL-50), without copying the other settings, for the lookups made as
-    /// the user types.
-    pub fn abbreviations(&self) -> Vec<Abbreviation> {
-        self.settings.read().unwrap().abbreviations.clone()
-    }
-
     /// The settings file, if settings are kept in one.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -498,30 +522,109 @@ impl SettingsStore {
         self.problems.read().unwrap().clone()
     }
 
-    /// Calls `listener` after every change of settings, from wherever it came (ARC-06).
-    pub fn subscribe(&self, listener: impl Fn(&AppHandle, &Change) + Send + Sync + 'static) {
+    /// Calls `listener` with the settings as they are, then after every change of settings or of
+    /// the effective appearance, from wherever it came (ARC-06).
+    pub fn subscribe(&self, listener: impl Fn(&Change) + Send + Sync + 'static) {
+        let settings = self.get();
+        let appearance = self.appearance();
+        listener(&Change {
+            before: &settings,
+            after: &settings,
+            settings: true,
+            appearance: Some(&appearance),
+            seed: true,
+        });
         self.listeners.write().unwrap().push(Box::new(listener));
     }
 
+    /// Calls `listener` whenever the problems in the file change, or the notice of them is
+    /// dismissed.
+    pub fn subscribe_problems(&self, listener: impl Fn(&Problems) + Send + Sync + 'static) {
+        self.problem_listeners.write().unwrap().push(Box::new(listener));
+    }
+
     /// Applies `change`, saves what it changed in the settings file and tells everyone.
-    pub fn update(&self, app: &AppHandle, change: impl FnOnce(&mut Settings)) -> Settings {
-        self.change(app, &[], change)
+    pub fn update(&self, change: impl FnOnce(&mut Settings)) -> Settings {
+        self.change(&[], change)
     }
 
     /// Like `update`, and writes the settings of `keys` to the file even if they didn't change,
     /// so that a value the file had wrong is replaced.
-    fn change(
-        &self,
-        app: &AppHandle,
-        keys: &[&'static str],
-        change: impl FnOnce(&mut Settings),
-    ) -> Settings {
+    fn change(&self, keys: &[&'static str], change: impl FnOnce(&mut Settings)) -> Settings {
         let (before, after, problems) = self.apply(keys, change);
         if let Some(problems) = problems {
-            self.set_problems(app, problems);
+            self.set_problems(problems);
         }
-        self.publish(app, &before, &after);
+        self.publish(&before, &after);
         after
+    }
+
+    /// Sets one setting, by its key in the file, as the Settings window does. An invalid value
+    /// is refused with what is wrong, as `must be a whole number from 8 to 72`. A table keeps the
+    /// entries that are valid and names the others.
+    pub fn set(&self, key: &str, value: &Value) -> Result<(), String> {
+        let field = fields::field(key).ok_or_else(|| format!("There is no setting {key}."))?;
+        let problems = field.set(&mut self.get(), value);
+        let table = matches!(field.kind, Kind::Table { .. });
+        if !problems.is_empty() && !table {
+            return Err(problems[0].message.clone());
+        }
+        self.change(&[field.key], |settings| {
+            field.set(settings, value);
+        });
+        match problems.first() {
+            Some(problem) => Err(format!("{}: {}", problem.key, problem.message)),
+            None => Ok(()),
+        }
+    }
+
+    /// Binds a menu action to a shortcut (SET-05): `None` restores its default and `""` unbinds
+    /// it. A key another menu item has is refused, naming that item, unless `replace` unbinds it.
+    pub fn bind(&self, id: &str, accelerator: Option<&str>, replace: bool) -> Result<(), BindError> {
+        let keymap = keymap::bind(&self.get().keymap, id, accelerator, replace)?;
+        self.change(&["keyboard.shortcuts"], |settings| settings.keymap = keymap);
+        Ok(())
+    }
+
+    /// Sets the shell new tabs run, or `None` for the account's login shell (SI-01).
+    pub fn set_shell(&self, shell: Option<String>) -> Result<(), String> {
+        if let Some(shell) = &shell {
+            if !Path::new(shell).is_absolute() {
+                return Err(format!("The shell {shell} isn’t an absolute path."));
+            }
+        }
+        self.update(|settings| settings.shell = shell);
+        Ok(())
+    }
+
+    /// Everything the Settings window shows.
+    pub fn state(&self) -> SettingsState {
+        let settings = self.get();
+        SettingsState {
+            sections: fields::schema(),
+            values: fields::values(&settings),
+            problems: self.problems(),
+            path: self
+                .path()
+                .map(|path| platform::paths::shorten_home(path, &platform::home_dir())),
+            bindings: keymap::bindings(&settings.keymap),
+        }
+    }
+
+    /// The settings file, made if it isn't there yet, to open or reveal.
+    pub fn file(&self) -> Result<PathBuf, String> {
+        let path = self.path().ok_or("Settings aren’t kept in a file.")?;
+        if !fs::exists(path) {
+            write_private_atomic(path, file::HEADER.as_bytes())
+                .map_err(|err| format!("Couldn’t create {}: {err}", path.display()))?;
+        }
+        Ok(path.to_owned())
+    }
+
+    /// Saves a copy of the settings file at `path` (SET-06).
+    pub fn export(&self, path: &Path) -> Result<(), String> {
+        write_private_atomic(path, self.text().as_bytes())
+            .map_err(|err| format!("Couldn’t save {}: {err}", path.display()))
     }
 
     /// `change` without telling anyone: the settings before and after, and the problems in the
@@ -569,7 +672,7 @@ impl SettingsStore {
         };
         let written = edit(&text).ok().filter(|written| *written != text)?;
         // A link to a file kept elsewhere, as with dotfiles, stays a link.
-        let target = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let target = fs::canonical(path).unwrap_or_else(|_| path.clone());
         if let Err(err) = write_private_atomic(&target, written.as_bytes()) {
             eprintln!("Couldn’t save {}: {err}", path.display());
             return None;
@@ -581,7 +684,7 @@ impl SettingsStore {
 
     /// Reads the settings file again, after someone else changed it. A file that isn't TOML,
     /// perhaps half way through an edit, changes nothing but the notice.
-    pub fn reload(&self, app: &AppHandle) {
+    pub fn reload(&self) {
         match self.reread() {
             Reread::Same => {}
             Reread::Changed {
@@ -589,16 +692,16 @@ impl SettingsStore {
                 after,
                 problems,
             } => {
-                self.set_problems(app, problems);
+                self.set_problems(problems);
                 if before != after {
-                    self.publish(app, &before, &after);
+                    self.publish(&before, &after);
                 }
             }
             Reread::Broken(why) => {
                 let message = format!(
                     "{why}. Twominal keeps the settings it had, and saves no changes, until it’s fixed."
                 );
-                self.set_problems(app, vec![Problem::new("", message)]);
+                self.set_problems(vec![Problem::new("", message)]);
             }
         }
     }
@@ -649,12 +752,12 @@ impl SettingsStore {
 
     /// Puts every setting of `section` back to its default, taking its table out of the file
     /// (SET-04).
-    pub fn restore_defaults(&self, app: &AppHandle, section: &str) {
+    pub fn restore_defaults(&self, section: &str) {
         let (before, after, problems) = self.restore(section);
         if let Some(problems) = problems {
-            self.set_problems(app, problems);
+            self.set_problems(problems);
         }
-        self.publish(app, &before, &after);
+        self.publish(&before, &after);
     }
 
     /// `restore_defaults` without telling anyone.
@@ -672,16 +775,16 @@ impl SettingsStore {
     }
 
     /// Replaces the settings file with `text`, as importing does (SET-06), and applies it.
-    pub fn replace(&self, app: &AppHandle, text: &str) -> Result<(), String> {
+    pub fn replace(&self, text: &str) -> Result<(), String> {
         file::parse(text)?;
         let path = self
             .path
             .as_ref()
             .ok_or("Settings aren’t kept in a file.")?;
-        let target = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let target = fs::canonical(path).unwrap_or_else(|_| path.clone());
         write_private_atomic(&target, text.as_bytes())
             .map_err(|err| format!("Couldn’t save {}: {err}", path.display()))?;
-        self.reload(app);
+        self.reload();
         Ok(())
     }
 
@@ -693,7 +796,7 @@ impl SettingsStore {
             .unwrap_or_else(|| file::HEADER.to_owned())
     }
 
-    fn set_problems(&self, app: &AppHandle, problems: Vec<Problem>) {
+    fn set_problems(&self, problems: Vec<Problem>) {
         let current = {
             let mut current = self.problems.write().unwrap();
             if current.problems == problems {
@@ -705,36 +808,42 @@ impl SettingsStore {
             };
             current.clone()
         };
-        let _ = app.emit("settings-problems", current);
+        self.tell_problems(&current);
     }
 
     /// Hides the notice of problems until they change.
-    pub fn dismiss_problems(&self, app: &AppHandle) {
+    pub fn dismiss_problems(&self) {
         let current = {
             let mut current = self.problems.write().unwrap();
             current.dismissed = true;
             current.clone()
         };
-        let _ = app.emit("settings-problems", current);
+        self.tell_problems(&current);
     }
 
-    /// Tells every window about the new settings, and the new appearance if it changed, then
-    /// every listener.
-    fn publish(&self, app: &AppHandle, before: &Settings, after: &Settings) {
+    fn tell_problems(&self, problems: &Problems) {
+        for listener in self.problem_listeners.read().unwrap().iter() {
+            listener(problems);
+        }
+    }
+
+    /// Tells every listener about the new settings, and the new appearance if it changed.
+    fn publish(&self, before: &Settings, after: &Settings) {
         let os = *self.os.read().unwrap();
         let appearance = Appearance::resolve(after, os);
-        let appearance_changed = Appearance::resolve(before, os) != appearance;
-        let _ = app.emit("settings-changed", after);
-        if appearance_changed {
-            let _ = app.emit("appearance-changed", appearance);
-        }
-        let change = Change {
+        let changed = Appearance::resolve(before, os) != appearance;
+        self.tell(&Change {
             before,
             after,
-            appearance: appearance_changed,
-        };
+            settings: true,
+            appearance: changed.then_some(&appearance),
+            seed: false,
+        });
+    }
+
+    fn tell(&self, change: &Change) {
         for listener in self.listeners.read().unwrap().iter() {
-            listener(app, &change);
+            listener(change);
         }
     }
 
@@ -744,17 +853,21 @@ impl SettingsStore {
         Appearance::resolve(&settings, *self.os.read().unwrap())
     }
 
-    /// Records the OS appearance and tells every window's page when the effective one changes.
-    /// Returns whether it changed.
-    pub fn set_os_appearance(&self, app: &AppHandle, os: OsAppearance) -> bool {
+    /// Records the OS appearance, and tells every listener when the effective one changes.
+    pub fn set_os_appearance(&self, os: OsAppearance) {
         let before = self.appearance();
         *self.os.write().unwrap() = os;
         let after = self.appearance();
-        let changed = after != before;
-        if changed {
-            let _ = app.emit("appearance-changed", after);
+        if after != before {
+            let settings = self.get();
+            self.tell(&Change {
+                before: &settings,
+                after: &settings,
+                settings: false,
+                appearance: Some(&after),
+                seed: false,
+            });
         }
-        changed
     }
 }
 
@@ -792,137 +905,12 @@ pub struct SettingsState {
     bindings: Vec<Binding>,
 }
 
-#[tauri::command]
-pub fn settings_state(store: State<'_, SettingsStore>) -> SettingsState {
-    let settings = store.get();
-    SettingsState {
-        sections: fields::schema(),
-        values: fields::values(&settings),
-        problems: store.problems(),
-        path: store
-            .path()
-            .map(|path| platform::paths::shorten_home(path, &platform::home_dir())),
-        bindings: keymap::bindings(&settings.keymap),
-    }
-}
-
-/// Sets one setting, by its key in the file, from the Settings window. An invalid value is
-/// refused with what is wrong, as `must be a whole number from 8 to 72`. A table keeps the
-/// entries that are valid and names the others.
-#[tauri::command]
-pub fn settings_set(
-    app: AppHandle,
-    store: State<'_, SettingsStore>,
-    key: String,
-    value: Value,
-) -> Result<(), String> {
-    let field = fields::field(&key).ok_or_else(|| format!("There is no setting {key}."))?;
-    let problems = field.set(&mut store.get(), &value);
-    let table = matches!(field.kind, Kind::Table { .. });
-    if !problems.is_empty() && !table {
-        return Err(problems[0].message.clone());
-    }
-    store.change(&app, &[field.key], |settings| {
-        field.set(settings, &value);
-    });
-    match problems.first() {
-        Some(problem) => Err(format!("{}: {}", problem.key, problem.message)),
-        None => Ok(()),
-    }
-}
-
-/// Puts a section's settings back to their defaults (SET-04).
-#[tauri::command]
-pub fn settings_restore_defaults(app: AppHandle, store: State<'_, SettingsStore>, section: String) {
-    store.restore_defaults(&app, &section);
-}
-
-/// Hides the notice of invalid settings in every window until they change.
-#[tauri::command]
-pub fn settings_dismiss_problems(app: AppHandle, store: State<'_, SettingsStore>) {
-    store.dismiss_problems(&app);
-}
-
-/// The settings file, made if it isn't there yet.
-fn settings_file(store: &SettingsStore) -> Result<PathBuf, String> {
-    let path = store.path().ok_or("Settings aren’t kept in a file.")?;
-    if !path.exists() {
-        write_private_atomic(path, file::HEADER.as_bytes())
-            .map_err(|err| format!("Couldn’t create {}: {err}", path.display()))?;
-    }
-    Ok(path.to_owned())
-}
-
-/// Opens the settings file in the user's text editor.
-#[tauri::command]
-pub fn settings_open_file(store: State<'_, SettingsStore>) -> Result<(), String> {
-    platform::open::open_text_file(&settings_file(&store)?)
-}
-
-/// Shows the settings file in Finder.
-#[tauri::command]
-pub fn settings_reveal_file(store: State<'_, SettingsStore>) -> Result<(), String> {
-    platform::open::reveal(&settings_file(&store)?)
-}
-
-/// Binds a menu action to a shortcut (SET-05): `None` restores its default and `""` unbinds it.
-/// A key another menu item has is refused, naming that item, unless `replace` unbinds it.
-#[tauri::command]
-pub fn keymap_bind(
-    app: AppHandle,
-    store: State<'_, SettingsStore>,
-    id: String,
-    accelerator: Option<String>,
-    replace: bool,
-) -> Result<(), BindError> {
-    let keymap = keymap::bind(&store.get().keymap, &id, accelerator.as_deref(), replace)?;
-    store.change(&app, &["keyboard.shortcuts"], |settings| {
-        settings.keymap = keymap
-    });
-    Ok(())
-}
-
-/// Shows the standard panel as a sheet on `window` and waits for the user's choice.
-async fn choose(window: &WebviewWindow, what: Choose) -> Result<Option<PathBuf>, String> {
-    let (tx, mut rx) = tauri::async_runtime::channel(1);
-    let target = window.clone();
-    window
-        .run_on_main_thread(move || {
-            let Ok(ns_window) = target.ns_window() else {
-                let _ = tx.try_send(None);
-                return;
-            };
-            // SAFETY: this is the main thread, and `target` keeps the window alive.
-            unsafe {
-                platform::dialogs::choose(ns_window, what, move |path| {
-                    let _ = tx.try_send(path);
-                })
-            };
-        })
-        .map_err(|err| err.to_string())?;
-    Ok(rx.recv().await.flatten())
-}
-
 /// The settings file and its folder are the user's alone, however they came to be (SEC-02).
 fn keep_private(path: &Path) {
     platform::fs::keep_private(path);
     if let Some(dir) = path.parent() {
         platform::fs::keep_private(dir);
     }
-}
-
-/// Saves a copy of the settings file where the user chooses (SET-06). Whether it was saved.
-#[tauri::command]
-pub async fn settings_export(
-    window: WebviewWindow,
-    store: State<'_, SettingsStore>,
-) -> Result<bool, String> {
-    let Some(path) = choose(&window, Choose::Save("Twominal Settings.toml".into())).await? else {
-        return Ok(false);
-    };
-    write_private_atomic(&path, store.text().as_bytes())
-        .map_err(|err| format!("Couldn’t save {}: {err}", path.display()))?;
-    Ok(true)
 }
 
 /// A settings file the user chose to import: its name, and its text once it is known to be
@@ -933,55 +921,25 @@ pub struct Import {
     text: String,
 }
 
-/// Asks for a settings file to import (SET-06) and reads it. Nothing changes until the window
-/// confirms with `settings_replace`.
-#[tauri::command]
-pub async fn settings_import(window: WebviewWindow) -> Result<Option<Import>, String> {
-    let Some(path) = choose(&window, Choose::Open).await? else {
-        return Ok(None);
-    };
-    let name = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let bytes = fs::read(&path).map_err(|err| format!("Couldn’t read {name}: {err}"))?;
-    let text = String::from_utf8(bytes)
-        .ok()
-        .filter(|text| file::parse(text).is_ok())
-        .ok_or_else(|| format!("{name} isn’t a Twominal settings file."))?;
-    Ok(Some(Import { name, text }))
-}
-
-/// Makes `text` the settings file and applies it, after the user confirmed an import.
-#[tauri::command]
-pub fn settings_replace(
-    app: AppHandle,
-    store: State<'_, SettingsStore>,
-    text: String,
-) -> Result<(), String> {
-    store.replace(&app, &text)
-}
-
-/// Sets the shell new tabs run, or `None` for the account's login shell (SI-01), as chosen when
-/// the shell won't start (SPL-09). Whether it runs is checked when a session starts, which
-/// reports why it can't.
-#[tauri::command]
-pub fn settings_set_shell(
-    app: AppHandle,
-    store: State<'_, SettingsStore>,
-    shell: Option<String>,
-) -> Result<(), String> {
-    if let Some(shell) = &shell {
-        if !Path::new(shell).is_absolute() {
-            return Err(format!("The shell {shell} isn’t an absolute path."));
-        }
+impl Import {
+    /// Reads the settings file at `path`, to import once the user confirms (SET-06).
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let bytes = fs::read(path).map_err(|err| format!("Couldn’t read {name}: {err}"))?;
+        let text = String::from_utf8(bytes)
+            .ok()
+            .filter(|text| file::parse(text).is_ok())
+            .ok_or_else(|| format!("{name} isn’t a Twominal settings file."))?;
+        Ok(Self { name, text })
     }
-    store.update(&app, |settings| settings.shell = shell);
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
 
     #[test]

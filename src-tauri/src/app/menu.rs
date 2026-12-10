@@ -15,11 +15,11 @@ use tauri::menu::{
 
 use tauri::{AppHandle, Emitter, EventTarget, Listener, Manager, Wry};
 
-use crate::keymap;
+use crate::settings::keymap;
 use crate::settings::{
     AnimationSetting, Change, CommandLineEditing, Settings, SettingsStore, ThemeSetting,
 };
-use crate::windows;
+use crate::app::windows;
 
 /// The Theme setting's menu items (THM-01), in menu order.
 const THEMES: [(&str, ThemeSetting); 3] = [
@@ -620,7 +620,7 @@ pub fn menu_sync_tab(app: AppHandle, available: bool, on: bool, tabs: Option<usi
 /// `appearance-changed` when it changes the look or the motion; the menu's check items follow in
 /// `settings_changed`, the chosen one included, which checked itself.
 fn change(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
-    app.state::<SettingsStore>().update(app, change);
+    app.state::<SettingsStore>().update(change);
 }
 
 /// The actions the Settings window takes while it is in front: editing its fields, closing it,
@@ -691,7 +691,7 @@ fn activate(app: &AppHandle, id: &str) {
         return;
     }
     if id == "hide-settings-notice" {
-        app.state::<SettingsStore>().dismiss_problems(app);
+        app.state::<SettingsStore>().dismiss_problems();
         return;
     }
     if id == "merge-all-windows" {
@@ -803,7 +803,7 @@ fn merge_all_windows(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keymap::Kind;
+    use crate::settings::keymap::Kind;
 
     #[test]
     fn window_items_follow_macos() {

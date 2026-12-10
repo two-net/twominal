@@ -10,8 +10,7 @@ use alacritty_terminal::term::viewport_to_point;
 use alacritty_terminal::Term;
 use serde::{Deserialize, Serialize};
 
-/// What a drag selects, decided by the click count and modifiers. Copy mode's `v`, `V` and ⌃V
-/// select characters, lines and blocks the same way (VIM-12).
+/// What a selection takes: characters, words, lines or a block of columns (TERM-09, VIM-12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SelectionKind {

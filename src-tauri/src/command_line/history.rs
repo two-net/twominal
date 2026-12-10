@@ -25,10 +25,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::command_line::completion::matching::{Matcher, Tier};
+use crate::command_line::matching::{Matcher, Tier};
+use crate::platform::paths::resolve;
 use crate::platform;
 use crate::platform::fs::Stamp;
-use crate::shell::words::{words, Role};
+use crate::session::shell::words::{words, Role};
 
 /// How many arguments of a command are checked for naming paths as it is recorded.
 const MAX_PATHS: usize = 8;
@@ -299,11 +300,6 @@ fn read(entries: &RwLock<Entries>) -> RwLockReadGuard<'_, Entries> {
 /// The entries, to change.
 fn write(entries: &RwLock<Entries>) -> RwLockWriteGuard<'_, Entries> {
     entries.write().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Where `path`, an argument as typed, leads from `cwd`.
-pub fn resolve(path: &str, cwd: &Path, home: &Path) -> PathBuf {
-    cwd.join(platform::paths::expand_tilde(path, home))
 }
 
 /// The history thread: loads the file, then makes changes as they come and saves them, several
@@ -617,7 +613,7 @@ fn existing_paths(cmd: &str, cwd: PathBuf, home: PathBuf) -> Vec<String> {
     platform::fs::with_deadline(PATHS_TIMEOUT, move || {
         arguments
             .into_iter()
-            .filter(|path| resolve(path, &cwd, &home).exists())
+            .filter(|path| platform::fs::exists(&resolve(path, &cwd, &home)))
             .collect()
     })
     .unwrap_or_default()

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyAppearance, changeAppearance } from "../../src/js/appearance.js";
+import { applyAppearance } from "../../src/js/appearance.js";
+import { changeAppearance } from "../../src/js/motion.js";
 
 /** A stand-in for the root element: data attributes and inline custom properties. */
 function fakeRoot(dataset = {}) {

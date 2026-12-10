@@ -8,46 +8,115 @@
 //! then draws the prompt again. Reading the text as a paste means no key in it is taken as an
 //! editing command.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
+use super::builtins::{CD, ECHO, EXPORT, JOBS, KILL, PUSHD, READONLY, TYPE, UNSET, WHENCE, WHERE};
+use super::words::Dialect;
+use super::{Env, LineEditor, ShellAdapter};
 use crate::platform::ShellCommand;
 
-/// The scripts, by where they are installed.
-pub const FILES: &[(&str, &str)] = &[
-    ("zsh/.zshenv", include_str!("zsh/zshenv.zsh")),
-    ("zsh/twominal.zsh", include_str!("zsh/twominal.zsh")),
-];
+pub struct Zsh;
+
+/// How zsh reads a line.
+static DIALECT: Dialect = Dialect {
+    keywords: &[
+        "!", "{", "}", "[[", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
+        "function", "if", "select", "then", "time", "until", "while", "repeat", "foreach", "end",
+        "nocorrect", "noglob",
+    ],
+    separators: &[";;", ";&", ";|", ";", "||", "|&", "|", "&&", "&|", "&!", "&"],
+    empty_commands: true,
+    clobber_forms: true,
+    // `interactivecomments` is off unless set.
+    comments: false,
+    short_forms: true,
+    brace_closes_anywhere: true,
+    anonymous_functions: true,
+    time_is_precommand: false,
+    bare_regex: false,
+    equals_expansion: true,
+    builtins: &[
+        &CD, &PUSHD, &ECHO, &EXPORT, &UNSET, &READONLY, &TYPE, &KILL, &JOBS, &WHENCE, &WHERE,
+    ],
+    precommands: &["command", "builtin", "exec", "noglob", "nocorrect", "time"],
+    special_starts: &['%', '^'],
+};
+
+impl ShellAdapter for Zsh {
+    fn name(&self) -> &'static str {
+        "zsh"
+    }
+
+    fn scripts(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("zsh/.zshenv", include_str!("zsh/zshenv.zsh")),
+            ("zsh/twominal.zsh", include_str!("zsh/twominal.zsh")),
+        ]
+    }
+
+    fn dialect(&self) -> &'static Dialect {
+        &DIALECT
+    }
+
+    /// Starts zsh through the integration's `ZDOTDIR`, remembering the user's own.
+    fn launch(
+        &self,
+        command: &mut ShellCommand,
+        scripts: &Path,
+        token: &str,
+        env: Env,
+    ) -> Box<dyn LineEditor> {
+        let zdotdir = scripts.join("zsh").to_string_lossy().into_owned();
+        command.env.push(("ZDOTDIR".into(), zdotdir));
+        if let Some(dir) = user_zdotdir(env) {
+            command
+                .env
+                .push(("TWOMINAL_ZDOTDIR".into(), dir.to_string_lossy().into_owned()));
+        }
+        command.env.push(("TWOMINAL_TOKEN".into(), token.into()));
+        Box::new(ZshEditor)
+    }
+
+    /// `.zsh_history` in the user's `ZDOTDIR`, else in their home.
+    fn history_file(&self, home: &Path, env: Env) -> PathBuf {
+        user_zdotdir(env)
+            .unwrap_or_else(|| home.to_owned())
+            .join(".zsh_history")
+    }
+
+    fn parse_history(&self, bytes: &[u8]) -> Vec<(String, u64)> {
+        parse_history(bytes)
+    }
+}
+
+/// The user's own `ZDOTDIR`, if they set one.
+fn user_zdotdir(env: Env) -> Option<PathBuf> {
+    env("ZDOTDIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
 
 const PASTE_END: &str = "\x1b[201~";
 
-/// Starts zsh through the integration's `ZDOTDIR`, remembering the user's own.
-pub fn launch(
-    command: &mut ShellCommand,
-    scripts: &Path,
-    token: &str,
-    user_zdotdir: Option<String>,
-) {
-    let zdotdir = scripts.join("zsh").to_string_lossy().into_owned();
-    command.env.push(("ZDOTDIR".into(), zdotdir));
-    if let Some(dir) = user_zdotdir {
-        command.env.push(("TWOMINAL_ZDOTDIR".into(), dir));
+/// zsh's line editor, reached through the three keys the integration binds.
+struct ZshEditor;
+
+impl LineEditor for ZshEditor {
+    /// Runs `text`, which holds no control characters but tab and newline.
+    fn run(&self, text: &str) -> Vec<u8> {
+        format!("\x1b[5000~{text}{PASTE_END}").into_bytes()
     }
-    command.env.push(("TWOMINAL_TOKEN".into(), token.into()));
-}
 
-/// Runs `text`, which holds no control characters but tab and newline.
-pub fn run(text: &str) -> Vec<u8> {
-    format!("\x1b[5000~{text}{PASTE_END}").into_bytes()
-}
+    /// Leaves `before` and `after` on zsh's line with the cursor between them.
+    fn hand_off(&self, before: &str, after: &str) -> Vec<u8> {
+        format!("\x1b[5001~{before}{PASTE_END}{after}{PASTE_END}").into_bytes()
+    }
 
-/// Leaves `before` and `after` on zsh's line with the cursor between them.
-pub fn hand_off(before: &str, after: &str) -> Vec<u8> {
-    format!("\x1b[5001~{before}{PASTE_END}{after}{PASTE_END}").into_bytes()
-}
-
-/// Runs `command` at the prompt, then takes back the line as it was.
-pub fn program(command: &str) -> Vec<u8> {
-    format!("\x1b[5002~{command}{PASTE_END}").into_bytes()
+    /// Runs `command` at the prompt, then takes back the line as it was.
+    fn program(&mut self, command: &str) -> io::Result<Vec<u8>> {
+        Ok(format!("\x1b[5002~{command}{PASTE_END}").into_bytes())
+    }
 }
 
 /// zsh's marker for a byte it stores changed: the byte that follows is the original XOR 32.
@@ -57,7 +126,7 @@ const META: u8 = 0x83;
 /// format (`: <start>:<elapsed>;<command>`) says, the plain one doesn't (0). zsh ends each line
 /// of a command but the last with a backslash. Bytes zsh stores "metafied" are restored first,
 /// and text that isn't UTF-8 is kept as well as it can be.
-pub fn parse_history(bytes: &[u8]) -> Vec<(String, u64)> {
+fn parse_history(bytes: &[u8]) -> Vec<(String, u64)> {
     let mut plain = Vec::with_capacity(bytes.len());
     let mut bytes = bytes.iter();
     while let Some(&byte) = bytes.next() {
@@ -93,7 +162,6 @@ fn extended(line: &str) -> Option<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn the_users_zdotdir_is_kept_for_the_integration_to_restore() {
@@ -103,12 +171,8 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
         };
-        launch(
-            &mut command,
-            Path::new("/d"),
-            "t",
-            Some("/home/me/.config/zsh".into()),
-        );
+        let env = |name: &str| (name == "ZDOTDIR").then(|| "/home/me/.config/zsh".into());
+        Zsh.launch(&mut command, Path::new("/d"), "t", &env);
         assert_eq!(
             command.env,
             [
@@ -121,9 +185,9 @@ mod tests {
 
     #[test]
     fn commands_travel_as_pastes() {
-        assert_eq!(run("ls\t-l"), b"\x1b[5000~ls\t-l\x1b[201~");
+        assert_eq!(ZshEditor.run("ls\t-l"), b"\x1b[5000~ls\t-l\x1b[201~");
         assert_eq!(
-            hand_off("git ch", " main"),
+            ZshEditor.hand_off("git ch", " main"),
             b"\x1b[5001~git ch\x1b[201~ main\x1b[201~"
         );
     }

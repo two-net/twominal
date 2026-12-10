@@ -14,10 +14,10 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::Processor;
 use alacritty_terminal::Term;
 
-use crate::copy_mode::{CopyCommand, CopyMode, Follow, Motion, Outcome, Page};
+use crate::app::copy_mode::{CopyCommand, CopyMode, Follow, Motion, Outcome, Page};
 use crate::session::{term_config, Filters};
-use crate::shell::markers::Marker;
-use crate::shell::prompt::PromptTracker;
+use crate::session::shell::markers::Marker;
+use crate::session::shell::prompt::PromptTracker;
 use crate::term_core::keyboard::KeyboardModes;
 use crate::term_core::queries::{self, Request};
 use crate::term_core::select::{self, SelectionKind};
@@ -314,7 +314,7 @@ impl Fuzzed {
             || self.term.selection.is_some()
             || self.term.grid().display_offset() > 0;
         self.lock(whole);
-        let frame = term_core::frame(&mut self.term, full);
+        let frame = term_core::screen(&mut self.term, full);
         drop(frame);
         if let Some((regex, _)) = &mut self.find {
             for found in find::visible_matches(&self.term, regex) {
@@ -663,6 +663,65 @@ pub(crate) mod tests {
             ran += 1;
         }
         ran
+    }
+
+    /// The Terminal Core is deterministic and needs no window (ARC-03): the same bytes give the
+    /// same screen and the same history, whether they come at once, a byte at a time, or in
+    /// chunks of any size, handed on in whole characters.
+    #[test]
+    fn the_same_bytes_give_the_same_screen() {
+        type Shown = (term_core::Screen, Vec<Vec<(char, String)>>);
+        fn shown<'a>(size: Size, chunks: impl Iterator<Item = &'a [u8]>) -> Shown {
+            let mut term = Term::new(term_config(SCROLLBACK, true), &size, VoidListener);
+            let mut parser: Processor = Processor::new();
+            // In whole characters, as the session hands them on.
+            let mut cut = Vec::new();
+            for chunk in chunks {
+                cut.extend_from_slice(chunk);
+                let whole = term_core::whole_chars(&cut);
+                parser.advance(&mut term, &cut[..whole]);
+                cut.drain(..whole);
+            }
+            let history = (term.topmost_line().0..=term.bottommost_line().0)
+                .map(|line| {
+                    let row = &term.grid()[alacritty_terminal::index::Line(line)];
+                    (0..term.columns())
+                        .map(|col| {
+                            let cell = &row[alacritty_terminal::index::Column(col)];
+                            let style = format!("{:?} {:?} {:?}", cell.fg, cell.bg, cell.flags);
+                            (cell.c, style)
+                        })
+                        .collect()
+                })
+                .collect();
+            (term_core::screen(&mut term, true), history)
+        }
+        let sample = "hello \x1b[1;31mworld\x1b[0m\r\n\x1b[38;2;1;2;3mrgb\x1b[0m 中!\x1b[2;5H\x1b[Kend\r\n";
+        let outputs = std::iter::once(sample.repeat(40).into_bytes()).chain((0..200).map(|seed| {
+            let mut rng = Rng::new(seed);
+            let mut out = Vec::new();
+            for _ in 0..1 + rng.below(40) {
+                piece(&mut rng, &mut out);
+            }
+            out
+        }));
+        for (case, bytes) in outputs.enumerate() {
+            let mut rng = Rng::new(case as u64 + 1);
+            let size = Size {
+                cols: term_core::MIN_COLUMNS + rng.below(80),
+                rows: 1 + rng.below(30),
+            };
+            let whole = shown(size, std::iter::once(&bytes[..]));
+            assert_eq!(whole, shown(size, bytes.chunks(1)), "case {case}, a byte at a time");
+            let mut cuts = Vec::new();
+            let mut rest = &bytes[..];
+            while !rest.is_empty() {
+                let (chunk, after) = rest.split_at((1 + rng.below(64)).min(rest.len()));
+                cuts.push(chunk);
+                rest = after;
+            }
+            assert_eq!(whole, shown(size, cuts.into_iter()), "case {case}, in chunks");
+        }
     }
 
     #[test]

@@ -1,19 +1,23 @@
-// App and UI for one window: tabs, input routing, titles, overlays and dialogs.
+// App and UI for one window: tabs, titles, overlays and dialogs, and carrying out where input goes.
 //
-// Every input event has one destination, decided here (SRS §6). Keys go to an open dialog or the
-// find bar when it has focus, else to the active tab: to its smart command line while the shell
-// waits at its prompt, with Vim's keys when they are on, else to its program, held until the
-// shell is ready. Over the splash
-// screen, a key or click first closes it. The mouse opens links with ⌘, goes to a program that
-// tracks the mouse, or selects text.
+// Every input event has one destination (SRS §6 rule 1), which input.js decides: one listener here
+// for each kind of event takes a snapshot of the window, asks input.js, and carries out its answer.
+// Keys go to an open dialog or the find bar when it has focus, else to the active tab: to its
+// smart command line while the shell waits at its prompt, with Vim's keys when they are on, else
+// to its program, held until the shell is ready. Over the splash screen, a key or click first
+// closes it. The mouse opens links with ⌘, goes to a program that tracks the mouse, or selects
+// text. Each part of the window that follows a setting watches it in the settings store
+// (settings-store.js), beside its own code.
+//
+// Interface: none. This is the window's entry script, which nothing imports.
 
 import { mayExpand } from "./abbreviations.js";
 import { createActionRouter } from "./actions.js";
-import { applyAppearance, changeAppearance } from "./appearance.js";
+import { applyAppearance } from "./appearance.js";
 import { CommandLine, indexAtCell, keyAction, nextBoundary } from "./command-line.js";
-import { CompletionMenu, CompletionMenuView, layoutMenu, menuKeyAction } from "./completion-menu.js";
+import { CompletionMenu, CompletionMenuView, layoutMenu } from "./completion-menu.js";
 import { CopyKeys } from "./copy-mode.js";
-import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch, searchKeyAction } from "./history.js";
+import { HistorySearch, HistorySearchView, HistoryWalk, layoutSearch } from "./history.js";
 import {
   chooseShellDialog,
   confirmDialog,
@@ -29,7 +33,6 @@ import {
   BUNDLED_FONT,
   clampFontSize,
   featureSettings,
-  fontChanged,
   fontStack,
   ligaturesKeepGrid,
   loadFont,
@@ -38,16 +41,29 @@ import {
 } from "./fonts.js";
 import { Indicators } from "./indicators.js";
 import { InfoPanelView, layoutPanel, listingPanel, notePanel } from "./info-panel.js";
+import {
+  editsLine,
+  holdInput,
+  keymapFor,
+  lineTarget,
+  routeKey,
+  routePaste,
+  routePress,
+  routeText,
+  routeWheel,
+  tabTarget,
+} from "./input.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
-import { encodeKey, holdInput, menuKey, optionIsMeta } from "./keys.js";
-import { MOTION, motionLevel, watchVisibility } from "./motion.js";
-import { BUTTON, MOUSE, cellAt, encodeMouse, selectionKind, tracksMouse, wantsReport } from "./mouse.js";
+import { encodeKey } from "./keys.js";
+import { changeAppearance, motionLevel, watchVisibility, whenFinished } from "./motion.js";
+import { BUTTON, cellAt, encodeMouse, selectionKind, wantsReport } from "./mouse.js";
 import { SettingsNotice } from "./notice.js";
 import { OverlayHost } from "./overlays.js";
 import { perf, startRecording } from "./perf.js";
 import { ScrollTracker } from "./scroll.js";
 import { Announcer, Reader, ScreenText, afterPaint, copyAnnouncement } from "./screen-reader.js";
-import { Splash, splashKey } from "./splash.js";
+import { createSettingsStore } from "./settings-store.js";
+import { Splash } from "./splash.js";
 import { adoptFields, canMove, insertionIndex, tabState } from "./tab-move.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
 import {
@@ -71,11 +87,15 @@ if (init.perf) {
   perf.mark("script", scriptStart);
   perf.mark("init");
 }
-let settings = init.settings;
-let keyboardLayout = init.keyboardLayout;
-/** The menu's shortcuts and the command line's keys, as rebound in Settings (SET-05). */
-let keymap = init.keymap;
-applyAppearance(document.documentElement, init.appearance);
+// The settings, the appearance, the menu's shortcuts and the keyboard layout (Settings and Theme,
+// §6). Each part of the window that follows one of them watches it, beside its own code.
+const store = createSettingsStore(init);
+applyAppearance(document.documentElement, store.appearance);
+// A new look cross-fades the window (THM-04).
+store.watch(
+  (state) => state.appearance,
+  (appearance) => changeAppearance(document.documentElement, appearance, document),
+);
 // Animations and the cursor blink pause while the window can't be seen (ANI-06).
 watchVisibility(document);
 
@@ -87,26 +107,18 @@ let splash = null;
 let splashTab = null;
 if (init.splash) {
   splashElement.querySelector(".splash-version").textContent = `Version ${init.version}`;
-  splash = new Splash(splashElement, { motion: init.appearance.motion });
+  splash = new Splash(splashElement);
 } else {
   splashElement.remove();
   delete document.documentElement.dataset.splash;
 }
 
-// A key or click over the splash closes it; Esc does nothing else, other keys go on to the shell
-// (SPL-04). Registered first, on the window, so it runs before every other key listener.
-window.addEventListener(
-  "keydown",
-  (event) => {
-    if (!splash?.isOpen) return;
-    splash.dismiss();
-    if (splashKey(event) === "swallow") {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    }
-  },
-  { capture: true },
-);
+// Every key is heard here first, on the window as it is captured, before anything else in the page
+// hears it, and goes where input.js says (§6 rule 1). Over the splash a key first closes it, from
+// the page's first moments; Esc does nothing else, other keys go on to the shell (SPL-04).
+let started = false;
+addEventListener("keydown", (event) => onKey(event), { capture: true });
+
 splashElement.addEventListener("mousedown", (event) => {
   // The input keeps focus, so typing goes on to the shell.
   event.preventDefault();
@@ -131,7 +143,7 @@ let zoomOffset = 0;
 /** Whether the font's ligatures keep the grid (FNT-06); they are turned off where they don't. */
 let ligaturesSafe = true;
 setFontStyles();
-await loadFont(document.fonts, fontStack(settings.font.family), fontSize());
+await loadFont(document.fonts, fontStack(store.settings.font.family), fontSize());
 checkLigatures();
 let cell = measureCell(views);
 let grid = fitGrid(views, cell);
@@ -226,8 +238,8 @@ function openTab(where = {}) {
 /** What a new tab starts with, its view included, before its shell starts. */
 function tabFields({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}) {
   const view = new TerminalView(views, {
-    smoothCursor: () => settings.smoothCursor,
-    splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
+    smoothCursor: () => store.settings.smoothCursor,
+    splitLigatures: () => ligaturesOn() && store.settings.font.splitLigaturesAtCursor,
     cell: () => cell,
   });
   // Its screen as text for screen readers, and its new output said (USA-05).
@@ -451,7 +463,7 @@ async function chooseShell(tab) {
  */
 function readingKey(tab) {
   const view = tab.view;
-  if (!settings.announceOutput || !windowFocused || document.hidden) return null;
+  if (!store.settings.announceOutput || !windowFocused || document.hidden) return null;
   if (tab.copy || tab.failed || view.offset > 0 || view.mode & MODE.ALT_SCREEN) return null;
   return `${view.rowRuns.length}x${view.cols}`;
 }
@@ -510,7 +522,7 @@ function onSessionEvent(tab, event) {
         tab.walk = null;
         tab.resumed = null;
         tab.commandLine.clear();
-        tab.vim?.reset(tab.commandLine, settings.vimStartMode);
+        tab.vim?.reset(tab.commandLine, store.settings.vimStartMode);
       }
       tab.line = { state: event.state, seq: event.seq };
       lineChanged(tab);
@@ -531,7 +543,7 @@ function onSessionEvent(tab, event) {
     case "exited":
       if (!tab.ready) {
         fail(tab, { code: event.code });
-      } else if (settings.whenShellExits === "keep") {
+      } else if (store.settings.whenShellExits === "keep") {
         tab.exited = true;
         showCommandLine(tab);
         tab.view.showExit(exitMessage(event.code));
@@ -601,11 +613,17 @@ function showActive(previous = null) {
   }
   clearLink();
   showNewOutput();
-  tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
+  tabBar.setVisible(tabBarVisible(tabs.count, store.settings.alwaysShowTabBar));
   tabBar.render();
   reportTabs();
   focusTerminal();
 }
+
+// The tab bar shows with more than one tab, or always by its setting.
+store.watch(
+  (state) => state.settings.alwaysShowTabBar,
+  (always) => tabBar.setVisible(tabBarVisible(tabs.count, always)),
+);
 
 /** Gives the keyboard to the active tab: its error view, else the terminal input. */
 function focusTerminal() {
@@ -895,38 +913,44 @@ new ResizeObserver(() => {
 
 /** Zooms this window's text (TERM-15), from the Font setting's size. */
 function zoom(action) {
-  const size = zoomedFontSize(fontSize(), action, settings.font.size);
+  const size = zoomedFontSize(fontSize(), action, store.settings.font.size);
   if (size === fontSize()) return;
-  zoomOffset = size - settings.font.size;
+  zoomOffset = size - store.settings.font.size;
   applyFont();
 }
 
 /** This window's font size: the Font setting's, zoomed. */
 function fontSize() {
-  return clampFontSize(settings.font.size + zoomOffset);
+  return clampFontSize(store.settings.font.size + zoomOffset);
 }
 
 /** Whether ligatures are drawn: the setting is on and the font keeps them on the grid. */
 function ligaturesOn() {
-  return settings.font.ligatures && ligaturesSafe;
+  return store.settings.font.ligatures && ligaturesSafe;
 }
 
 /** Sets the font's custom properties and attributes, which the terminal's styles follow. */
 function setFontStyles() {
   const root = document.documentElement;
-  const { family, lineHeight, features } = settings.font;
+  const { family, lineHeight, features } = store.settings.font;
   root.style.setProperty("--term-font", fontStack(family));
   root.style.setProperty("--term-font-size", `${fontSize()}px`);
   root.style.setProperty("--term-line-height", String(lineHeight));
   root.style.setProperty("--term-font-features", featureSettings(features));
-  root.dataset.ligatures = settings.font.ligatures ? "on" : "off";
+  root.dataset.ligatures = store.settings.font.ligatures ? "on" : "off";
 }
 
 /** Turns ligatures off for a font whose ligatures would move the grid (FNT-06). */
 function checkLigatures() {
-  ligaturesSafe = !settings.font.ligatures || ligaturesKeepGrid(views);
+  ligaturesSafe = !store.settings.font.ligatures || ligaturesKeepGrid(views);
   document.documentElement.dataset.ligatures = ligaturesOn() ? "on" : "off";
 }
+
+// A new Font setting shows at once, this window's zoom kept on top (FNT-12).
+store.watch(
+  (state) => state.settings.font,
+  () => applyFont(),
+);
 
 let fontSequence = 0;
 /** The installed monospaced families, fetched once, and again for a family not among them. */
@@ -945,7 +969,7 @@ async function installedFamilies(family) {
 async function applyFont() {
   const sequence = ++fontSequence;
   setFontStyles();
-  await loadFont(document.fonts, fontStack(settings.font.family), fontSize());
+  await loadFont(document.fonts, fontStack(store.settings.font.family), fontSize());
   if (sequence !== fontSequence) return;
   checkLigatures();
   cell = measureCell(views);
@@ -961,7 +985,7 @@ async function applyFont() {
  * WebKit's synthesized bold is wider than the cell.
  */
 async function checkBoldFace(sequence = fontSequence) {
-  const family = settings.font.family;
+  const family = store.settings.font.family;
   const synthetic =
     family !== BUNDLED_FONT && needsSyntheticBold(family, await installedFamilies(family));
   if (sequence !== fontSequence) return;
@@ -977,7 +1001,7 @@ function showNewOutput() {
   newOutputButton.hidden = !shown;
   if (!tab) return;
   // Said once as it comes, while the view is scrolled back (USA-05).
-  if (shown && !tab.toldNewOutput && settings.announceOutput && windowFocused) {
+  if (shown && !tab.toldNewOutput && store.settings.announceOutput && windowFocused) {
     afterPaint(() => announcer.say("New output."));
   }
   tab.toldNewOutput = shown;
@@ -995,8 +1019,8 @@ function ring(tab) {
   const now = performance.now();
   if (now - (tab.lastBell ?? -Infinity) < 100) return;
   tab.lastBell = now;
-  if (settings.bellSound) invoke("bell_sound");
-  if (!settings.visualBell) return;
+  if (store.settings.bellSound) invoke("bell_sound");
+  if (!store.settings.visualBell) return;
   if (tab === tabs.active) {
     area.classList.remove("bell");
     void area.offsetWidth;
@@ -1047,39 +1071,98 @@ function sendTo(tab, data) {
 const optionDown = { AltLeft: false, AltRight: false };
 let metaDown = false;
 
-input.addEventListener("keydown", onKeydown);
-
-// A menu item's ⌃ or ⌥ shortcut does what the item does, from the terminal or the find bar,
-// since the menu itself never hears it (USA-02). Not while a dialog asks something.
-addEventListener("keydown", (event) => {
-  if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
-  const id = menuKey(event, keymap);
-  if (!id) return;
-  event.preventDefault();
-  invoke("menu_key", { id }).catch((error) => console.warn(error));
-});
-
-/** Sends special keys to the session. Text arrives through the input element instead. */
-function onKeydown(event) {
-  if (event.code in optionDown) optionDown[event.code] = true;
-  const optionAsMeta = optionIsMeta(optionDown, settings);
-  if (event.isComposing || event.keyCode === 229) {
-    // Input methods and dead keys compose text. With Option as Meta, a dead key (⌥E, ⌥U, …) has
-    // already begun composing an accent when its keydown arrives: drop that and send Meta.
-    if (composing) composeKeydowns++;
-    const deadKeyAsMeta = optionAsMeta && event.altKey && !event.metaKey && composeKeydowns <= 1;
-    if (!deadKeyAsMeta) return;
-    cancelComposition();
+/**
+ * Carries out where a key goes (§6 rule 1), as input.js decides from the window as the key finds
+ * it. Heard on the window as the key is captured, before anything else in the page hears it.
+ */
+function onKey(event) {
+  const route = routeKey(event, keySnapshot());
+  if (route.splash) splash.dismiss();
+  if (route.to === "swallow") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
   }
-  // A menu item's ⌃ or ⌥ shortcut, such as ⌃⇥, is the menu's, not the program's (USA-02).
-  if (menuKey(event, keymap)) return;
-  const tab = tabs.active;
-  perf.keyDown(event, destination(tab) === "commandLine" ? "commandLine" : "program");
-  const mode = { ...programKeys(tab), optionAsMeta, layout: keyboardLayout };
+  // Until the window is set up, a key only closes the splash.
+  if (!started) return;
+  if (route.to === "drag") {
+    event.preventDefault();
+    event.stopPropagation();
+    tabBar.cancelDrag();
+    return;
+  }
+  if (event.key === "Meta") {
+    metaDown = true;
+    if (pointer.inside) hoverLink(pointerCell());
+  }
+  if (route.zoom) {
+    event.preventDefault();
+    zoom("zoom-in");
+  }
+  // The key was aimed elsewhere. Text it types lands in the input, which has the keyboard now;
+  // special keys such as ⌃U or ↩ are sent from here.
+  if (route.refocus) input.focus();
+  if (route.terminal && event.code in optionDown) optionDown[event.code] = true;
+  if (route.compose === "count") composeKeydowns++;
+  if (route.compose === "cancel") cancelComposition();
+  if (route.to === "menu") {
+    // The menu itself never hears a shortcut without ⌘ (USA-02).
+    event.preventDefault();
+    invoke("menu_key", { id: route.menu }).catch((error) => console.warn(error));
+  } else if (["copy", "held", "commandLine", "program"].includes(route.to)) {
+    tabKeyDown(tabs.active, event, route);
+  }
+}
+
+/** The window as a key press finds it, for `routeKey`. Until it is set up, only the splash shows. */
+function keySnapshot() {
+  const snapshot = {
+    splash: Boolean(splash?.isOpen),
+    dragging: false,
+    dialog: false,
+    focus: "other",
+    keymap: [],
+    options: {},
+    optionDown: { AltLeft: false, AltRight: false },
+    composing: false,
+    composeKeydowns: 0,
+    tab: null,
+    sclOn: false,
+  };
+  if (!started) return snapshot;
+  const focused = document.activeElement;
+  let focus = "other";
+  if (focused === input) focus = "input";
+  else if (findBar.hasFocus()) focus = "find";
+  // The error view's buttons take keys of their own (SPL-09).
+  else if (focused?.closest(".failure")) focus = "failure";
+  return {
+    ...snapshot,
+    dragging: tabBar.dragging,
+    dialog: Boolean(document.querySelector("dialog[open]")),
+    focus,
+    keymap: store.keymap,
+    options: store.settings,
+    optionDown: { ...optionDown },
+    composing,
+    composeKeydowns,
+    tab: tabs.active,
+    sclOn: store.settings.smartCommandLine,
+  };
+}
+
+/**
+ * A key for the active tab, where `route.to` says: copy mode, held while ↩ waits, the smart
+ * command line or the program. Special keys are sent from here; text arrives through the input
+ * element instead.
+ */
+function tabKeyDown(tab, event, route) {
+  perf.keyDown(event, route.to === "commandLine" ? "commandLine" : "program");
+  const mode = { ...programKeys(tab), optionAsMeta: route.optionAsMeta, layout: store.keyboardLayout };
   // Any key but a modifier closes a note or listing under the line, then acts.
   if (tab && !MODIFIER_KEYS.has(event.key)) closeInfo(tab);
   let taken;
-  switch (destination(tab)) {
+  switch (route.to) {
     case "copy":
       taken = copyKeyDown(tab, event, mode);
       break;
@@ -1105,17 +1188,6 @@ function programKeys(tab) {
   };
 }
 
-/**
- * Where keys and text for `tab` go (§6): copy mode while it is on, held while ↩ waits to hear
- * what became of the command (SCL-61), else the smart command line while it edits, or the
- * program.
- */
-function destination(tab) {
-  if (tab?.copy) return "copy";
-  if (tab?.entering) return "held";
-  return editsCommandLine(tab) ? "commandLine" : "program";
-}
-
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn"]);
 
 /**
@@ -1132,25 +1204,22 @@ function keyDown(tab, key, mode) {
   return true;
 }
 
-/** What `key` does on the smart command line. */
+/** What `key` does on the smart command line, taken by what `lineTarget` says. */
 function lineKeyDown(tab, key, mode) {
-  const menuAction = tab.completion && menuKeyAction(key);
-  if (menuAction) {
-    completionKey(tab, menuAction);
-    return true;
-  }
-  const searchAction = tab.search && searchKeyAction(key);
-  if (searchAction) {
-    searchKey(tab, searchAction);
-    return true;
-  }
-  // With Vim's keys on, Vim takes Esc, and in Normal mode keys that read as commands; typed
-  // ones arrive as text (VIM-03, VIM-05).
-  const taker = tab.vim?.takes(key, { optionAsMeta: mode.optionAsMeta });
-  if (taker === "text") return false;
-  if (taker === "vim") {
-    vimKey(tab, key, mode);
-    return true;
+  const target = lineTarget(key, tab, mode);
+  switch (target.to) {
+    case "completion":
+      completionKey(tab, target.action);
+      return true;
+    case "search":
+      searchKey(tab, target.action);
+      return true;
+    // Typed keys arrive as text, through the input element (VIM-05).
+    case "text":
+      return false;
+    case "vim":
+      vimKey(tab, key, mode);
+      return true;
   }
   const line = tab.commandLine;
   const action = keyAction(key, mode, { empty: line.empty, suggestion: line.suggestion, walking: walking(tab) });
@@ -1217,6 +1286,16 @@ input.addEventListener("keyup", (event) => {
 const RESTING = "\uE000";
 let screenReader = document.documentElement.dataset.screenReader === "on";
 
+store.watch(
+  (state) => state.appearance,
+  (appearance) => {
+    const reading = appearance?.screenReader === "on";
+    if (reading === screenReader) return;
+    screenReader = reading;
+    if (!composing && !typedText()) rest();
+  },
+);
+
 /** Empties the input, leaving the resting character selected, or nothing for a screen reader. */
 function rest() {
   if (screenReader) {
@@ -1261,16 +1340,20 @@ function cancelComposition() {
 function flushInput() {
   const text = typedText();
   rest();
+  const tab = tabs.active;
   // Return is a key, handled before it reaches the input, so a line break here was put in
   // whole, as by a service: it goes the way a paste does, never run on its own (SEC-04).
-  if (/[\r\n]/.test(text)) pasteText(tabs.active, text);
-  else typeText(tabs.active, text);
+  const to = routeText(text, { tab, sclOn: store.settings.smartCommandLine });
+  if (to === "paste") pasteText(tab, text);
+  else if (to !== "none") typeText(tab, text, to);
 }
 
-/** Text typed in `tab`: to copy mode while it is on, into its command line while it edits, else to the shell. */
-function typeText(tab, text) {
+/**
+ * Text typed in `tab`: to copy mode while it is on, into its command line while it edits, else to
+ * the shell. `to` is where, as input.js says.
+ */
+function typeText(tab, text, to = tabTarget(tab, store.settings.smartCommandLine)) {
   if (!tab || !text) return;
-  const to = destination(tab);
   if (to === "copy") copyKeys(tab, tab.copy.keys.type(text), text.at(-1));
   else if (to === "held") holdInput(tab.entering.held, { text });
   else if (to === "commandLine") {
@@ -1296,9 +1379,9 @@ input.addEventListener("paste", (event) => {
 });
 
 function pasteText(tab, text) {
-  if (!text || !tab || tab.exited || tab.failed) return;
+  const to = routePaste(text, { tab, sclOn: store.settings.smartCommandLine });
+  if (to === "none") return;
   closeInfo(tab);
-  const to = destination(tab);
   // In copy mode a paste goes into the search being typed, and never to the program.
   if (to === "copy") copyKeys(tab, tab.copy.keys.paste(text));
   // At the prompt, a paste lands in the command line to be looked over, never run (SEC-04). It
@@ -1355,15 +1438,23 @@ function pasteToShell(tab, text) {
 
 /** Whether the smart command line is on for `tab`, by the setting and the tab (SCL-06). */
 function commandLineOn(tab) {
-  return settings.smartCommandLine && !tab.commandLineOff;
+  return keymapFor(tab, store.settings) !== null;
 }
 
 /** Whether keys for `tab` go to its smart command line. */
 function editsCommandLine(tab) {
-  return Boolean(
-    tab?.session && tab.ready && !tab.exited && !tab.failed && commandLineOn(tab) && tab.line.state === "prompt",
-  );
+  return editsLine(tab, store.settings.smartCommandLine);
 }
+
+// Turned off, the smart command line hands what it held to the shells (SCL-06): whatever it
+// edited before the setting changed.
+store.watch(
+  (state) => state.settings.smartCommandLine,
+  (on, wasOn) => {
+    if (on) return;
+    for (const tab of tabs.tabs) if (editsLine(tab, wasOn) && !tab.commandLine.empty) handOff(tab, "");
+  },
+);
 
 /**
  * Draws the tab's command line while it edits, else takes it away. With Vim's keys on, the
@@ -1613,7 +1704,7 @@ function closeCompletion(tab) {
 }
 
 function menuLayout(menu) {
-  return layoutMenu(menu, { cols: grid.cols, maxRows: Math.max(1, settings.completionMenuRows ?? 10) });
+  return layoutMenu(menu, { cols: grid.cols, maxRows: Math.max(1, store.settings.completionMenuRows ?? 10) });
 }
 
 /** Draws the active tab's menu below the command line (UI-04), keeping the selection in sight. */
@@ -1636,19 +1727,35 @@ function showCompletion(tab) {
 /** The text Vim mode yanked or deleted last: `{text, linewise}`, or null. */
 let register = null;
 
-/** Turns Vim's keys on or off in `tab`, by the Command-line editing setting (VIM-01). */
+/**
+ * Turns Vim's keys on or off in `tab`, by the Command-line editing setting (VIM-01). They are on
+ * only while the tab's smart command line is: without it there is no Vim (ARC-04).
+ */
 function syncVim(tab) {
-  const on = settings.commandLineEditing === "vim";
+  const on = keymapFor(tab, store.settings) === "vim";
   if (on && !tab.vim) {
     tab.vim = new Vim();
-    tab.vim.reset(tab.commandLine, settings.vimStartMode);
+    tab.vim.reset(tab.commandLine, store.settings.vimStartMode);
   } else if (!on && tab.vim) {
     tab.vim = null;
     tab.commandLine.onChar = false;
     tab.commandLine.select(null);
   }
-  tab.vim?.setEscapeKeys(settings.vimEscapeKeys);
+  tab.vim?.setEscapeKeys(store.settings.vimEscapeKeys);
 }
+
+// Any change to the settings closes menus and searches, which may show it, and brings Vim's keys
+// in line with it.
+store.watch(
+  (state) => state.settings,
+  () => {
+    for (const tab of tabs.tabs) {
+      closeCompletion(tab);
+      closeSearch(tab);
+      syncVim(tab);
+    }
+  },
+);
 
 /** A key press Vim takes (VIM-03, VIM-05). */
 function vimKey(tab, event, mode) {
@@ -1694,7 +1801,7 @@ function vimEffects(tab, effects) {
 /** Keeps yanked or deleted text for put: on the clipboard, or in the register (VIM-07). */
 function keepText(kept) {
   register = kept;
-  if (settings.vimClipboard !== "registers") {
+  if (store.settings.vimClipboard !== "registers") {
     invoke("clipboard_write_text", { text: kept.text }).catch((error) => console.warn(error));
   }
 }
@@ -1712,7 +1819,7 @@ function putText(tab, options) {
     });
     vimEffects(tab, effects);
   };
-  if (settings.vimClipboard === "registers") {
+  if (store.settings.vimClipboard === "registers") {
     put(register);
     return;
   }
@@ -1907,7 +2014,7 @@ function closeSearch(tab) {
 }
 
 function searchLayout(search) {
-  const maxRows = Math.max(1, settings.completionMenuRows ?? 10);
+  const maxRows = Math.max(1, store.settings.completionMenuRows ?? 10);
   return layoutSearch(search, { cols: grid.cols, maxRows, now: Date.now() / 1000 });
 }
 
@@ -1959,7 +2066,7 @@ async function offerImport() {
  */
 function expandBefore(tab, end) {
   const line = tab.commandLine;
-  if (end < 0 || !mayExpand(line.text.slice(0, end), settings.abbreviations)) return;
+  if (end < 0 || !mayExpand(line.text.slice(0, end), store.settings.abbreviations)) return;
   const { text } = line;
   const { seq } = tab.line;
   const asked = line.awaitExpansion(end);
@@ -2273,7 +2380,7 @@ function showInfo(tab, panel) {
 
 function renderInfo(tab) {
   if (tab !== tabs.active || !tab.info) return;
-  const maxRows = Math.max(1, settings.completionMenuRows ?? 10);
+  const maxRows = Math.max(1, store.settings.completionMenuRows ?? 10);
   const layout = layoutPanel(tab.info, { cols: grid.cols, maxRows });
   infoView.owner = tab;
   infoView.render(layout);
@@ -2327,6 +2434,21 @@ function lineChanged(tab) {
   }
 }
 
+// Every tab's line follows the settings. An abbreviation is coloured as the command it becomes
+// (SCL-50), so a line may change colour.
+store.watch(
+  (state) => state.settings,
+  () => {
+    for (const tab of tabs.tabs) lineChanged(tab);
+  },
+);
+store.watch(
+  (state) => state.settings.abbreviations,
+  () => {
+    for (const tab of tabs.tabs) if (editsCommandLine(tab)) requestHighlight(tab);
+  },
+);
+
 /** The command-line indicator for `tab` (UI-05): off, a plain terminal, or none. */
 function commandLineIndicator(tab) {
   if (!commandLineOn(tab) || tab.line.state === "off") return "off";
@@ -2338,6 +2460,7 @@ function commandLineIndicator(tab) {
 function setTabCommandLine(tab, on) {
   if (!on && editsCommandLine(tab) && !tab.commandLine.empty) handOff(tab, "");
   tab.commandLineOff = !on;
+  syncVim(tab);
   lineChanged(tab);
 }
 
@@ -2488,34 +2611,6 @@ function showCopyLink(tab) {
   afterPaint(() => announcer.say(`Link: ${linkText(status.target)}`));
 }
 
-// Keys typed while focus is elsewhere in the window still reach the shell, and so does ⌘V.
-document.addEventListener(
-  "keydown",
-  (event) => {
-    if (event.key === "Meta") {
-      metaDown = true;
-      if (pointer.inside) hoverLink(pointerCell());
-    }
-    // ⌘+ zooms in like ⌘=, which is the menu's shortcut. With ⌘ held, WebKit may report the
-    // unshifted key, so the physical key counts too.
-    const plus = event.key === "+" || (event.code === "Equal" && event.shiftKey);
-    if (event.metaKey && !event.ctrlKey && !event.altKey && plus) {
-      event.preventDefault();
-      zoom("zoom-in");
-      return;
-    }
-    if (event.metaKey && event.key.toLowerCase() !== "v") return;
-    if (document.activeElement === input || findBar.hasFocus() || document.querySelector("dialog[open]")) return;
-    // The error view's buttons take keys of their own (SPL-09).
-    if (document.activeElement?.closest(".failure")) return;
-    input.focus();
-    // This event was already aimed elsewhere, so the input's own handler won't see it. Text still
-    // lands in the input, now focused; special keys such as ⌃U or ↩ are sent from here.
-    onKeydown(event);
-  },
-  { capture: true },
-);
-
 document.addEventListener("keyup", (event) => {
   if (event.key === "Meta") {
     metaDown = false;
@@ -2573,38 +2668,34 @@ function report(action, button, at, event) {
 }
 
 area.addEventListener("mousedown", (event) => {
-  if (event.target.closest("#overlay-layer > *, .new-output, .failure")) return;
   const tab = tabs.active;
-  if (!tab?.session) return;
+  const overlay = Boolean(event.target.closest("#overlay-layer > *, .new-output, .failure"));
+  const to = routePress(event, { tab, sclOn: store.settings.smartCommandLine, overlay });
+  if (to === "none") return;
   event.preventDefault();
   input.focus();
   closeInfo(tab);
+  if (to === "focus") return;
   const at = cellFromPoint(event.clientX, event.clientY);
-
-  if (event.metaKey) {
-    if (event.button === 0) openLinkAt(at);
+  if (to === "link") {
+    openLinkAt(at);
     return;
   }
   // In copy mode a click moves its cursor, and the program hears nothing.
-  if (tab.copy) {
-    if (event.button === 0) {
-      const command = { type: "move", motion: { type: "cell", row: at.row, col: at.col }, count: 0 };
-      copyKeys(tab, { commands: [command], leave: false });
-    }
+  if (to === "copy") {
+    const command = { type: "move", motion: { type: "cell", row: at.row, col: at.col }, count: 0 };
+    copyKeys(tab, { commands: [command], leave: false });
     return;
   }
-  // ⇧ bypasses a program that tracks the mouse, so text can still be selected.
-  const tracking = tracksMouse(tab.view.mode);
-  if (tracking && !event.shiftKey) {
-    if (event.button > 2) return;
+  if (to === "report") {
     report("press", event.button, at, event);
     drag = { tab, reporting: true, button: event.button, last: cellKey(at) };
     return;
   }
-  if (event.button !== 0) return;
-  if (event.detail === 1 && !event.shiftKey && !event.altKey && placeCursor(tab, at)) return;
+  // On the command line's rows a click puts its cursor there (SCL-60); elsewhere it selects.
+  if (to === "line" && placeCursor(tab, at)) return;
   const id = tab.session;
-  if (event.shiftKey && !tracking && event.detail === 1) {
+  if (to === "extend") {
     invoke("session_select_extend", { id, row: at.row, col: at.col, right: at.right });
   } else {
     const kind = selectionKind(event.detail, event.altKey);
@@ -2683,16 +2774,11 @@ area.addEventListener(
   "wheel",
   (event) => {
     const tab = tabs.active;
-    if (!tab?.session) return;
+    const to = routeWheel(event, { tab, motion: motionLevel() });
+    if (to === "none") return;
     event.preventDefault();
     perf.busy("scroll");
-    const mode = tab.view.mode;
-    // In copy mode the scrollback scrolls, whatever the program asked for.
-    const toProgram = !tab.copy && tracksMouse(mode) && !event.shiftKey;
-    const arrows = !tab.copy && mode & MODE.ALT_SCREEN && mode & MOUSE.ALTERNATE_SCROLL;
-    // The scrollback itself, rather than a program, scrolls.
-    const scrollback = !toProgram && !(mode & MODE.ALT_SCREEN);
-    if (scrollback && event.deltaMode === WheelEvent.DOM_DELTA_PIXEL && motionLevel() === "full") {
+    if (to === "smooth") {
       smoothScroll(tab, -event.deltaY / cell.height);
       return;
     }
@@ -2701,11 +2787,11 @@ area.addEventListener(
     const lines = Math.trunc(wheelLines);
     if (lines === 0) return;
     wheelLines -= lines;
-    if (toProgram) {
+    if (to === "report") {
       const at = cellFromPoint(event.clientX, event.clientY);
       const button = lines < 0 ? BUTTON.WHEEL_UP : BUTTON.WHEEL_DOWN;
       for (let i = 0; i < Math.abs(lines); i++) report("wheel", button, at, event);
-    } else if (arrows) {
+    } else if (to === "arrows") {
       // Full-screen programs such as less scroll with arrow keys.
       const key = lines < 0 ? "ArrowUp" : "ArrowDown";
       send(encodeKey({ key, code: key }, programKeys(tab)).repeat(Math.abs(lines)));
@@ -2724,7 +2810,7 @@ const scroll = new ScrollTracker();
 /** How long after the last wheel event a scroll counts as ended, momentum included. */
 const SETTLE_AFTER_MS = 120;
 let settleTimer = 0;
-/** The view easing onto a whole line, and when that ends. */
+/** The view easing onto a whole line, while it does. */
 let settling = null;
 
 const edges = (view) => ({ canUp: view.canUp, canDown: view.canDown });
@@ -2757,10 +2843,16 @@ function settle(tab) {
     settleTimer = setTimeout(() => settle(tab), 20);
     return;
   }
+  const from = tab.view.pixelScroll;
   scroll.settle(edges(tab.view));
-  tab.view.setSettling(true);
   drawScroll(tab);
-  settling = { view: tab.view, timer: setTimeout(() => land(tab), MOTION.SETTLE_MS + 20) };
+  const easing = tab.view.settle(from);
+  if (!easing) {
+    land(tab);
+    return;
+  }
+  settling = tab.view;
+  whenFinished(easing, () => land(tab));
 }
 
 function land(tab) {
@@ -2771,9 +2863,7 @@ function land(tab) {
 }
 
 function stopSettling() {
-  if (!settling) return;
-  clearTimeout(settling.timer);
-  settling.view.setSettling(false);
+  settling?.stopSettling();
   settling = null;
 }
 
@@ -2984,7 +3074,7 @@ const runAction = createActionRouter({
   "zoom-reset": () => zoom("zoom-reset"),
   "smart-command-line-tab": () => tabs.active && setTabCommandLine(tabs.active, tabs.active.commandLineOff),
   "clear-history": () => clearHistory(),
-  "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, keymap),
+  "keyboard-shortcuts": () => openShortcutsSheet(shortcutsDialog, store.keymap),
   "welcome-tour": () => openDialog(tourDialog),
 });
 
@@ -2992,15 +3082,8 @@ listenHere("menu-action", (event) => {
   splash?.dismiss();
   runAction(event.payload);
 });
-listenAll("appearance-changed", (event) => {
-  changeAppearance(document.documentElement, event.payload, document);
-  const reading = event.payload?.screenReader === "on";
-  if (reading === screenReader) return;
-  screenReader = reading;
-  if (!composing && !typedText()) rest();
-});
-listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
-listenAll("keymap-changed", (event) => (keymap = event.payload));
+// The settings, the appearance, the shortcuts and the keyboard layout, as they change anywhere.
+store.connect(listenAll);
 
 // Invalid settings (SET-03): every window names them until they are fixed or dismissed.
 const settingsNotice = new SettingsNotice(document.getElementById("settings-notice"), {
@@ -3014,27 +3097,8 @@ listenAll("settings-problems", (event) => settingsNotice.show(event.payload));
 listenAll("history-changed", () => {
   for (const tab of tabs.tabs) if (tab.search) requestSearch(tab);
 });
-listenAll("settings-changed", (event) => {
-  const font = settings.font;
-  const abbreviations = JSON.stringify(settings.abbreviations);
-  // Turned off, the smart command line hands what it held to the shells (SCL-06).
-  if (!event.payload.smartCommandLine) {
-    for (const tab of tabs.tabs) if (editsCommandLine(tab) && !tab.commandLine.empty) handOff(tab, "");
-  }
-  settings = event.payload;
-  for (const tab of tabs.tabs) {
-    closeCompletion(tab);
-    closeSearch(tab);
-    syncVim(tab);
-  }
-  tabBar.setVisible(tabBarVisible(tabs.count, settings.alwaysShowTabBar));
-  if (fontChanged(font, settings.font)) applyFont();
-  for (const tab of tabs.tabs) lineChanged(tab);
-  // An abbreviation is coloured as the command it becomes (SCL-50), so a line may change colour.
-  if (JSON.stringify(settings.abbreviations) !== abbreviations) {
-    for (const tab of tabs.tabs) if (editsCommandLine(tab)) requestHighlight(tab);
-  }
-});
+// The window is set up: from here on, keys go where input.js says.
+started = true;
 
 // Start: the tabs of this window from the last quit (TERM-18), or one tab (TERM-01).
 

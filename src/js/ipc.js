@@ -1,4 +1,7 @@
-// Thin wrappers over the Tauri globals (`withGlobalTauri`; there is no bundler).
+// Thin wrappers over the Tauri globals (`withGlobalTauri`; there is no bundler): the platform
+// layer, the only module that reaches the backend (§6).
+//
+// Interface: invoke, Channel, currentWindow, listenHere, listenAll.
 
 const tauri = window.__TAURI__;
 

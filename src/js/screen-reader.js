@@ -3,7 +3,8 @@
 // worked out here from the rows' text; the page shows it in `ScreenText` and says it through
 // `Announcer`.
 
-import { FLAG, rowText, runCells } from "./terminal-view.js";
+import { FLAG, runCells } from "./cells.js";
+import { rowText } from "./terminal-view.js";
 
 /** Announce once output has paused this long, */
 export const PAUSE_MS = 150;

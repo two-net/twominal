@@ -91,7 +91,6 @@ pub fn trim_marks<T>(term: &mut Term<T>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::copy_mode::{CopyCommand, CopyMode};
     use crate::term_core::test::Harness;
     use crate::term_core::{links, select, Size};
     use alacritty_terminal::grid::Scroll;
@@ -175,18 +174,7 @@ mod tests {
             .flags
             .contains(Flags::WIDE_CHAR_SPACER));
 
-        // Copy mode searches backwards over it, and copies all of it.
-        let mut copy = CopyMode::enter(&mut harness.term, 1, 100);
-        for pattern in ["中", "end", "x"] {
-            copy.apply(
-                &mut harness.term,
-                CopyCommand::Search {
-                    pattern: pattern.into(),
-                    backward: true,
-                    count: 3,
-                },
-            );
-        }
+        // It can be selected and copied whole.
         select::select_all(&mut harness.term);
         assert!(select::text(&harness.term).is_some());
         harness.term.scroll_display(Scroll::Top);

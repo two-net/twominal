@@ -1,4 +1,4 @@
-//! Finding and reading installed manual pages (SI-07). Parsing them is `crate::manpage`'s job.
+//! Finding and reading installed manual pages (SI-07). Parsing them is `crate::command_line::manpage`'s job.
 //!
 //! Every step has a time limit, since `man` may search slow file systems (SCL-09). `man -w`
 //! itself takes a tenth of a second on macOS, too slow to ask about every command in a

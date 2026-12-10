@@ -115,12 +115,24 @@ export class TabBar {
     /** Closed tabs still fading out, and the slides of tabs moving to a new place. */
     this.ghosts = new Set();
     this.slides = new WeakMap();
+    /** The tab held down to be dragged, from the press until it is let go: `{cancel}`. */
+    this.drag = null;
     nav.querySelector(".new-tab").addEventListener("click", () => handlers.onNew());
     this.list.addEventListener("pointerdown", (event) => this.startDrag(event));
   }
 
   setVisible(visible) {
     this.nav.hidden = !visible;
+  }
+
+  /** Whether a tab is held down to be dragged, from the press until it is let go (USA-02). */
+  get dragging() {
+    return this.drag !== null;
+  }
+
+  /** Puts the tab being dragged back, as Esc does (USA-02). */
+  cancelDrag() {
+    this.drag?.cancel();
   }
 
   /**
@@ -256,7 +268,7 @@ export class TabBar {
   /**
    * Selects on press, like Safari's tabs. Dragged along the bar, the tab moves along it; dragged
    * off it, the tab goes to the window whose tab bar it is dropped on, or to a new window where
-   * it is dropped (USA-02). Esc puts it back.
+   * it is dropped (USA-02). Esc puts it back: the page's keys go through `cancelDrag`.
    */
   startDrag(event) {
     const element = event.target.closest(".tab");
@@ -337,12 +349,12 @@ export class TabBar {
     const finish = () => {
       if (finished) return false;
       finished = true;
+      if (this.drag?.cancel === cancel) this.drag = null;
       cancelAnimationFrame(frame);
       element.removeEventListener("pointermove", move);
       element.removeEventListener("pointerup", drop);
       element.removeEventListener("pointercancel", cancel);
       element.removeEventListener("lostpointercapture", cancel);
-      removeEventListener("keydown", escape, true);
       if (element.hasPointerCapture?.(pointerId)) element.releasePointerCapture(pointerId);
       ghost?.remove();
       element.classList.remove("dragging", "detached");
@@ -372,18 +384,11 @@ export class TabBar {
     const cancel = () => {
       if (finish()) this.render({ flip: true });
     };
-    const escape = (keyEvent) => {
-      if (keyEvent.key !== "Escape") return;
-      keyEvent.preventDefault();
-      keyEvent.stopPropagation();
-      cancel();
-    };
     element.addEventListener("pointermove", move);
     element.addEventListener("pointerup", drop);
     element.addEventListener("pointercancel", cancel);
     element.addEventListener("lostpointercapture", cancel);
-    // On the window, so it comes before the page's own keys, which go to the terminal.
-    addEventListener("keydown", escape, true);
+    this.drag = { cancel };
   }
 
   /**

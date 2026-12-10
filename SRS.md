@@ -522,13 +522,13 @@ flowchart LR
 
 | Component | Responsibility | Depends on |
 |---|---|---|
-| App and UI | Windows, tabs, menus, splash screen, Settings window, and overlays (completion menu, history search, find bar, copy mode). Routes every input event to exactly one destination: copy mode, the Smart Command Line, or the running program. | Smart Command Line, Session, Renderer, Settings and Theme |
-| Smart Command Line | The command editor with Standard and Vim keymaps, plus providers for highlighting, autosuggestions, completions, history, and abbreviations. | Session (through its Shell Adapter), Settings and Theme |
+| App and UI | Windows, tabs, menus, splash screen, Settings window, and overlays (completion menu, history search, find bar, copy mode). Routes every input event to exactly one destination: copy mode, the Smart Command Line, or the running program. | Smart Command Line, Session, Terminal Core, Renderer, Settings and Theme, platform layer |
+| Smart Command Line | The command editor with Standard and Vim keymaps, plus providers for highlighting, autosuggestions, completions, history, and abbreviations. | Session (through its Shell Adapter), Terminal Core, Settings and Theme, platform layer |
 | Session | One per tab. Runs the shell on a pseudo-terminal and tracks prompt state, working directory, and exit status through a Shell Adapter. | Terminal Core, Settings and Theme, platform layer |
 | Terminal Core | Parses program output and maintains the screen grid, scrollback, cursor, and terminal modes. Pure logic with no UI. | Nothing |
 | Renderer | Draws screen state and overlays: fonts, ligatures, colors, cursor, selection. Runs every animation from one shared clock. | Terminal Core, Settings and Theme, platform layer |
 | Settings and Theme | Single source of truth for settings. Watches the settings file, OS appearance, and Reduce Motion; resolves the effective theme; publishes changes. | Platform layer |
-| Platform layer (thin) | The only access to OS services: windows, pseudo-terminals, clipboard, fonts, appearance, accessibility, and file locations. | Operating system |
+| Platform layer (thin) | The only access to OS services: windows, pseudo-terminals, clipboard, fonts, appearance, accessibility, files, processes, and file locations. | Operating system |
 
 **Rules that keep it simple**
 
@@ -537,6 +537,7 @@ flowchart LR
 3. **Dependencies never form a cycle**, and the Terminal Core sits at the bottom (ARC-02).
 4. **Animation is presentation only.** It lives in the Renderer and never gates a state change (ANI-04).
 5. **Shell differences live in Shell Adapters** (ARC-05).
+6. **Per-tab work runs through the Session's hook.** The parts of App and UI and the Smart Command Line that keep state of a tab's screen or shell, such as copy mode, the external editor and the directories visited, run on the session's thread through one hook; the Session never names them. Find, selection and finding links stay the Session's own services on the screen.
 
 **Key flows**
 

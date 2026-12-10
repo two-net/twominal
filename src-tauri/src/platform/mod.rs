@@ -2,6 +2,13 @@
 //!
 //! One module per software interface of SRS §3.3. Callers get plain Rust types; nothing outside
 //! this module touches Objective-C, CoreFoundation or libc process APIs.
+//!
+//! The interface (ARC-01): pseudo-terminals and shells (`spawn_pty`, `login_shell`,
+//! `available_shells`, `home_dir`, `random_token`, and the process queries such as
+//! `foreground_pgid`, `process_name` and `process_cwd`); files, processes and their locations
+//! (`fs`, `process`, `paths`, `env_var`, `manpages`); and the desktop (`appearance`, `clipboard`,
+//! `dialogs`, `fonts`, `keyboard`, `open`, `screen`, `secure_input`, `window`, `beep`,
+//! `install_quit_guard`). `reports` writes what `TWOMINAL_PERF` asks for.
 
 pub mod appearance;
 pub mod clipboard;
@@ -23,6 +30,14 @@ pub use shell::{
     account_shell, available_shells, home_dir, login_shell, random_token, spawn_pty, Command,
     PtySpec, ShellCommand,
 };
+
+/// A pseudo-terminal's master side, as the Session reads and writes it.
+pub type PtyFile = std::fs::File;
+
+/// A variable of Twominal's own environment, which programs started from it inherit.
+pub fn env_var(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
 
 /// Makes reads of `fd` return `WouldBlock` rather than wait.
 pub fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {

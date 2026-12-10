@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime};
 
 use super::commands::COMMAND;
 use super::{builtin, Item, Kind};
-use crate::manpage::{parse_options, parse_summary, OptionDoc};
+use crate::session::shell::words::Dialect;
+use crate::command_line::manpage::{parse_options, parse_summary, OptionDoc};
 use crate::platform::fs::{list_dir_blocking, with_deadline};
 use crate::platform::manpages;
 
@@ -103,7 +104,7 @@ impl ManPages {
 
     /// The pages of section directory `dir`, by name, read again when it changes.
     fn section(&self, dir: &Path, section: &str) -> Arc<HashMap<String, PathBuf>> {
-        let Ok(modified) = std::fs::metadata(dir).and_then(|meta| meta.modified()) else {
+        let Some(modified) = crate::platform::fs::modified(dir) else {
             return Arc::default();
         };
         if let Some(cached) = self.0.sections.lock().unwrap().get(dir) {
@@ -177,11 +178,12 @@ impl ManPages {
 pub fn items(
     command: &str,
     page: &str,
+    dialect: &Dialect,
     man_pages: &ManPages,
     path_env: Option<&str>,
     timeout: Duration,
 ) -> Vec<Item> {
-    let mut options: Vec<(String, String)> = match builtin::options(command) {
+    let mut options: Vec<(String, String)> = match builtin::options(command, dialect) {
         Some(defined) => defined
             .iter()
             .flat_map(|(flags, description)| {

@@ -212,6 +212,104 @@ pub fn keep_private(path: &Path) {
     }
 }
 
+/// Writes `bytes` to `path` as `write_private_atomic` does, unless it already holds them, in
+/// which case it is only kept private.
+pub fn write_private_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        keep_private(path);
+        Ok(())
+    } else {
+        write_private_atomic(path, bytes)
+    }
+}
+
+/// Makes the directory at `path` the user's alone (SEC-02).
+pub fn make_private_dir(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+/// The file at `path`, with when it was last written, where the file system says.
+pub fn read_with_time(path: &Path) -> io::Result<(Vec<u8>, Option<SystemTime>)> {
+    let bytes = fs::read(path)?;
+    let written = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    Ok((bytes, written))
+}
+
+/// Whether `path` is a directory, following links.
+pub fn is_dir(path: &Path) -> bool {
+    path.is_dir()
+}
+
+/// `path` with every link and `..` resolved, if it exists.
+pub fn canonical(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path)
+}
+
+/// The bytes of the file at `path`.
+pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path)
+}
+
+/// The text of the file at `path`.
+pub fn read_to_string(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path)
+}
+
+/// The text of the file at `path`, if it is a file of at most `max` bytes.
+pub fn read_small(path: &Path, max: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// When the file or directory at `path` was last changed, where the file system says.
+pub fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
+/// Whether anything is at `path`, following links. A path that can't be looked at isn't.
+pub fn exists(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Whether `path` is a file, following links.
+pub fn is_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// The names in the directory at `dir`.
+pub fn names_in(dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    Ok(fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect())
+}
+
+/// Writes `bytes` to a new file at `path` that only the user can read (SEC-02). A file already
+/// there is an error.
+pub fn create_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)
+}
+
+/// Removes the file at `path`, if it is there.
+pub fn remove_file(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+/// A new file name in the app's private temporary directory (`private_temp_dir`), with a random
+/// part so no one can guess it, if the directory can be made.
+pub fn private_temp_file(prefix: &str, extension: &str) -> Option<PathBuf> {
+    let dir = private_temp_dir(&std::env::temp_dir()).ok()?;
+    Some(dir.join(format!("{prefix}-{}.{extension}", super::random_token())))
+}
+
 /// The app's own directory for temporary files in `temp`, `twominal-<pid>`, readable by the user
 /// only (SEC-02): for the command line ⌥E edits (SCL-63), and the programs bash runs at its
 /// prompt. One already there that is a link, or someone else's, is refused, so what is written

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { chordName, encodeKey, menuKey, optionIsMeta } from "../../src/js/keys.js";
+import { encodeKey, optionIsMeta } from "../../src/js/keys.js";
+import { chordName, menuKey } from "../../src/js/shortcuts.js";
 
 const key = (key, code = key, mods = {}) => ({
   key,

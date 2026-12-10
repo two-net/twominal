@@ -47,6 +47,11 @@ pub fn expand_tilde(path: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// Where `path`, an argument as typed, leads from `cwd`.
+pub fn resolve(path: &str, cwd: &Path, home: &Path) -> PathBuf {
+    cwd.join(expand_tilde(path, home))
+}
+
 /// `/Users/me/src` → `~/src`, `/Users/me` → `~`; other paths are unchanged.
 pub fn shorten_home(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
@@ -59,6 +64,16 @@ pub fn shorten_home(path: &Path, home: &Path) -> String {
         }
         _ => path.display().to_string(),
     }
+}
+
+/// The directories of a `PATH` value, in order.
+pub fn split_paths(path_env: &str) -> Vec<PathBuf> {
+    std::env::split_paths(path_env).collect()
+}
+
+/// The directory for temporary files.
+pub fn temp_dir() -> PathBuf {
+    std::env::temp_dir()
 }
 
 #[cfg(test)]
