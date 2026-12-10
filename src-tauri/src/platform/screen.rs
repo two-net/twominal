@@ -1,7 +1,11 @@
 //! Where on screen a dragged tab is (USA-02): which window's tab bar is under the pointer.
 //!
-//! Points are logical points from the top left of the main screen, the one with the menu bar, as
-//! the pages and Tauri give them. AppKit counts up from the bottom left instead.
+//! Points are logical points from the top left of the main screen, the one with the menu bar on
+//! macOS and the primary display on Windows, as the pages and Tauri give them. AppKit counts up
+//! from the bottom left instead, and Win32 in physical pixels.
+//!
+//! Linux has no answer: Wayland, its usual display server, tells no app where windows are on
+//! screen or which is in front, so tabs aren't dragged between windows there.
 
 use super::window::WindowHandle;
 
@@ -46,9 +50,40 @@ pub fn window_number_at(x: f64, y: f64) -> Option<isize> {
     (number > 0).then_some(number)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The number of the frontmost window, of any app, at a point on screen: its top-level window
+/// handle. `None` off every window.
+#[cfg(target_os = "windows")]
+pub fn window_number_at(x: f64, y: f64) -> Option<isize> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+
+    // SAFETY: these only read the screen's scale and which windows are where.
+    unsafe {
+        let dpi = GetDpiForSystem();
+        let point = POINT {
+            x: physical(x, dpi),
+            y: physical(y, dpi),
+        };
+        let under = WindowFromPoint(point);
+        if under.is_invalid() {
+            return None;
+        }
+        let window = GetAncestor(under, GA_ROOT);
+        (!window.is_invalid()).then_some(window.0 as isize)
+    }
+}
+
+/// `None` on Linux: Wayland tells no app which window is at a point.
+#[cfg(target_os = "linux")]
 pub fn window_number_at(_x: f64, _y: f64) -> Option<isize> {
     None
+}
+
+/// Physical pixels for `logical` points at `dpi` dots per inch: 96 is one pixel a point.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn physical(logical: f64, dpi: u32) -> i32 {
+    (logical * f64::from(dpi) / 96.0).round() as i32
 }
 
 /// The window's number, as [`window_number_at`] gives it. `None` off the main thread.
@@ -57,7 +92,15 @@ pub fn window_number(window: WindowHandle<'_>) -> Option<isize> {
     Some(super::window::ns_window(window)?.windowNumber())
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The window's number, as [`window_number_at`] gives it: its window handle. `None` off the main
+/// thread.
+#[cfg(target_os = "windows")]
+pub fn window_number(window: WindowHandle<'_>) -> Option<isize> {
+    Some(super::window::hwnd(window)?.0 as isize)
+}
+
+/// `None` on Linux, as [`window_number_at`] is.
+#[cfg(target_os = "linux")]
 pub fn window_number(_window: WindowHandle<'_>) -> Option<isize> {
     None
 }
@@ -71,6 +114,17 @@ mod tests {
         assert_eq!(flip(0.0, 900.0), 900.0);
         assert_eq!(flip(900.0, 900.0), 0.0);
         assert_eq!(flip(-100.0, 900.0), 1000.0, "a screen above the main one");
+    }
+
+    #[test]
+    fn win32_counts_physical_pixels() {
+        assert_eq!(physical(100.0, 96), 100);
+        assert_eq!(physical(100.0, 144), 150, "150% scaling");
+        assert_eq!(
+            physical(-10.5, 192),
+            -21,
+            "a screen left of the primary one"
+        );
     }
 
     #[test]

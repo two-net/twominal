@@ -645,6 +645,7 @@ fn to_jsonl(entries: &[Entry]) -> io::Result<String> {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -668,6 +669,7 @@ mod tests {
         entries.list.iter().map(|entry| entry.cmd.clone()).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn commands_are_stored_once_with_their_latest_use() {
         let dir = temp_dir("record");
@@ -1065,6 +1067,7 @@ mod tests {
         assert_eq!(saved(&file), ["ls", "make", "pwd"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_that_cannot_be_read_is_never_written_over() {
         let dir = temp_dir("unreadable");
@@ -1104,6 +1107,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn killing_the_app_while_it_saves_never_damages_the_history() {
         let dir = temp_dir("killed");

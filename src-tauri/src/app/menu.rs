@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{
     AboutMetadata, CheckMenuItem, CheckMenuItemBuilder, IsMenuItem, Menu, MenuBuilder, MenuEvent,
     MenuItem, MenuItemBuilder, MenuItemKind, PredefinedMenuItem, SubmenuBuilder, HELP_SUBMENU_ID,
@@ -15,11 +16,11 @@ use tauri::menu::{
 
 use tauri::{AppHandle, Emitter, EventTarget, Listener, Manager, Wry};
 
-use crate::settings::keymap;
+use crate::app::windows;
+use crate::settings::keymap::{self, Style};
 use crate::settings::{
     AnimationSetting, Change, CommandLineEditing, Settings, SettingsStore, ThemeSetting,
 };
-use crate::app::windows;
 
 /// The Theme setting's menu items (THM-01), in menu order.
 const THEMES: [(&str, ThemeSetting); 3] = [
@@ -59,15 +60,32 @@ struct Items {
     move_tab_to_new_window: MenuItem<Wry>,
     merge_all_windows: MenuItem<Wry>,
     hide_settings_notice: MenuItem<Wry>,
-    /// Enter Full Screen or Exit Full Screen; none while a shortcut is recorded.
-    full_screen: Option<PredefinedMenuItem<Wry>>,
+    /// Enter Full Screen or Exit Full Screen; none while a shortcut is recorded on a Mac.
+    full_screen: Option<FullScreen>,
     themes: Vec<CheckMenuItem<Wry>>,
     animations: Vec<CheckMenuItem<Wry>>,
     smooth_cursor: CheckMenuItem<Wry>,
-    secure_keyboard_entry: CheckMenuItem<Wry>,
+    /// Only a Mac has Secure Keyboard Entry.
+    secure_keyboard_entry: Option<CheckMenuItem<Wry>>,
     smart_command_line: CheckMenuItem<Wry>,
     smart_command_line_tab: CheckMenuItem<Wry>,
     vim_mode: CheckMenuItem<Wry>,
+}
+
+/// Enter or Exit Full Screen: AppKit's own item on a Mac, which gets the system's key; the app's
+/// own elsewhere, which Linux and Windows have none of.
+enum FullScreen {
+    Native(PredefinedMenuItem<Wry>),
+    Own(MenuItem<Wry>),
+}
+
+impl FullScreen {
+    fn set_text(&self, text: &str) {
+        let _ = match self {
+            FullScreen::Native(item) => item.set_text(text),
+            FullScreen::Own(item) => item.set_text(text),
+        };
+    }
 }
 
 /// The focused window as its page last said: where its active tab's smart command line stands
@@ -141,9 +159,9 @@ impl Items {
             let _ = item.set_checked(settings.animations == animations);
         }
         let _ = self.smooth_cursor.set_checked(settings.smooth_cursor);
-        let _ = self
-            .secure_keyboard_entry
-            .set_checked(settings.secure_keyboard_entry);
+        if let Some(item) = &self.secure_keyboard_entry {
+            let _ = item.set_checked(settings.secure_keyboard_entry);
+        }
         let _ = self
             .smart_command_line
             .set_checked(settings.smart_command_line);
@@ -180,7 +198,7 @@ impl Items {
     /// The item says what it will do, as macOS's own apps' does (USA-02).
     fn sync_full_screen(&self, on: bool) {
         if let Some(item) = &self.full_screen {
-            let _ = item.set_text(if on {
+            item.set_text(if on {
                 "Exit Full Screen"
             } else {
                 "Enter Full Screen"
@@ -319,38 +337,46 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         icon: app.default_window_icon().cloned(),
         ..Default::default()
     };
-    // As in Terminal, where it is most found (SEC-07).
-    let secure_keyboard_entry = check(
-        "secure-keyboard-entry",
-        keymap::find(&bindings, "secure-keyboard-entry").label,
-        settings.secure_keyboard_entry,
-    )?;
     // Item texts name the app explicitly so they read "Twominal" in dev builds too.
-    let app_menu = SubmenuBuilder::new(app, &name)
-        .item(&PredefinedMenuItem::about(
-            app,
-            Some(&format!("About {name}")),
-            Some(about),
-        )?)
-        .separator()
-        .item(&item("settings")?)
-        .separator()
-        .item(&secure_keyboard_entry)
-        .separator()
-        .item(&PredefinedMenuItem::services(app, None)?)
-        .separator()
-        .item(&*native("hide", &format!("Hide {name}"), &|| {
-            PredefinedMenuItem::hide(app, Some(&format!("Hide {name}")))
-        })?)
-        .item(&*native("hide-others", "Hide Others", &|| {
-            PredefinedMenuItem::hide_others(app, None)
-        })?)
-        .item(&PredefinedMenuItem::show_all(app, None)?)
-        .separator()
-        .item(&*native("quit", &format!("Quit {name}"), &|| {
-            PredefinedMenuItem::quit(app, Some(&format!("Quit {name}")))
-        })?)
-        .build()?;
+    let about = PredefinedMenuItem::about(app, Some(&format!("About {name}")), Some(about))?;
+    // A Mac has the app's own menu; Linux and Windows keep its items in Shell and Help.
+    let mac = Style::HERE == Style::Mac;
+    // As in Terminal, where it is most found (SEC-07).
+    let secure_keyboard_entry = mac
+        .then(|| {
+            check(
+                "secure-keyboard-entry",
+                keymap::find(&bindings, "secure-keyboard-entry").label,
+                settings.secure_keyboard_entry,
+            )
+        })
+        .transpose()?;
+    let app_menu = match &secure_keyboard_entry {
+        Some(secure_keyboard_entry) => Some(
+            SubmenuBuilder::new(app, &name)
+                .item(&about)
+                .separator()
+                .item(&item("settings")?)
+                .separator()
+                .item(secure_keyboard_entry)
+                .separator()
+                .item(&PredefinedMenuItem::services(app, None)?)
+                .separator()
+                .item(&*native("hide", &format!("Hide {name}"), &|| {
+                    PredefinedMenuItem::hide(app, Some(&format!("Hide {name}")))
+                })?)
+                .item(&*native("hide-others", "Hide Others", &|| {
+                    PredefinedMenuItem::hide_others(app, None)
+                })?)
+                .item(&PredefinedMenuItem::show_all(app, None)?)
+                .separator()
+                .item(&*native("quit", &format!("Quit {name}"), &|| {
+                    PredefinedMenuItem::quit(app, Some(&format!("Quit {name}")))
+                })?)
+                .build()?,
+        ),
+        None => None,
+    };
 
     let smart_command_line = check(
         "smart-command-line",
@@ -369,7 +395,7 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         settings.command_line_editing == CommandLineEditing::Vim,
     )?;
     // Custom close items: the predefined Close Window would take ⌘W from Close Tab.
-    let shell = SubmenuBuilder::new(app, "Shell")
+    let mut shell = SubmenuBuilder::new(app, "Shell")
         .item(&item("new-window")?)
         .item(&item("new-tab")?)
         .item(&item("new-private-tab")?)
@@ -381,8 +407,15 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         .item(&item("abbreviations")?)
         .separator()
         .item(&item("close-tab")?)
-        .item(&item("close-window")?)
-        .build()?;
+        .item(&item("close-window")?);
+    if !mac {
+        shell = shell
+            .separator()
+            .item(&item("settings")?)
+            .separator()
+            .item(&labelled("quit", &format!("Quit {name}"))?);
+    }
+    let shell = shell.build()?;
 
     let find = SubmenuBuilder::new(app, "Find")
         .item(&item("find")?)
@@ -390,17 +423,24 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         .item(&item("find-previous")?)
         .build()?;
     // Undo and Redo act on the smart command line (SCL-51, SCL-60), so they are our own items.
-    let edit = SubmenuBuilder::new(app, "Edit")
+    // Off the Mac, Paste is too: the system's would take Ctrl+V from the terminal.
+    let mut edit = SubmenuBuilder::new(app, "Edit")
         .item(&item("undo")?)
         .item(&item("redo")?)
-        .separator()
-        .item(&*native("cut", "Cut", &|| {
+        .separator();
+    if mac {
+        edit = edit.item(&*native("cut", "Cut", &|| {
             PredefinedMenuItem::cut(app, None)
-        })?)
+        })?);
+    }
+    let paste: Box<dyn IsMenuItem<Wry>> = if mac {
+        native("paste", "Paste", &|| PredefinedMenuItem::paste(app, None))?
+    } else {
+        Box::new(item("paste")?)
+    };
+    let edit = edit
         .item(&item("copy")?)
-        .item(&*native("paste", "Paste", &|| {
-            PredefinedMenuItem::paste(app, None)
-        })?)
+        .item(&*paste)
         .item(&item("select-all")?)
         .item(&item("copy-mode")?)
         .separator()
@@ -446,11 +486,22 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         .build()?;
     let hide_settings_notice = item("hide-settings-notice")?;
     // AppKit's own, so it gets the system's key, but its title is ours to keep right.
-    let full_screen = (!recording)
-        .then(|| PredefinedMenuItem::fullscreen(app, Some("Enter Full Screen")))
-        .transpose()?;
+    let full_screen = if !mac {
+        Some(FullScreen::Own(labelled(
+            "fullscreen",
+            "Enter Full Screen",
+        )?))
+    } else if !recording {
+        Some(FullScreen::Native(PredefinedMenuItem::fullscreen(
+            app,
+            Some("Enter Full Screen"),
+        )?))
+    } else {
+        None
+    };
     let full_screen_item: Box<dyn IsMenuItem<Wry>> = match &full_screen {
-        Some(item) => Box::new(item.clone()),
+        Some(FullScreen::Native(item)) => Box::new(item.clone()),
+        Some(FullScreen::Own(item)) => Box::new(item.clone()),
         None => Box::new(labelled("fullscreen", "Enter Full Screen")?),
     };
     let view = SubmenuBuilder::new(app, "View")
@@ -477,11 +528,17 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
     // In the order macOS gives a window's tabs (USA-02).
     let move_tab_to_new_window = item("move-tab-to-new-window")?;
     let merge_all_windows = item("merge-all-windows")?;
-    let window = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
-        .item(&*native("minimize", "Minimize", &|| {
-            PredefinedMenuItem::minimize(app, None)
-        })?)
-        .maximize()
+    let mut window = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window");
+    window = if mac {
+        window
+            .item(&*native("minimize", "Minimize", &|| {
+                PredefinedMenuItem::minimize(app, None)
+            })?)
+            .maximize()
+    } else {
+        window.item(&item("minimize")?)
+    };
+    let mut window = window
         .separator()
         .item(&item("show-prev-tab")?)
         .item(&item("show-next-tab")?)
@@ -492,18 +549,28 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         .item(&item("next-tab")?)
         .item(&go_to_tab.build()?)
         .item(&item("move-tab-left")?)
-        .item(&item("move-tab-right")?)
-        .separator()
-        .item(&PredefinedMenuItem::bring_all_to_front(app, None)?)
-        .build()?;
+        .item(&item("move-tab-right")?);
+    if mac {
+        window = window
+            .separator()
+            .item(&PredefinedMenuItem::bring_all_to_front(app, None)?);
+    }
+    let window = window.build()?;
 
-    let help = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
+    let mut help = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
         .item(&item("keyboard-shortcuts")?)
-        .item(&item("welcome-tour")?)
-        .build()?;
+        .item(&item("welcome-tour")?);
+    if !mac {
+        help = help.separator().item(&about);
+    }
+    let help = help.build()?;
 
-    let menu: Menu<Wry> = MenuBuilder::new(app)
-        .items(&[&app_menu, &shell, &edit, &view, &window, &help])
+    let mut menu = MenuBuilder::new(app);
+    if let Some(app_menu) = &app_menu {
+        menu = menu.item(app_menu);
+    }
+    let menu: Menu<Wry> = menu
+        .items(&[&shell, &edit, &view, &window, &help])
         .build()?;
     app.set_menu(menu)?;
     Ok(Items {
@@ -638,13 +705,48 @@ const SETTINGS_ACTIONS: [&str; 10] = [
     "show-next-tab",
 ];
 
-/// Whether the Settings window takes action `id` while it is in front.
+/// Whether the Settings window takes action `id` while it is in front. Paste comes as an action
+/// only off the Mac, where it is the app's own item.
 fn for_settings(id: &str) -> bool {
-    SETTINGS_ACTIONS.contains(&id) || id.starts_with("select-tab-")
+    SETTINGS_ACTIONS.contains(&id) || id.starts_with("select-tab-") || id == "paste"
 }
 
 pub fn handle(app: &AppHandle, event: MenuEvent) {
-    activate(app, event.id().as_ref());
+    if first_of_two(event.id().as_ref(), Way::Menu) {
+        activate(app, event.id().as_ref());
+    }
+}
+
+/// Where a menu action came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// The menu: chosen, or its shortcut.
+    Menu,
+    /// A shortcut pressed in a page, which sent it on through [`menu_key`].
+    Page,
+}
+
+/// How long after one way an action comes, it coming the other way is the same key press.
+const SAME_PRESS: Duration = Duration::from_millis(150);
+
+/// Whether action `id`, from `from`, is a press of its own rather than the other way the same
+/// press came. Off the Mac, a shortcut may reach both the menu and the page, which can't tell
+/// whether the menu had it; a key held down repeats one way only.
+fn first_of_two(id: &str, from: Way) -> bool {
+    static LAST: Mutex<Option<(String, Way, Instant)>> = Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let repeat = last.as_ref().is_some_and(|(last_id, last_from, at)| {
+        last_id == id && *last_from != from && now.duration_since(*at) < SAME_PRESS
+    });
+    if repeat {
+        *last = None;
+        return false;
+    }
+    *last = Some((id.to_owned(), from, now));
+    true
 }
 
 /// A menu item's ⌃ or ⌥ shortcut, pressed in a page (USA-02). WKWebView gives the page every key
@@ -666,7 +768,9 @@ pub fn menu_key(app: AppHandle, id: String) {
         }
         _ => return,
     }
-    activate(&app, &id);
+    if first_of_two(&id, Way::Page) {
+        activate(&app, &id);
+    }
 }
 
 /// The item `id`, in `items` or the submenus in them.
@@ -696,6 +800,27 @@ fn activate(app: &AppHandle, id: &str) {
     }
     if id == "merge-all-windows" {
         merge_all_windows(app);
+        return;
+    }
+    // The app's own items off the Mac, where Linux and Windows have none for them.
+    if id == "quit" {
+        if windows::allow_quit(app) {
+            app.exit(0);
+        }
+        return;
+    }
+    if matches!(id, "minimize" | "fullscreen") {
+        let focused = app
+            .webview_windows()
+            .into_values()
+            .find(|window| window.is_focused().unwrap_or(false));
+        if let Some(window) = focused {
+            let _ = if id == "minimize" {
+                window.minimize()
+            } else {
+                window.set_fullscreen(!window.is_fullscreen().unwrap_or(false))
+            };
+        }
         return;
     }
     if let Some(&(_, theme)) = THEMES.iter().find(|(theme_id, _)| *theme_id == id) {
@@ -843,7 +968,19 @@ mod tests {
             assert_eq!(keymap::find(&bindings, id).kind, Kind::Custom, "{id}");
         }
         assert!(for_settings("select-tab-3"));
+        assert!(for_settings("paste"));
         assert!(!for_settings("new-tab"));
         assert!(!for_settings("find"));
+    }
+
+    #[test]
+    fn a_press_that_comes_both_ways_acts_once() {
+        assert!(first_of_two("zoom-in", Way::Page));
+        assert!(!first_of_two("zoom-in", Way::Menu), "the same press");
+        assert!(first_of_two("zoom-in", Way::Menu), "the next press");
+        assert!(first_of_two("zoom-in", Way::Menu), "held down, it repeats");
+        assert!(first_of_two("zoom-out", Way::Page), "another action");
+        std::thread::sleep(SAME_PRESS);
+        assert!(first_of_two("zoom-out", Way::Menu), "later, another press");
     }
 }

@@ -55,6 +55,7 @@ import {
 } from "./input.js";
 import {
   Channel,
+  MAC,
   closeWindow,
   destroyWindow,
   invoke,
@@ -72,6 +73,7 @@ import { perf, startRecording } from "./perf.js";
 import { ScrollTracker } from "./scroll.js";
 import { Announcer, Reader, ScreenText, afterPaint, copyAnnouncement } from "./screen-reader.js";
 import { createSettingsStore } from "./settings-store.js";
+import { commandKey } from "./shortcuts.js";
 import { Splash } from "./splash.js";
 import { adoptFields, canMove, insertionIndex, tabState } from "./tab-move.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
@@ -104,6 +106,18 @@ store.watch(
   (state) => state.appearance,
   (appearance) => changeAppearance(document.documentElement, appearance, document),
 );
+
+/** Writes each shortcut the page names, `data-shortcut`, as the keymap has it now: in a `kbd`,
+ * or at the end of a button's title. */
+function showShortcuts(keymap) {
+  for (const element of document.querySelectorAll("[data-shortcut]")) {
+    const keys = keymap.find((binding) => binding.id === element.dataset.shortcut)?.display ?? "";
+    if (element.tagName === "KBD") element.textContent = keys;
+    else element.title = element.title.replace(/ \(.*\)$/, "") + (keys ? ` (${keys})` : "");
+  }
+}
+showShortcuts(store.keymap);
+store.watch((state) => state.keymap, showShortcuts);
 // Animations and the cursor blink pause while the window can't be seen (ANI-06).
 watchVisibility(document);
 
@@ -1078,6 +1092,8 @@ function sendTo(tab, data) {
 // Which Option keys are down; each is Meta or Character by its setting (TERM-12).
 const optionDown = { AltLeft: false, AltRight: false };
 let metaDown = false;
+/** The key that, held, shows links to click (TERM-11): ⌘ on a Mac, Ctrl elsewhere. */
+const COMMAND_KEY = MAC ? "Meta" : "Control";
 
 /**
  * Carries out where a key goes (§6 rule 1), as input.js decides from the window as the key finds
@@ -1099,7 +1115,7 @@ function onKey(event) {
     tabBar.cancelDrag();
     return;
   }
-  if (event.key === "Meta") {
+  if (event.key === COMMAND_KEY) {
     metaDown = true;
     if (pointer.inside) hoverLink(pointerCell());
   }
@@ -1385,6 +1401,23 @@ input.addEventListener("paste", (event) => {
   splash?.dismiss();
   pasteText(tabs.active, event.clipboardData?.getData("text/plain"));
 });
+
+/**
+ * Pastes what the clipboard holds, for Paste off the Mac, which is the app's own menu item: the
+ * system's would take Ctrl+V from the terminal. A text field in front, such as the find field,
+ * takes it instead, as the system's Paste would give it.
+ */
+function pasteFromClipboard() {
+  const tab = tabs.active;
+  const field = document.activeElement;
+  invoke("clipboard_read_text")
+    .then((text) => {
+      if (!text) return;
+      if (field !== input && field?.matches?.("input, textarea")) document.execCommand("insertText", false, text);
+      else if (tab) pasteText(tab, text);
+    })
+    .catch((error) => console.warn(error));
+}
 
 function pasteText(tab, text) {
   const to = routePaste(text, { tab, sclOn: store.settings.smartCommandLine });
@@ -2058,7 +2091,7 @@ async function offerImport() {
   const one = files.length === 1 && files[0].count === 1;
   const confirmed = await confirmDialog(confirmElement, {
     title: "Import your shell history?",
-    message: `Twominal found ${one ? "a command" : "commands"} you ran before: ${found}. Imported, they come up in suggestions, with ↑ and with ⌃R. The files are left as they are.`,
+    message: `Twominal found ${one ? "a command" : "commands"} you ran before: ${found}. Imported, they come up in suggestions, with ↑ and with ${MAC ? "⌃R" : "Ctrl+R"}. The files are left as they are.`,
     confirm: "Import",
     cancel: "Not Now",
   });
@@ -2620,7 +2653,7 @@ function showCopyLink(tab) {
 }
 
 document.addEventListener("keyup", (event) => {
-  if (event.key === "Meta") {
+  if (event.key === COMMAND_KEY) {
     metaDown = false;
     clearLink();
   }
@@ -2729,8 +2762,8 @@ document.addEventListener("mousemove", (event) => {
   }
   const at = cellFromPoint(event.clientX, event.clientY);
   // ⌘ may have gone down while another window had focus.
-  metaDown = event.metaKey;
-  if (event.metaKey) hoverLink(at);
+  metaDown = commandKey(event);
+  if (metaDown) hoverLink(at);
   else clearLink();
   if (!tab.copy && !event.shiftKey && wantsReport("move", tab.view.mode, false) && cellKey(at) !== lastMotion) {
     lastMotion = cellKey(at);
@@ -2938,7 +2971,7 @@ function showLink(tab, link) {
     linkTarget.hidden = true;
     return;
   }
-  showTarget(link.target, link.refused ?? (link.reveals ? "⌘-click shows it in the Finder" : null));
+  showTarget(link.target, link.refused ?? (link.reveals ? (MAC ? "⌘-click shows it in the Finder" : "Ctrl-click shows it in its folder") : null));
 }
 
 /**
@@ -3059,6 +3092,7 @@ const runAction = createActionRouter({
   undo: () => !tabs.active?.copy && undo(tabs.active),
   redo: () => !tabs.active?.copy && undo(tabs.active, true),
   copy: () => copy(),
+  paste: () => pasteFromClipboard(),
   "select-all": () => {
     leaveCopyMode(tabs.active);
     selectAll();

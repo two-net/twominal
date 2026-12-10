@@ -98,7 +98,9 @@ impl Drop for EditBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -167,6 +169,7 @@ mod tests {
         assert_eq!(editor_line(Some(" "), file), editor_line(None, file));
     }
 
+    #[cfg(unix)]
     #[test]
     fn buffers_are_private_named_for_the_shell_and_cleaned_up() {
         let temp = std::env::temp_dir().join(format!("twominal-editor-{}", std::process::id()));

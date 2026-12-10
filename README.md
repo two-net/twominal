@@ -1,6 +1,6 @@
 # Twominal
 
-A macOS terminal for the account's shell, usually zsh or bash. It adds a fish-style command line (suggestions, highlighting, completions, history), Vim keys, themes, and ligatures.
+A terminal for macOS, Linux and Windows, for the account's shell, usually zsh or bash. It adds a fish-style command line (suggestions, highlighting, completions, history), Vim keys, themes, and ligatures.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="tests/screenshots/dark-sample@2x.png">
@@ -10,6 +10,26 @@ A macOS terminal for the account's shell, usually zsh or bash. It adds a fish-st
 The screenshot is a screenshot test's reference, in the reader's theme, so `capture.mjs --update` keeps it current.
 
 Tauri v2, with Rust in `src-tauri/` and plain HTML, CSS, and JavaScript in `src/`. Building needs no Node toolchain. Requirements and acceptance tests are in [SRS.md](SRS.md).
+
+## Install
+
+On macOS 26 or later, or Linux on x86-64:
+
+```sh
+curl -fsSL https://github.com/two-net/twominal/releases/latest/download/install.sh | sh
+```
+
+On Windows 10 or 11, in PowerShell:
+
+```powershell
+irm https://github.com/two-net/twominal/releases/latest/download/install.ps1 | iex
+```
+
+The scripts check the download against the release's `SHA256SUMS`. Running one again updates Twominal, and `| sh -s -- v0.1.0` installs a given release (in PowerShell, `& ([scriptblock]::Create((irm …/install.ps1))) v0.1.0`).
+
+- **macOS:** `Twominal.app` goes in `/Applications`, or in `~/Applications` when `/Applications` is not writable. Twominal is signed ad hoc, without a Developer ID, so macOS will not open a copy downloaded with a browser. Files curl downloads are not quarantined, so macOS opens this one.
+- **Linux:** the `.deb` goes in with apt, or the `.rpm` with dnf or zypper, through sudo, and the package manager brings in WebKitGTK. Elsewhere, or with `TWOMINAL_PACKAGE=appimage`, the AppImage goes in `~/.local/bin/twominal`; it needs FUSE 2 (`libfuse2`).
+- **Windows:** the installer puts Twominal in `%LOCALAPPDATA%\Twominal` for the current user, with a Start menu shortcut, and needs no administrator. It is not code-signed, so Windows warns before running a copy downloaded with a browser; PowerShell's download carries no such mark. Settings ▸ Apps removes it.
 
 ## Develop
 
@@ -25,6 +45,20 @@ Universal app, for Apple silicon and Intel:
 rustup target add x86_64-apple-darwin    # once
 cargo tauri build --target universal-apple-darwin
 ```
+
+On Linux, with WebKitGTK's headers (the packages `ci.yml` installs), `cargo tauri build` makes the `.deb`, `.rpm` and AppImage; on Windows, it makes the installers.
+
+## Release
+
+Set the version in `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, run `cargo check` in `src-tauri/` so `Cargo.lock` follows, and commit all three. Then push a matching tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+`.github/workflows/ci.yml` runs the tests and builds on macOS, Linux and Windows, then publishes a release with the universal app signed ad hoc (`Twominal.app.tar.gz`), the Linux packages (`Twominal_amd64.deb`, `Twominal_x86_64.rpm`, `Twominal_amd64.AppImage`), the Windows installer (`Twominal_x64-setup.exe`), `install.sh`, `install.ps1`, and `SHA256SUMS`. Nothing is published unless all three build. A tag with a hyphen, such as `v0.2.0-beta.1`, makes a pre-release. Run by hand from the Actions tab, the workflow tests and builds without publishing, and keeps the builds as the run's artifacts.
+
+Windows runs only the platform layer's tests, since the others start Unix shells; all of them are compiled there. The page's tests run on macOS.
 
 ## Test
 
@@ -61,16 +95,16 @@ cd src-tauri && cargo +nightly fuzz run -s none output -- -dict=fuzz/output.dict
 
 | What | Where |
 |---|---|
-| Settings (`settings.toml`) | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/` |
-| History (`history.jsonl`) and app state | `~/Library/Application Support/com.two.twominal/` |
+| Settings (`settings.toml`) | `$XDG_CONFIG_HOME/twominal/`, else `~/.config/twominal/`; on Windows `%APPDATA%\twominal\` |
+| History (`history.jsonl`) and app state | `~/Library/Application Support/com.two.twominal/`; on Linux `$XDG_DATA_HOME/com.two.twominal/`, else `~/.local/share/com.two.twominal/`; on Windows `%APPDATA%\com.two.twominal\` |
 | Shell integration scripts | `shell-integration/` in that support folder |
-| Crash reports | `~/Library/Logs/Twominal/` (newest 20) |
+| Crash reports | `~/Library/Logs/Twominal/`; on Linux `$XDG_STATE_HOME/twominal/logs/`, else `~/.local/state/twominal/logs/`; on Windows `%LOCALAPPDATA%\Twominal\Logs\` (newest 20) |
 
 These are readable by their owner only, and Twominal puts that back if a file is opened up. Private tabs (⇧⌘N) are stored in none of them and do not reopen. On first launch Twominal can import `~/.zsh_history` and `~/.bash_history`; it only reads them.
 
-Crash reports stay on this Mac. There is no updater, analytics, or upload. Native crashes are reported by macOS, in `~/Library/Logs/DiagnosticReports/`.
+Crash reports stay on this computer. There is no updater, analytics, or upload. Native crashes are kept by the system: macOS in `~/Library/Logs/DiagnosticReports/`, Windows in Reliability Monitor.
 
-While a program reads input without echoing it, as a password prompt does, the smart command line steps aside: every key goes to the program, and nothing is suggested or stored. A paste with a line break asks before it is sent. Programs may write the clipboard, unless `advanced.allow-clipboard-writes` is off, and cannot read it. Holding ⌘ shows the real target of the link under the pointer.
+While a program reads input without echoing it, as a password prompt does, the smart command line steps aside: every key goes to the program, and nothing is suggested or stored. A paste with a line break asks before it is sent. Programs may write the clipboard, unless `advanced.allow-clipboard-writes` is off, and cannot read it. Holding ⌘ (Ctrl on Linux and Windows) shows the real target of the link under the pointer.
 
 ## Settings
 
@@ -176,7 +210,15 @@ SRS [§6](SRS.md#6-architecture-overview) is the architecture. Each component's 
 
 Twominal runs on macOS 26 and later, on Apple silicon and on the Intel Macs that macOS 26 still supports. `bundle.macOS.minimumSystemVersion` in `tauri.conf.json` is macOS 26, and macOS will not open the app on an older release. The page uses anything newer only after checking that WebKit has it.
 
-Only `platform/` knows the app is on macOS. Elsewhere the system is reached through plain Rust types. The backend is type-checked for Linux against WebKitGTK:
+It also runs on Linux on x86-64, with WebKitGTK 4.1 (Ubuntu 22.04, Debian 12, Fedora 38 and later), under X11 or Wayland; and on Windows 10 and 11 on x64 (or Arm, emulated), with WebView2. There:
+
+- Shortcuts are those of GNOME Terminal and Windows Terminal: Ctrl+Shift and a key for the app (Ctrl+Shift+T, Ctrl+Shift+C, Ctrl+Shift+V), so Ctrl and a key reach the programs. The Keyboard Shortcuts sheet and Settings show them written out. A `Cmd` in the settings file means Ctrl.
+- Alt is Meta as Option is on a Mac, by the same settings; AltGr types its characters.
+- Closing the last window quits, and the menu has no app menu: Settings and Quit are in Shell, About in Help. Secure Keyboard Entry is macOS's alone.
+- Windows has no shell Twominal integrates with by default: the smart command line steps aside, and PowerShell, Command Prompt, Git's Bash and WSL run as plain terminals. The default is PowerShell 7 if installed, else Windows PowerShell.
+- On Linux, dragging a tab out to a new window can't place it under the pointer, since Wayland keeps window positions to itself.
+
+Only `platform/` knows which system the app is on. Elsewhere the system is reached through plain Rust types, and the page asks `ipc.js` whether it is on a Mac. The backend is type-checked for Linux against WebKitGTK:
 
 ```sh
 docker build -t twominal-linux tests/linux
@@ -193,11 +235,13 @@ Each crate is here on purpose (SRS ARC-07). Several are already brought in by Ta
 | `serde`, `serde_json` | Messages to the page, and the app state file. |
 | `alacritty_terminal` | Parser, grid, scrollback, reflow, and the pseudo-terminal. |
 | `polling` | Wake the pseudo-terminal event loop. |
-| `libc` | macOS process queries, the login shell, and the settings-file watch. |
+| `libc` | Process queries on macOS and Linux, the login shell, and the settings-file watch. |
 | `toml_edit` | Read `settings.toml` and write it back with comments and layout kept. |
 | `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services. |
 | `raw-window-handle` | Hand a window from App and UI to the platform layer. |
 | `objc2-core-foundation`, `objc2-core-text` | List installed monospaced fonts. |
+| `gtk`, `gdk`, `gio`, `glib`, `pango` | The platform layer's Linux services: clipboard, file dialogs, fonts, appearance, opening files. Tauri already uses them. |
+| `windows` | The platform layer's Windows services: processes, clipboard, file dialogs, fonts, appearance, opening files. Tauri already uses it. |
 | `muda` (tests only) | Check that every default shortcut parses. |
 | `unicode-width` (tests only) | Check command-line cell widths against the Terminal Core. |
 | `libfuzzer-sys` (fuzzing only) | Fuzz the Terminal Core. Built only by the crate in `src-tauri/fuzz/`. |

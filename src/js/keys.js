@@ -4,6 +4,8 @@
 //
 // Interface: encodeKey, metaChar, optionIsMeta.
 
+import { MAC } from "./ipc.js";
+
 const CSI = "\x1b[";
 const SS3 = "\x1bO";
 
@@ -55,12 +57,15 @@ export function optionIsMeta(down, settings) {
  * of another sequence; text is typed as ever.
  *
  * @param {{key: string, code: string, ctrlKey: boolean, altKey: boolean, shiftKey: boolean, metaKey: boolean}} event
- * @param {{appCursor?: boolean, appKeypad?: boolean, disambiguate?: boolean, optionAsMeta?: boolean, layout?: Record<string, [string, string]>}} mode
+ * @param {{appCursor?: boolean, appKeypad?: boolean, disambiguate?: boolean, optionAsMeta?: boolean, layout?: Record<string, [string, string]>, pc?: boolean}} mode
+ *   `pc`: keys as Linux and Windows report them, on any computer, for tests
  */
 export function encodeKey(event, mode = {}) {
   const { key, code, ctrlKey: ctrl, altKey: alt, shiftKey: shift, metaKey: cmd } = event;
   // ⌘ shortcuts belong to the menu and the system.
   if (cmd) return null;
+  // AltGr types a character, though Windows reports it as Ctrl and Alt held.
+  if ((mode.pc ?? !MAC) && event.getModifierState?.("AltGraph")) return null;
 
   const meta = alt && Boolean(mode.optionAsMeta);
   const withMeta = (bytes) => (meta ? "\x1b" + bytes : bytes);
@@ -123,10 +128,12 @@ export function encodeKey(event, mode = {}) {
  * goes with, rather than the special one Option itself would type (TERM-12).
  *
  * @param {{code: string, shiftKey: boolean}} event
- * @param {{layout?: Record<string, [string, string]>}} mode
+ * @param {{layout?: Record<string, [string, string]>, pc?: boolean}} mode
  */
 export function metaChar(event, mode = {}) {
-  const { code, shiftKey: shift } = event;
+  const { key, code, shiftKey: shift } = event;
+  // Off the Mac, Alt leaves the key's character as it is.
+  if ((mode.pc ?? !MAC) && [...(key ?? "")].length === 1) return key;
   return mode.layout?.[code]?.[shift ? 1 : 0] ?? usChar(code, shift);
 }
 

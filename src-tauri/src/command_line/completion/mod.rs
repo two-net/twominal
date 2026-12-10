@@ -703,6 +703,7 @@ fn shared_prefix<'a>(a: &'a str, b: &str) -> &'a str {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -718,7 +719,10 @@ mod tests {
 
     fn file(path: PathBuf, mode: u32) {
         fs::write(&path, b"").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        #[cfg(windows)]
+        let _ = mode;
     }
 
     #[test]

@@ -350,8 +350,14 @@ mod tests {
         };
 
         // The keys typed meanwhile are the program's.
-        let read = "read -r typed; printf %s \"$typed\" > typed";
+        let read = "printf x > started; read -r typed; printf %s \"$typed\" > typed";
         session.sessions.run_at_prompt(1, read.into()).unwrap();
+        if !cfg!(target_os = "macos") {
+            // An Enter typed before the program set the terminal to read lines stays a CR on
+            // Linux, where macOS reads what waits again, so `read` would wait on. No one types
+            // that fast: here the keys come once it has started.
+            session.until("the program to start", |s| s.read("started") == "x");
+        }
         session.type_keys(b"to the program\r");
         back(&mut session, "the program to read", &|s| {
             s.read("typed") == "to the program"

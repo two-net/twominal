@@ -775,7 +775,7 @@ fn navigation_guard(app: &AppHandle) -> impl Fn(&Url) -> bool + Send + 'static {
 }
 
 fn stays_in_app(url: &Url, dev: Option<&Url>) -> bool {
-    (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+    crate::platform::is_app_page(url.scheme(), url.host_str())
         || dev.is_some_and(|dev| url.origin() == dev.origin())
 }
 
@@ -786,12 +786,23 @@ mod tests {
     #[test]
     fn pages_never_leave_the_app() {
         let url = |text: &str| Url::parse(text).unwrap();
-        assert!(stays_in_app(&url("tauri://localhost/index.html"), None));
+        let app = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        assert!(stays_in_app(&url(&format!("{app}/index.html")), None));
         assert!(stays_in_app(
-            &url("tauri://localhost/settings.html#text"),
+            &url(&format!("{app}/settings.html#text")),
             None
         ));
+        let other = if cfg!(windows) {
+            "tauri://localhost/"
+        } else {
+            "http://tauri.localhost/"
+        };
         for elsewhere in [
+            other,
             "https://example.com/",
             "http://localhost/",
             "tauri://example.com/",

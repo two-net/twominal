@@ -99,7 +99,7 @@ pub fn click(link: Link, shown: &str) -> Result<Click, String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

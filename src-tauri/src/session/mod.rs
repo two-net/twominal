@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use self::hook::{Ctx, Hook, ShellEvent};
 use crate::perf;
-use crate::platform::{self, Command, PtyFile, PtySpec, Spawned, Tty, Wake, Waker};
+use crate::platform::{self, Command, PtySpec, Spawned, Tty, Wake, Waker};
 use crate::settings::theme::TerminalColors;
 use self::shell::markers::{Marker, MarkerFilter};
 use self::shell::names::ShellNames;
@@ -504,26 +504,21 @@ impl EventListener for Listener {
 
 /// The pseudo-terminal as alacritty's event loop sees it: the same, except that its output
 /// passes the query and prompt-marker filters on the way to the parser, and that what can't reach
-/// a program that has gone is dropped.
+/// a program that has gone is dropped. It is its own reader and writer, as both go through `pty`.
 struct FilteredPty {
     /// First, so that on a panic, the worker hears of it before `pty` waits for the shell.
     reader: FilteredReader,
     pty: Pty,
-    writer: PtyWriter,
+    /// Counts the bytes written, or dropped, for the worker to tell how many still wait.
+    written: Arc<AtomicU64>,
 }
 
 /// Writes to the master side. Once no program has the terminal open, as when one exits just after
 /// a query, a write fails, and alacritty's event loop would stop on that before it reports the
 /// exit: the bytes, which have nowhere to go, are dropped instead.
-struct PtyWriter {
-    file: PtyFile,
-    /// Counts the bytes written, or dropped, for the worker to tell how many still wait.
-    written: Arc<AtomicU64>,
-}
-
-impl Write for PtyWriter {
+impl Write for FilteredPty {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let wrote = match self.file.write(buf) {
+        let wrote = match self.pty.writer().write(buf) {
             Err(err) if platform::terminal_closed(&err) => Ok(buf.len()),
             result => result,
         };
@@ -534,13 +529,9 @@ impl Write for PtyWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.pty.writer().flush()
     }
 }
-
-/// The key alacritty's event loop reads the pseudo-terminal under, its private
-/// `PTY_READ_WRITE_TOKEN`: any readable event under it has the loop read.
-const PTY_KEY: usize = 0;
 
 /// Reads the pseudo-terminal's output through the filters, and sends what they find to the
 /// worker before handing the output on. Replies keep their order with those to queries later in
@@ -552,8 +543,6 @@ const PTY_KEY: usize = 0;
 /// worker has answered, it wakes the loop through `wake`, which the loop polls with the
 /// pseudo-terminal, and the reader goes on with the output after the query.
 struct FilteredReader {
-    /// The master side, shared with the pseudo-terminal.
-    file: PtyFile,
     filters: Filters,
     /// Filtered output not yet handed on, from `pos`.
     out: Vec<u8>,
@@ -568,6 +557,9 @@ struct FilteredReader {
     rest: Vec<u8>,
     /// Whether the worker is answering such a query.
     paused: bool,
+    /// Whether the program has exited, so that what is left is read once and no answer is
+    /// awaited.
+    exited: bool,
     /// Readable once the worker has, and never blocks.
     wake: Wake,
     waker: Arc<Waker>,
@@ -656,8 +648,6 @@ impl Filters {
 impl FilteredPty {
     fn new(
         pty: Pty,
-        reader: PtyFile,
-        writer: PtyFile,
         worker: Sender<WorkerMsg>,
         token: Option<&str>,
         output: Arc<AtomicU64>,
@@ -665,7 +655,6 @@ impl FilteredPty {
     ) -> io::Result<Self> {
         let (wake, waker) = platform::wake_pipe()?;
         let reader = FilteredReader {
-            file: reader,
             filters: Filters::new(token),
             out: Vec::new(),
             pos: 0,
@@ -675,17 +664,14 @@ impl FilteredPty {
             output,
             rest: Vec::new(),
             paused: false,
+            exited: false,
             wake,
             waker: Arc::new(waker),
         };
-        let writer = PtyWriter {
-            file: writer,
-            written,
-        };
         Ok(Self {
-            pty,
             reader,
-            writer,
+            pty,
+            written,
         })
     }
 }
@@ -726,18 +712,26 @@ impl FilteredReader {
     }
 }
 
-impl Read for FilteredReader {
+/// Reads from the master side. Once no program has the terminal open, Linux fails a read where
+/// macOS ends the output. alacritty's event loop drops what it read but had yet to parse when a
+/// read fails, as it does when the terminal's lock is busy as the program exits: the end of the
+/// output counts as the end, so the last of it is shown.
+impl Read for FilteredPty {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.read_filtered(buf);
+        let read = match self.reader.read_from(self.pty.reader(), buf) {
+            Err(err) if platform::terminal_closed(&err) => Ok(0),
+            read => read,
+        };
         if read.as_ref().is_ok_and(|&n| n > 0) {
-            self.output.fetch_add(1, Ordering::SeqCst);
+            self.reader.output.fetch_add(1, Ordering::SeqCst);
         }
         read
     }
 }
 
 impl FilteredReader {
-    fn read_filtered(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Reads output from `pty` into `buf` through the filters.
+    fn read_from(&mut self, pty: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.pos < self.out.len() {
                 let rest = &self.out[self.pos..];
@@ -753,8 +747,9 @@ impl FilteredReader {
                 return Ok(len);
             }
             if self.paused {
-                // Ending the read lets the worker lock the terminal and answer.
-                if !self.wake.woken() {
+                // Ending the read lets the worker lock the terminal and answer. Once the program
+                // has exited, nothing reads the answer, and the rest of the output goes on.
+                if !self.wake.woken() && !self.exited {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 self.paused = false;
@@ -764,7 +759,7 @@ impl FilteredReader {
                 self.take_in(&rest);
                 continue;
             }
-            let got = self.file.read(buf)?;
+            let got = pty.read(buf)?;
             if got == 0 {
                 return Ok(0);
             }
@@ -789,8 +784,8 @@ impl FilteredReader {
 }
 
 impl EventedReadWrite for FilteredPty {
-    type Reader = FilteredReader;
-    type Writer = PtyWriter;
+    type Reader = Self;
+    type Writer = Self;
 
     unsafe fn register(
         &mut self,
@@ -802,7 +797,7 @@ impl EventedReadWrite for FilteredPty {
         // them registered.
         unsafe {
             self.pty.register(poll, interest, mode)?;
-            poll.add_with_mode(&self.reader.wake, PollEvent::readable(PTY_KEY), mode)
+            self.reader.wake.register(poll, mode)
         }
     }
 
@@ -816,30 +811,36 @@ impl EventedReadWrite for FilteredPty {
         // spinning on it.
         interest.readable &= !self.reader.paused;
         self.pty.reregister(poll, interest, mode)?;
-        poll.modify_with_mode(&self.reader.wake, PollEvent::readable(PTY_KEY), mode)
+        self.reader.wake.reregister(poll, mode)
     }
 
     fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
         self.pty.deregister(poll)?;
-        poll.delete(&self.reader.wake)
+        self.reader.wake.deregister(poll)
     }
 
-    fn reader(&mut self) -> &mut FilteredReader {
-        &mut self.reader
+    fn reader(&mut self) -> &mut Self {
+        self
     }
 
-    fn writer(&mut self) -> &mut PtyWriter {
-        &mut self.writer
+    fn writer(&mut self) -> &mut Self {
+        self
     }
 }
 
 impl EventedPty for FilteredPty {
     fn next_child_event(&mut self) -> Option<ChildEvent> {
         let event = self.pty.next_child_event();
-        if self.reader.paused && matches!(event, Some(ChildEvent::Exited(_))) {
-            // The event loop reads what is left once, then stops: with the answer first, the
-            // output after the query is in that read. Nothing holds the terminal meanwhile.
-            self.reader.wake.wait(Duration::from_secs(1));
+        if matches!(event, Some(ChildEvent::Exited(_))) {
+            if self.reader.paused {
+                // The event loop reads what is left once, then stops: with the answer first,
+                // the output after the query is in that read. Nothing holds the terminal
+                // meanwhile.
+                self.reader.wake.wait(Duration::from_secs(1));
+            }
+            // A query in what is left doesn't stop that read. Linux reads nothing once the
+            // program has closed the terminal until it exits, so all its last output is in it.
+            self.reader.exited = true;
         }
         event
     }
@@ -965,13 +966,7 @@ impl Sessions {
                 (Command::Direct(setup.command), setup.integration, setup.off)
             }
         };
-        let Spawned {
-            pty,
-            reader,
-            writer,
-            tty,
-            child,
-        } = platform::spawn_pty(
+        let Spawned { pty, tty, child } = platform::spawn_pty(
             PtySpec {
                 command,
                 cwd: options.cwd.clone(),
@@ -997,8 +992,6 @@ impl Sessions {
         let written = Arc::new(AtomicU64::new(0));
         let pty = FilteredPty::new(
             pty,
-            reader,
-            writer,
             tx.clone(),
             token.as_deref(),
             output.clone(),
@@ -2877,8 +2870,12 @@ mod tests {
     fn ends(pid: i32) -> bool {
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until {
+            #[cfg(unix)]
             // SAFETY: signal 0 only checks whether the process exists.
-            if unsafe { libc::kill(pid, 0) } != 0 {
+            let gone = unsafe { libc::kill(pid, 0) } != 0;
+            #[cfg(windows)]
+            let gone = platform::process_name(pid).is_none();
+            if gone {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -3188,7 +3185,9 @@ mod tests {
                     .any(|col| line[alacritty_terminal::index::Column(col)].c == 'd');
                 (marks.unwrap_or(0), done)
             });
-            if most.1 || Instant::now() > until {
+            // It trims on its turn after the output: one look may come between the two.
+            let trimmed = most.0 <= term_core::repair::MAX_MARKS;
+            if (most.1 && trimmed) || Instant::now() > until {
                 break most.0;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -3448,8 +3447,16 @@ mod tests {
             )
             .unwrap();
         let (text, code) = collect_until_exit(&rx);
+        // macOS's `login` names a login shell `-sh`; Linux gives it `-l` instead. The answer may
+        // wrap on the narrow screen.
+        let argv0 = if cfg!(target_os = "macos") {
+            "-sh"
+        } else {
+            "/bin/sh"
+        };
         assert!(
-            text.contains("<-sh /bin/sh xterm-256color Twominal>"),
+            text.replace('\n', "")
+                .contains(&format!("<{argv0} /bin/sh xterm-256color Twominal>")),
             "frames were: {text:?}"
         );
         assert_eq!(code, Some(0));

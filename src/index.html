@@ -11,7 +11,7 @@
   <body>
     <nav id="tabbar" aria-label="Tabs" hidden>
       <div class="tabs" role="tablist"></div>
-      <button class="new-tab" type="button" aria-label="New tab" title="New Tab (⌘T)">+</button>
+      <button class="new-tab" type="button" aria-label="New tab" title="New Tab (⌘T)" data-shortcut="new-tab">+</button>
     </nav>
 
     <main id="terminal-area">
@@ -77,11 +77,11 @@
         </li>
         <li>
           <h2>Themes</h2>
-          <p>Twominal follows your Mac’s light or dark appearance. Pick Dark or Light in View ▸ Theme to keep one.</p>
+          <p>Twominal follows your computer’s light or dark appearance. Pick Dark or Light in View ▸ Theme to keep one.</p>
         </li>
         <li>
           <h2>Vim</h2>
-          <p>The command line takes Vim’s keys, starting in Insert mode: <kbd>Esc</kbd> goes to Normal mode, and the Shell menu turns them off. Press <kbd>⇧⌘C</kbd> to move through scrollback the Vim way.</p>
+          <p>The command line takes Vim’s keys, starting in Insert mode: <kbd>Esc</kbd> goes to Normal mode, and the Shell menu turns them off. Press <kbd data-shortcut="copy-mode">⇧⌘C</kbd> to move through scrollback the Vim way.</p>
         </li>
       </ul>
       <form method="dialog" class="dialog-actions">

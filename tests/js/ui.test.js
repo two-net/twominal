@@ -77,6 +77,11 @@ test("the command line's own keys are listed with their keys as written", () => 
   ]);
 });
 
+test("default tab numbers off the Mac collapse too", () => {
+  const [group] = sheetGroups(selectTabs((n) => `Alt+${n}`));
+  assert.deepEqual(group.rows, [{ label: "Go to Tab 1–8, or the Last Tab", keys: "Alt+1 … Alt+9" }]);
+});
+
 test("rebound tab numbers are listed one by one", () => {
   const [group] = sheetGroups(selectTabs((n) => `⌃${n}`));
   assert.equal(group.rows.length, 9);
@@ -216,7 +221,7 @@ test("the error view says why the shell didn't start", () => {
 
 test("a session that failed says so, and that a report was kept (REL-02, REL-05)", () => {
   assert.equal(failureTitle({ failed: true }), "This tab stopped");
-  assert.match(failureReason({ failed: true }), /Twominal ran into a problem\. A report was kept on this Mac\./);
+  assert.match(failureReason({ failed: true }), /Twominal ran into a problem\. A report was kept on this computer\./);
 });
 
 test("a row's text keeps its gaps and wide characters, without trailing blanks", () => {

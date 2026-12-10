@@ -3,11 +3,14 @@
 //! import, so all three check a value the same way. Every default comes from
 //! `Settings::default()` (SET-04), and README lists them.
 
+use std::path::Path;
+
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use super::{Abbreviation, Settings};
+use crate::platform;
 use crate::settings::keymap;
 use crate::settings::theme;
 
@@ -158,7 +161,7 @@ pub static FIELDS: &[Field] = &[
     Field {
         key: "appearance.theme",
         label: "Theme",
-        help: "System follows your Mac’s light or dark appearance.",
+        help: "System follows your computer’s light or dark appearance.",
         kind: Kind::Choice {
             choices: &[("system", "System"), ("dark", "Dark"), ("light", "Light")],
             get: |s| name(s.theme),
@@ -351,8 +354,16 @@ pub static FIELDS: &[Field] = &[
     // Keyboard
     Field {
         key: "keyboard.left-option-key",
-        label: "Left Option key",
-        help: "Meta sends ⌥ combinations to programs; Character types special characters.",
+        label: if platform::COMMAND_KEY {
+            "Left Option key"
+        } else {
+            "Left Alt key"
+        },
+        help: if platform::COMMAND_KEY {
+            "Meta sends ⌥ combinations to programs; Character types special characters."
+        } else {
+            "Meta sends Alt combinations to programs; Character leaves the key to type, as AltGr does."
+        },
         kind: Kind::Choice {
             choices: OPTION_KEY,
             get: |s| name(s.left_option_key),
@@ -361,7 +372,11 @@ pub static FIELDS: &[Field] = &[
     },
     Field {
         key: "keyboard.right-option-key",
-        label: "Right Option key",
+        label: if platform::COMMAND_KEY {
+            "Right Option key"
+        } else {
+            "Right Alt key"
+        },
         help: "",
         kind: Kind::Choice {
             choices: OPTION_KEY,
@@ -372,8 +387,12 @@ pub static FIELDS: &[Field] = &[
     Field {
         key: "keyboard.secure-entry",
         label: "Secure Keyboard Entry",
-        help: "While Twominal is in front, other apps can’t watch what you type in it. Apps that use \
-               your typing, such as text expanders, pause meanwhile.",
+        help: if platform::COMMAND_KEY {
+            "While Twominal is in front, other apps can’t watch what you type in it. Apps that use \
+             your typing, such as text expanders, pause meanwhile."
+        } else {
+            "Only macOS has it: here it does nothing."
+        },
         kind: Kind::Bool {
             get: |s| s.secure_keyboard_entry,
             set: |s, v| s.secure_keyboard_entry = v,
@@ -396,8 +415,11 @@ pub static FIELDS: &[Field] = &[
                 let path = v.trim();
                 if path.is_empty() {
                     s.shell = None;
-                } else if !path.starts_with('/') {
-                    return Err("must be an absolute path, such as /bin/zsh, or empty for the login shell".into());
+                } else if !Path::new(path).is_absolute() {
+                    return Err(format!(
+                        "must be an absolute path, such as {}, or empty for the login shell",
+                        platform::SHELL_EXAMPLE
+                    ));
                 } else {
                     s.shell = Some(path.to_owned());
                 }
@@ -799,7 +821,7 @@ mod tests {
             Kind::Text { .. } => match field.key {
                 "text.font-family" => json!("Menlo"),
                 "vim.escape-keys" => json!("jk"),
-                "shell.path" => json!("/bin/bash"),
+                "shell.path" => json!(platform::SHELL_EXAMPLE),
                 key => panic!("no sample for {key}"),
             },
             Kind::Table { .. } => match field.key {
@@ -930,7 +952,10 @@ mod tests {
         );
         assert_eq!(
             set(&mut settings, "shell.path", json!("zsh")),
-            ["shell.path: must be an absolute path, such as /bin/zsh, or empty for the login shell"]
+            [format!(
+                "shell.path: must be an absolute path, such as {}, or empty for the login shell",
+                platform::SHELL_EXAMPLE
+            )]
         );
         assert_eq!(settings, Settings::default(), "nothing invalid was taken");
 
@@ -1004,7 +1029,12 @@ mod tests {
         );
         assert_eq!(
             settings.keymap.get("new-tab").map(String::as_str),
-            Some("Cmd+Alt+T")
+            // A `Cmd` means Ctrl off the Mac.
+            Some(if crate::platform::COMMAND_KEY {
+                "Cmd+Alt+T"
+            } else {
+                "Ctrl+Alt+T"
+            })
         );
     }
 

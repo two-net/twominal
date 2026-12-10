@@ -323,10 +323,11 @@ pub fn run() {
         .expect("error while building tauri application");
     perf::mark("built");
     app.run(|app, event| match event {
-        // Like other Mac apps, keep running when the last window closes.
+        // Like other Mac apps, keep running when the last window closes. Elsewhere, closing it
+        // quits, as each window asked first while programs ran in it.
         RunEvent::ExitRequested {
             code: None, api, ..
-        } => api.prevent_exit(),
+        } if platform::RUNS_WITHOUT_WINDOWS => api.prevent_exit(),
         RunEvent::Exit => {
             platform::secure_input::release();
             // Usually saved already, when the quit was allowed.

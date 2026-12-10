@@ -1,0 +1,196 @@
+# Tests and builds Twominal for macOS, Linux and Windows, then publishes a GitHub release, when a
+# version tag is pushed:
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# The tag must match the version in src-tauri/tauri.conf.json and src-tauri/Cargo.toml, and a
+# tag with a hyphen, such as v0.2.0-beta.1, makes a pre-release. Nothing is published unless all
+# three build. Run by hand (Actions ▸ CI ▸ Run workflow), it tests and builds without publishing,
+# and keeps the builds as the run's artifacts.
+#
+# There is no Developer ID or code-signing certificate: the app is signed ad hoc on macOS and not
+# at all on Windows, and the install scripts download it outside a browser, so neither system
+# holds it back. The release holds:
+#
+#   Twominal.app.tar.gz          macOS, the universal app for Apple silicon and Intel
+#   Twominal_amd64.deb           Linux x86-64: Debian, Ubuntu and the like
+#   Twominal_x86_64.rpm          Linux x86-64: Fedora, openSUSE and the like
+#   Twominal_amd64.AppImage      Linux x86-64: any other
+#   Twominal_x64-setup.exe       Windows x64, installed for the user alone
+#   install.sh, install.ps1      the installers, for macOS and Linux, and for Windows
+#   SHA256SUMS                   checksums of all of them, which the installers check
+name: CI
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      # Every system's problems show in one run.
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-26
+          - name: Linux
+            # The oldest supported Ubuntu, so the packages run on the distributions of its age.
+            os: ubuntu-22.04
+          - name: Windows
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          app=$(jq -r .version src-tauri/tauri.conf.json)
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ "$app" != "$crate" ]; then
+            echo "::error::tauri.conf.json ($app) and Cargo.toml ($crate) name different versions."
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$TAG" != "v$app" ]; then
+            echo "::error::Tag $TAG does not match the app's version, $app."
+            exit 1
+          fi
+
+      # WebKitGTK and GTK with their headers, what Tauri's bundler needs, and the shells the
+      # tests start.
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            librsvg2-dev libayatana-appindicator3-dev libxdo-dev patchelf xdg-utils file \
+            zsh fish
+
+      - name: Set up Rust
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+          cargo install tauri-cli --version "^2" --locked
+
+      # Windows runs the platform layer's tests, which are what differs there; the rest start
+      # Unix shells. They are all built, so none stops compiling unseen.
+      - name: Test
+        working-directory: src-tauri
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            cargo test --locked --no-run
+            cargo test --locked --lib platform::
+          else
+            cargo test --locked
+          fi
+
+      # The page's tests read shortcuts as a Mac shows them, and the page is the same everywhere.
+      - name: Test the page
+        if: runner.os == 'macOS'
+        run: node --test tests/js/*.test.js
+
+      - name: Build for macOS
+        if: runner.os == 'macOS'
+        run: |
+          cargo tauri build --target universal-apple-darwin --bundles app -- --locked
+          # Tauri signs the bundle only with an identity. Ad hoc, its resources and Info.plist
+          # are sealed too, not just the executable the linker signed.
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/Twominal.app
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          mkdir dist
+          COPYFILE_DISABLE=1 tar -czf dist/Twominal.app.tar.gz -C "$(dirname "$app")" Twominal.app
+
+      - name: Build for Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo tauri build --bundles deb,rpm,appimage -- --locked
+          bundle=src-tauri/target/release/bundle
+          mkdir dist
+          cp "$bundle"/deb/*.deb dist/Twominal_amd64.deb
+          cp "$bundle"/rpm/*.rpm dist/Twominal_x86_64.rpm
+          cp "$bundle"/appimage/*.AppImage dist/Twominal_amd64.AppImage
+
+      - name: Build for Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo tauri build --bundles nsis -- --locked
+          mkdir dist
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe dist/Twominal_x64-setup.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Twominal-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Add the installers and checksums
+        run: |
+          cp install.sh install.ps1 dist/
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$TAG" in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          notes=$(printf '%s\n' \
+            "Install or update on macOS 26 or later, or on Linux (x86-64):" \
+            "" \
+            '```sh' \
+            "curl -fsSL $base/install.sh | sh -s -- $TAG" \
+            '```' \
+            "" \
+            "On Windows 10 or 11 (x64), in PowerShell:" \
+            "" \
+            '```powershell' \
+            "& ([scriptblock]::Create((irm $base/install.ps1))) $TAG" \
+            '```' \
+            "" \
+            "Twominal has no Developer ID or code-signing certificate, so macOS will not open a copy downloaded with a browser, and Windows warns before running one.")
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Twominal ${TAG#v}" \
+            --notes "$notes" \
+            --generate-notes \
+            $prerelease

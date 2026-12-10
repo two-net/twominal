@@ -133,7 +133,7 @@ Because the fish-style features live in Twominal rather than in the shell, they 
 
 ### 2.4 Operating environment
 
-- **Platform:** macOS, current and previous major release. Requirements stay platform-neutral so that other desktop platforms can follow (POR-02).
+- **Platform:** macOS, current and previous major release; also Linux (x86-64, WebKitGTK) and Windows 10 and 11 (x64), through the platform layer (POR-02).
 - **Shells:** zsh and bash. Other shells run normally, but the smart command line may be unavailable for them.
 - **Displays:** standard and high-density, multiple monitors with mixed scaling, 60–120 Hz refresh rates.
 - **Input:** any keyboard layout, dead keys, and input methods (IME); mouse and trackpad.

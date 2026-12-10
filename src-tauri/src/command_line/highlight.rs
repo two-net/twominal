@@ -313,6 +313,7 @@ mod tests {
     use super::*;
     use crate::session::shell;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -325,6 +326,7 @@ mod tests {
 
     fn executable(path: PathBuf) {
         fs::write(&path, b"").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

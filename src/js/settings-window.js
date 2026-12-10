@@ -8,7 +8,7 @@
 import { tabIndexFor } from "./actions.js";
 import { confirmDialog } from "./dialogs.js";
 import { familyOptions, formatFeatures, isFeatureTag, parseFeatures } from "./fonts.js";
-import { closeWindow, invoke, listenAll, listenHere } from "./ipc.js";
+import { MAC, closeWindow, invoke, listenAll, listenHere } from "./ipc.js";
 import { changeAppearance } from "./motion.js";
 import { AbbreviationsEditor, FontPreview, ShortcutsEditor } from "./settings-editors.js";
 import {
@@ -299,9 +299,11 @@ function abbreviationsControl(field) {
   const control = new Control(field, "table");
   control.element.append(element("span", "label", field.label));
   const intro = element("p", "help");
+  const undo = state.bindings?.find((binding) => binding.id === "undo")?.display;
   intro.innerHTML =
-    "Type an abbreviation where a command goes, then Space or <kbd>↩</kbd>, and it becomes what it expands to. " +
-    "<kbd>⇧Space</kbd> types a space without expanding it, and <kbd>⌘Z</kbd> takes an expansion back.";
+    `Type an abbreviation where a command goes, then Space or <kbd>${MAC ? "↩" : "Enter"}</kbd>, and it becomes what it expands to. ` +
+    `<kbd>${MAC ? "⇧Space" : "Shift+Space"}</kbd> types a space without expanding it` +
+    (undo ? `, and <kbd>${undo}</kbd> takes an expansion back.` : ".");
   control.element.append(intro);
   const editor = new AbbreviationsEditor(control.element, (valid) => control.set(abbreviationsTable(valid)));
   control.update = (table) => editor.update(abbreviationRows(table));
@@ -315,8 +317,10 @@ function shortcutsControl(field) {
   control.element.append(element("span", "label", field.label));
   const intro = element("p", "help");
   intro.innerHTML =
-    "Choose a shortcut, then press the keys for its new one. <kbd>⎋</kbd> stops recording, and <kbd>⌫</kbd> removes the shortcut. " +
-    "The keys of macOS’s own menu items and of the command line can’t be changed here.";
+    `Choose a shortcut, then press the keys for its new one. <kbd>${MAC ? "⎋" : "Esc"}</kbd> stops recording, and <kbd>${MAC ? "⌫" : "Backspace"}</kbd> removes the shortcut. ` +
+    (MAC
+      ? "The keys of macOS’s own menu items and of the command line can’t be changed here."
+      : "The keys of the command line can’t be changed here.");
   control.element.append(intro);
   shortcuts.editor = new ShortcutsEditor(control.element, {
     bind: (id, accelerator, replace) => invoke("keymap_bind", { id, accelerator, replace }),
@@ -372,7 +376,7 @@ const EXTRAS = {
     const fileActions = element("div", "row-actions");
     fileActions.append(
       actionButton("Open in Editor", () => openFile()),
-      actionButton("Show in Finder", () => invoke("settings_reveal_file").catch(showError)),
+      actionButton(MAC ? "Show in Finder" : "Show in Folder", () => invoke("settings_reveal_file").catch(showError)),
     );
     file.append(
       fileActions,
@@ -390,7 +394,7 @@ const EXTRAS = {
     share.append(
       shareActions,
       status,
-      element("p", "help", "Export saves a copy of the settings file, to keep or to use on another Mac."),
+      element("p", "help", "Export saves a copy of the settings file, to keep or to use on another computer."),
     );
     panel.append(file, share);
   },
@@ -590,8 +594,18 @@ function copySelection() {
   if (text) invoke("clipboard_write_text", { text }).catch(showError);
 }
 
+/** Pastes into the field in front, for Paste off the Mac, which is the app's own menu item. */
+function pasteIntoField() {
+  const focused = document.activeElement;
+  if (!focused?.matches?.("input, textarea")) return;
+  invoke("clipboard_read_text")
+    .then((text) => text && document.execCommand("insertText", false, text))
+    .catch(showError);
+}
+
 const EDIT = {
   copy: copySelection,
+  paste: pasteIntoField,
   "select-all": () => {
     const focused = document.activeElement;
     if (typeof focused?.select === "function") focused.select();

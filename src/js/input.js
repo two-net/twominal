@@ -17,7 +17,7 @@ import { fieldKeyAction } from "./find-bar.js";
 import { searchKeyAction } from "./history.js";
 import { optionIsMeta } from "./keys.js";
 import { MOUSE, tracksMouse } from "./mouse.js";
-import { menuKey } from "./shortcuts.js";
+import { commandKey, menuKey } from "./shortcuts.js";
 import { splashKey } from "./splash.js";
 import { MODE } from "./terminal-view.js";
 
@@ -121,10 +121,12 @@ export function tabTarget(tab, sclOn) {
  *   ends it unsent: a dead key with Option as Meta sends Meta instead
  */
 
-/** Whether a press of ⌘ and `+`: with ⌘ held, WebKit may report the unshifted key. */
+/** Whether a press of ⌘ and `+` (Ctrl and `+` off the Mac): with it held, WebKit may report the
+ * unshifted key. */
 function zoomsIn(event) {
   const plus = event.key === "+" || (event.code === "Equal" && event.shiftKey);
-  return event.metaKey && !event.ctrlKey && !event.altKey && plus;
+  const other = event.metaKey ? event.ctrlKey : event.metaKey;
+  return commandKey(event) && !other && !event.altKey && plus;
 }
 
 /**
@@ -248,7 +250,7 @@ export function routePaste(text, { tab, sclOn }) {
  */
 export function routePress(event, { tab, sclOn, overlay }) {
   if (overlay || !tab?.session) return "none";
-  if (event.metaKey) return event.button === 0 ? "link" : "focus";
+  if (commandKey(event)) return event.button === 0 ? "link" : "focus";
   if (tab.copy) return event.button === 0 ? "copy" : "focus";
   const tracking = tracksMouse(tab.view.mode);
   if (tracking && !event.shiftKey) return event.button > 2 ? "focus" : "report";

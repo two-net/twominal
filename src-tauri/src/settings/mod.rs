@@ -1200,8 +1200,10 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_first_launch_makes_a_private_file_with_only_the_header() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let path = temp_path("first")
             .parent()
@@ -1224,8 +1226,10 @@ mod tests {
         assert!(matches!(store.reread(), Reread::Same));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_settings_file_others_could_read_is_made_private_again() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let path = temp_path("loose");
         let dir = path.parent().unwrap();
@@ -1402,6 +1406,7 @@ mod tests {
         assert_eq!(problems, Some(Vec::new()), "the unknown key went too");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_linked_settings_file_stays_a_link() {
         let path = temp_path("link");

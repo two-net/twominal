@@ -434,7 +434,12 @@ when-exits = "keep"
         );
         assert_eq!(
             s.keymap.get("new-tab").map(String::as_str),
-            Some("Cmd+Alt+T")
+            // A `Cmd` means Ctrl off the Mac.
+            Some(if crate::platform::COMMAND_KEY {
+                "Cmd+Alt+T"
+            } else {
+                "Ctrl+Alt+T"
+            })
         );
         assert_eq!(s.shell.as_deref(), Some("/bin/bash"));
         assert_eq!(s.when_shell_exits, super::super::ShellExit::Keep);

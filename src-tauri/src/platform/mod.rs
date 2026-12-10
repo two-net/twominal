@@ -1,8 +1,9 @@
 //! Thin platform layer: the only place that talks to the OS directly (POR-02).
 //!
 //! One module per software interface of SRS §3.3. Callers get plain Rust types; nothing outside
-//! this module touches Objective-C, CoreFoundation, libc or file descriptors, or has code for one
-//! OS. Each function with macOS code has a stand-in for other systems, which does nothing.
+//! this module touches Objective-C, GTK, Win32, libc or file descriptors, or has code for one OS.
+//! Each function answers on macOS, Linux and Windows alike, or does nothing where the OS has no
+//! such thing, as Linux and Windows have no Secure Keyboard Entry.
 //!
 //! The interface (ARC-01): pseudo-terminals and shells (`spawn_pty`, which gives a `Spawned`
 //! with the terminal's `Tty`; `wake_pipe`; `login_shell`, `available_shells`, `home_dir`,
@@ -29,78 +30,66 @@ pub mod secure_input;
 mod shell;
 pub mod window;
 
-pub use pty::{terminal_closed, wake_pipe, PtyFile, Spawned, Tty, Wake, Waker};
+pub use pty::{terminal_closed, wake_pipe, Spawned, Tty, Wake, Waker};
 pub use shell::{
     account_shell, available_shells, home_dir, login_shell, random_token, spawn_pty, Command,
-    PtySpec, ShellCommand,
+    PtySpec, ShellCommand, SHELL_EXAMPLE,
 };
+
+/// Whether the keyboard has a key for apps' shortcuts apart from the terminal's: ⌘ on a Mac.
+/// Elsewhere Ctrl is both, so the app's shortcuts take Ctrl with Shift, and Ctrl alone goes to
+/// the terminal, as in other terminals there.
+pub const COMMAND_KEY: bool = cfg!(target_os = "macos");
+
+/// Whether the app runs on with no window open, as Mac apps do. Elsewhere closing the last
+/// window quits it.
+pub const RUNS_WITHOUT_WINDOWS: bool = cfg!(target_os = "macos");
+
+/// Whether a page at `scheme://host` is one of the app's own. The webview serves them at
+/// `tauri://localhost`, except WebView2 on Windows, which serves them at `http://tauri.localhost`,
+/// a name it answers itself. Elsewhere that name would reach whatever listens on this computer,
+/// so it is only the app's on Windows.
+pub fn is_app_page(scheme: &str, host: Option<&str>) -> bool {
+    if cfg!(target_os = "windows") {
+        matches!(scheme, "http" | "https") && host == Some("tauri.localhost")
+    } else {
+        scheme == "tauri" && host == Some("localhost")
+    }
+}
 
 /// A variable of Twominal's own environment, which programs started from it inherit.
 pub fn env_var(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+compile_error!("Twominal runs on macOS, Linux and Windows.");
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::process_group;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-use macos::{foreground_pgid, hidden_input, line_editing};
-#[cfg(target_os = "macos")]
 pub use macos::{
-    beep, install_quit_guard, locale_identifier, process_cwd, process_group, process_name,
-    process_started, shell_pid,
+    beep, install_quit_guard, locale_identifier, process_cwd, process_name, process_started,
+    shell_pid,
 };
 
-#[cfg(not(target_os = "macos"))]
-mod fallback {
-    use std::os::fd::RawFd;
-    use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    beep, install_quit_guard, locale_identifier, process_cwd, process_name, process_started,
+    shell_pid,
+};
 
-    pub fn foreground_pgid(_fd: RawFd) -> Option<i32> {
-        None
-    }
-
-    pub fn line_editing(_fd: RawFd) -> bool {
-        false
-    }
-
-    pub fn hidden_input(_fd: RawFd) -> bool {
-        false
-    }
-
-    pub fn process_name(_pid: i32) -> Option<String> {
-        None
-    }
-
-    pub fn process_cwd(_pid: i32) -> Option<PathBuf> {
-        None
-    }
-
-    pub fn locale_identifier() -> String {
-        String::new()
-    }
-
-    pub fn shell_pid(child: i32) -> i32 {
-        child
-    }
-
-    pub fn process_group(_pid: i32) -> Option<i32> {
-        None
-    }
-
-    pub fn process_started() -> Option<std::time::SystemTime> {
-        None
-    }
-
-    pub fn beep() {}
-
-    pub fn install_quit_guard(_allow: impl Fn() -> bool + 'static) -> bool {
-        false
-    }
-}
-#[cfg(not(target_os = "macos"))]
-use fallback::{foreground_pgid, hidden_input, line_editing};
-#[cfg(not(target_os = "macos"))]
-pub use fallback::{
+#[cfg(target_os = "windows")]
+mod win32;
+#[cfg(target_os = "windows")]
+pub use win32::{
     beep, install_quit_guard, locale_identifier, process_cwd, process_group, process_name,
     process_started, shell_pid,
 };

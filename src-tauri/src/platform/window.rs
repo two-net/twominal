@@ -1,4 +1,4 @@
-//! Window behaviour that macOS decides: native window tabs and full screen (USA-02).
+//! Window behaviour the OS decides: native window tabs, full screen and the title bar (USA-02).
 //!
 //! The platform layer's functions on one window take it as a [`WindowHandle`], the handle every
 //! desktop toolkit gives for its windows (POR-02). Borrowed, it vouches that the window is alive.
@@ -21,6 +21,23 @@ pub(super) fn ns_window(
     view.window()
 }
 
+/// The Win32 window `window` is. `None` for another kind of handle, or off the thread the window
+/// runs on, the main thread.
+#[cfg(target_os = "windows")]
+pub(super) fn hwnd(window: WindowHandle<'_>) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let raw_window_handle::RawWindowHandle::Win32(handle) = window.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: a borrowed `WindowHandle` keeps its window alive, and both only read thread ids.
+    let on_its_thread = unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() };
+    on_its_thread.then_some(hwnd)
+}
+
 /// Keeps macOS from gathering Twominal's windows into its own window tabs, and from adding its
 /// Show Tab Bar and Show All Tabs items to the View menu: Twominal's windows have their own tab
 /// bar (UI-02), with macOS's items and keys. Does nothing off the main thread.
@@ -31,6 +48,7 @@ pub fn disallow_native_tabs() {
     }
 }
 
+/// Linux and Windows have no native window tabs: nothing to keep apart.
 #[cfg(not(target_os = "macos"))]
 pub fn disallow_native_tabs() {}
 
@@ -50,6 +68,8 @@ pub fn forbid_full_screen(window: WindowHandle<'_>) {
     );
 }
 
+/// Linux and Windows give windows no full-screen button or menu item of their own: nothing to
+/// forbid.
 #[cfg(not(target_os = "macos"))]
 pub fn forbid_full_screen(_window: WindowHandle<'_>) {}
 
@@ -66,7 +86,35 @@ pub fn title_bar_height(window: WindowHandle<'_>) -> Option<f64> {
     Some((height - (layout.origin.y + layout.size.height)).max(0.0))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// How far below the window's top its page starts: the title bar's and menu bar's height, in
+/// logical pixels, as the menu bar is outside the page on Windows. `None` off the main thread.
+#[cfg(target_os = "windows")]
+pub fn title_bar_height(window: WindowHandle<'_>) -> Option<f64> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let hwnd = hwnd(window)?;
+    let mut page = POINT::default();
+    let mut frame = RECT::default();
+    // SAFETY: `hwnd` is a live window of this thread, and the point and rectangle outlive the
+    // calls that fill them.
+    let dpi = unsafe {
+        if !ClientToScreen(hwnd, &mut page).as_bool() {
+            return None;
+        }
+        GetWindowRect(hwnd, &mut frame).ok()?;
+        GetDpiForWindow(hwnd)
+    };
+    let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+    Some(f64::from((page.y - frame.top).max(0)) / scale)
+}
+
+/// 0 on Linux, which can't tell: GTK gives no way from a window handle to its window, and on
+/// Wayland the compositor alone knows its frame. Tabs aren't dragged between windows there (see
+/// `screen`), so a tab dragged out opens a window that is at most a title bar off.
+#[cfg(target_os = "linux")]
 pub fn title_bar_height(_window: WindowHandle<'_>) -> Option<f64> {
-    None
+    Some(0.0)
 }

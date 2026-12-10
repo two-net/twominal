@@ -127,8 +127,9 @@ pub fn tour_mark_seen(state: State<'_, StateStore>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use super::*;
+    use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_path(name: &str) -> PathBuf {
@@ -148,6 +149,7 @@ mod tests {
         assert!(!StateStore::load(path).take_tour_pending());
     }
 
+    #[cfg(unix)]
     #[test]
     fn state_file_is_private() {
         let path = temp_path("mode");

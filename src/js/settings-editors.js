@@ -5,6 +5,7 @@ import { checkAbbreviations } from "./abbreviations.js";
 import { FLAG } from "./cells.js";
 import { featureSettings, fontStack, loadFont } from "./fonts.js";
 import { acceleratorFromEvent, modifierGlyphs, shortcutGroups } from "./settings-form.js";
+import { MAC } from "./ipc.js";
 import { drawRun, measureCell } from "./terminal-view.js";
 
 /** A text field that the system doesn't correct or complete. */
@@ -348,7 +349,7 @@ export class ShortcutsEditor {
       return;
     }
     if (!chord.bindable) {
-      this.say(id, `${chord.display} would type in the terminal. Hold ⌘, ⌃ or ⌥ with it.`);
+      this.say(id, `${chord.display} would type in the terminal. Hold ${MAC ? "⌘, ⌃ or ⌥" : "Ctrl or Alt"} with it.`);
       return;
     }
     this.stop();

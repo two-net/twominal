@@ -8,10 +8,32 @@
 //! Every menu shortcut can be rebound (SET-05). A binding may not take a key another action has:
 //! another menu item's, a standard macOS item's, or one the smart command line handles, which a
 //! menu item would take from it at the prompt.
+//!
+//! A Mac has ⌘ for the app's shortcuts, apart from ⌃ for the terminal's keys. Linux and Windows
+//! have Ctrl for both, so there the shortcuts are those of their own terminals, mostly Ctrl+Shift
+//! and a key, which leave Ctrl and a key to the programs; and they show as `Ctrl+Shift+T`.
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
+
+use crate::platform;
+
+/// How shortcuts are made and shown: with ⌘ and macOS's glyphs, or as on Linux and Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Mac,
+    Pc,
+}
+
+impl Style {
+    /// This computer's.
+    pub const HERE: Style = if platform::COMMAND_KEY {
+        Style::Mac
+    } else {
+        Style::Pc
+    };
+}
 
 /// Who handles the shortcut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -196,6 +218,83 @@ const ACTIONS: &[Action] = &[
     predefined("quit", "Quit Twominal", APP, "CmdOrCtrl+Q"),
 ];
 
+/// The shortcuts off the Mac, those of GNOME Terminal and Windows Terminal: Ctrl+Shift and a key,
+/// which leaves Ctrl and a key to the programs. An action not here has none.
+#[rustfmt::skip]
+const PC_DEFAULTS: &[(&str, &str)] = &[
+    ("new-window", "Ctrl+Shift+N"),
+    ("new-tab", "Ctrl+Shift+T"),
+    ("new-private-tab", "Ctrl+Shift+P"),
+    ("close-tab", "Ctrl+Shift+W"),
+    ("close-window", "Ctrl+Shift+Q"),
+    ("prev-tab", "Ctrl+PageUp"),
+    ("next-tab", "Ctrl+PageDown"),
+    ("show-prev-tab", "Ctrl+Shift+Tab"),
+    ("show-next-tab", "Ctrl+Tab"),
+    ("select-tab-1", "Alt+1"),
+    ("select-tab-2", "Alt+2"),
+    ("select-tab-3", "Alt+3"),
+    ("select-tab-4", "Alt+4"),
+    ("select-tab-5", "Alt+5"),
+    ("select-tab-6", "Alt+6"),
+    ("select-tab-7", "Alt+7"),
+    ("select-tab-8", "Alt+8"),
+    ("select-tab-9", "Alt+9"),
+    ("settings", "Ctrl+Comma"),
+    ("keyboard-shortcuts", "Ctrl+Shift+Slash"),
+    ("copy", "Ctrl+Shift+C"),
+    ("paste", "Ctrl+Shift+V"),
+    ("select-all", "Ctrl+Shift+A"),
+    ("copy-mode", "Ctrl+Shift+M"),
+    ("find", "Ctrl+Shift+F"),
+    ("find-next", "Ctrl+Shift+G"),
+    ("find-previous", "Ctrl+Shift+H"),
+    ("zoom-in", "Ctrl+Equal"),
+    ("zoom-out", "Ctrl+Minus"),
+    ("zoom-reset", "Ctrl+0"),
+    ("scroll-to-top", "Ctrl+Shift+Home"),
+    ("scroll-to-bottom", "Ctrl+Shift+End"),
+    ("page-up", "Ctrl+Shift+PageUp"),
+    ("page-down", "Ctrl+Shift+PageDown"),
+    ("line-up", "Ctrl+Shift+Up"),
+    ("line-down", "Ctrl+Shift+Down"),
+    // Ctrl+Z stops the program in front, so the command line's undo takes Shift too.
+    ("undo", "Ctrl+Shift+Z"),
+    ("redo", "Ctrl+Shift+Y"),
+    ("fullscreen", "F11"),
+];
+
+/// Who handles action `action` in `style`, or `None` if it has no item there. Off the Mac, the
+/// standard items are the app's own, as Linux and Windows run none of them for it, and those
+/// only macOS has are left out: hiding the app, and Cut, which the terminal can't and a field in
+/// Settings does with its own Ctrl+X.
+fn kind(action: &Action, style: Style) -> Option<Kind> {
+    match (style, action.kind) {
+        (Style::Pc, Kind::Predefined) => {
+            (!matches!(action.id, "cut" | "hide" | "hide-others")).then_some(Kind::Custom)
+        }
+        (_, kind) => Some(kind),
+    }
+}
+
+/// The accelerator action `action` has unless the user changed it.
+fn default(action: &Action, style: Style) -> Option<&'static str> {
+    match style {
+        Style::Mac => action.accelerator,
+        Style::Pc => PC_DEFAULTS
+            .iter()
+            .find(|(id, _)| *id == action.id)
+            .map(|&(_, accelerator)| accelerator),
+    }
+}
+
+/// The actions `style` has, with who handles each.
+fn actions(style: Style) -> impl Iterator<Item = (&'static Action, Kind)> {
+    ACTIONS
+        .iter()
+        .filter_map(move |action| Some((action, kind(action, style)?)))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
@@ -215,19 +314,22 @@ pub struct Binding {
 
 /// The effective bindings: defaults with the user's overrides applied. An empty override unbinds.
 pub fn bindings(overrides: &BTreeMap<String, String>) -> Vec<Binding> {
-    ACTIONS
-        .iter()
-        .map(|action| {
-            let customized = action.kind == Kind::Custom && overrides.contains_key(action.id);
-            let accelerator = effective(action, overrides);
-            let (display, default_display) = match action.kind {
-                Kind::Key => (
-                    action.keys.map(str::to_owned),
-                    action.keys.map(str::to_owned),
-                ),
+    bindings_in(Style::HERE, overrides)
+}
+
+fn bindings_in(style: Style, overrides: &BTreeMap<String, String>) -> Vec<Binding> {
+    actions(style)
+        .map(|(action, kind)| {
+            let customized = kind == Kind::Custom && overrides.contains_key(action.id);
+            let accelerator = effective(action, kind, overrides, style);
+            let (display, default_display) = match kind {
+                Kind::Key => {
+                    let keys = action.keys.map(|keys| keys_in(keys, style));
+                    (keys.clone(), keys)
+                }
                 _ => (
-                    accelerator.as_deref().map(display),
-                    action.accelerator.map(display),
+                    accelerator.as_deref().map(|a| display_in(a, style)),
+                    default(action, style).map(|a| display_in(a, style)),
                 ),
             };
             Binding {
@@ -238,20 +340,45 @@ pub fn bindings(overrides: &BTreeMap<String, String>) -> Vec<Binding> {
                 default_display,
                 customized,
                 accelerator,
-                kind: action.kind,
+                kind,
             }
         })
         .collect()
 }
 
 /// The accelerator an action is bound to, with the user's override if it has one.
-fn effective(action: &Action, overrides: &BTreeMap<String, String>) -> Option<String> {
-    match (action.kind, overrides.get(action.id)) {
+fn effective(
+    action: &Action,
+    kind: Kind,
+    overrides: &BTreeMap<String, String>,
+    style: Style,
+) -> Option<String> {
+    match (kind, overrides.get(action.id)) {
         (Kind::Custom, Some(custom)) => Some(custom.trim())
             .filter(|a| !a.is_empty())
             .map(str::to_owned),
-        _ => action.accelerator.map(str::to_owned),
+        _ => default(action, style).map(str::to_owned),
     }
+}
+
+/// The keys of a command line action, as `style` writes them: `⌥→` on a Mac, `Alt+→` elsewhere.
+fn keys_in(keys: &str, style: Style) -> String {
+    if style == Style::Mac {
+        return keys.to_owned();
+    }
+    let mut out = String::new();
+    for c in keys.chars() {
+        match c {
+            '⌘' | '⌃' => out.push_str("Ctrl+"),
+            '⌥' => out.push_str("Alt+"),
+            '⇧' => out.push_str("Shift+"),
+            '⇥' => out.push_str("Tab"),
+            '↩' => out.push_str("Enter"),
+            '⌫' => out.push_str("Backspace"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Looks up the label and accelerator of an action for building its menu item.
@@ -263,10 +390,8 @@ pub fn find<'a>(bindings: &'a [Binding], id: &str) -> &'a Binding {
 }
 
 /// Whether `id` names a menu action the user can rebind (SET-05).
-pub fn rebindable(id: &str) -> bool {
-    ACTIONS
-        .iter()
-        .any(|action| action.id == id && action.kind == Kind::Custom)
+fn rebindable_in(style: Style, id: &str) -> bool {
+    actions(style).any(|(action, kind)| action.id == id && kind == Kind::Custom)
 }
 
 /// A key combination: a key and the modifiers held with it.
@@ -319,8 +444,8 @@ const KEYS: &[(&str, &[&str])] = &[
 
 impl Chord {
     /// Reads `Cmd+Alt+T`, with any of the modifier names menus use (`CmdOrCtrl`, `Option`, …),
-    /// or the glyphs the sheet shows, `⌥⌘T`.
-    fn parse(text: &str) -> Result<Self, String> {
+    /// or the glyphs the sheet shows, `⌥⌘T`. Off the Mac, ⌘ is Ctrl, as `CmdOrCtrl` is there.
+    fn parse(text: &str, style: Style) -> Result<Self, String> {
         let text = text.trim();
         let glyphs: Vec<char> = text.chars().collect();
         let glyph_form =
@@ -366,6 +491,10 @@ impl Chord {
                 }
             };
             *flag = true;
+        }
+        if style == Style::Pc && chord.cmd {
+            chord.cmd = false;
+            chord.ctrl = true;
         }
         Ok(chord)
     }
@@ -429,10 +558,13 @@ impl std::fmt::Display for Chord {
 
 /// Reads an accelerator the user wrote and gives it in one form, e.g. `cmd+opt+t` and `⌥⌘T` both
 /// as `Cmd+Alt+T`. Says what is wrong otherwise.
-pub fn parse(accelerator: &str) -> Result<String, String> {
-    let chord = Chord::parse(accelerator)?;
+fn parse(accelerator: &str, style: Style) -> Result<String, String> {
+    let chord = Chord::parse(accelerator, style)?;
     if !chord.bindable() {
-        return Err("needs ⌘, ⌃ or ⌥, unless it is a function key".into());
+        return Err(match style {
+            Style::Mac => "needs ⌘, ⌃ or ⌥, unless it is a function key".into(),
+            Style::Pc => "needs Ctrl or Alt, unless it is a function key".into(),
+        });
     }
     Ok(chord.to_string())
 }
@@ -448,25 +580,31 @@ pub struct Taken {
 
 /// The action other than `id` that `accelerator` already belongs to, if any: a menu item with
 /// the overrides applied, a standard macOS item, or a key of the smart command line.
-fn taken_by(overrides: &BTreeMap<String, String>, id: &str, chord: Chord) -> Option<Taken> {
-    ACTIONS
-        .iter()
-        .filter(|action| action.id != id)
-        .find_map(|action| {
-            let keys: Vec<String> = match action.kind {
+fn taken_by(
+    overrides: &BTreeMap<String, String>,
+    id: &str,
+    chord: Chord,
+    style: Style,
+) -> Option<Taken> {
+    actions(style)
+        .filter(|(action, _)| action.id != id)
+        .find_map(|(action, kind)| {
+            let keys: Vec<String> = match kind {
                 Kind::Key => action
                     .key_accelerators
                     .iter()
                     .map(|&k| k.to_owned())
                     .collect(),
-                _ => effective(action, overrides).into_iter().collect(),
+                _ => effective(action, kind, overrides, style)
+                    .into_iter()
+                    .collect(),
             };
             keys.iter()
-                .any(|key| Chord::parse(key).is_ok_and(|other| other == chord))
+                .any(|key| Chord::parse(key, style).is_ok_and(|other| other == chord))
                 .then_some(Taken {
                     id: action.id,
                     label: action.label,
-                    kind: action.kind,
+                    kind,
                 })
         })
 }
@@ -490,36 +628,48 @@ pub fn bind(
     accelerator: Option<&str>,
     replace: bool,
 ) -> Result<BTreeMap<String, String>, BindError> {
+    bind_in(Style::HERE, overrides, id, accelerator, replace)
+}
+
+fn bind_in(
+    style: Style,
+    overrides: &BTreeMap<String, String>,
+    id: &str,
+    accelerator: Option<&str>,
+    replace: bool,
+) -> Result<BTreeMap<String, String>, BindError> {
     let refuse = |message: String| BindError {
         message,
         conflict: None,
     };
-    let Some(action) = ACTIONS.iter().find(|action| action.id == id) else {
+    let Some((action, kind)) = actions(style).find(|(action, _)| action.id == id) else {
         return Err(refuse(format!("There is no action {id}.")));
     };
-    if action.kind != Kind::Custom {
+    if kind != Kind::Custom {
         return Err(refuse(format!("{} can’t be changed.", action.label)));
     }
     let wanted = match accelerator.map(str::trim) {
-        None => action.accelerator.map(str::to_owned),
+        None => default(action, style).map(str::to_owned),
         Some("") => None,
-        Some(text) => Some(parse(text).map_err(|why| refuse(format!("The shortcut {why}.")))?),
+        Some(text) => {
+            Some(parse(text, style).map_err(|why| refuse(format!("The shortcut {why}.")))?)
+        }
     };
     let mut next = overrides.clone();
     if let Some(wanted) = &wanted {
-        let chord = Chord::parse(wanted).map_err(refuse)?;
-        if let Some(taken) = taken_by(overrides, id, chord) {
+        let chord = Chord::parse(wanted, style).map_err(refuse)?;
+        if let Some(taken) = taken_by(overrides, id, chord, style) {
             if taken.kind == Kind::Custom && replace {
                 next.insert(taken.id.to_owned(), String::new());
             } else {
-                let message = format!("{}.", clash(wanted, &taken));
+                let message = format!("{}.", clash(wanted, &taken, style));
                 let conflict = (taken.kind == Kind::Custom).then_some(taken);
                 return Err(BindError { message, conflict });
             }
         }
     }
-    let default = action.accelerator.and_then(|a| Chord::parse(a).ok());
-    let wanted_chord = wanted.as_deref().and_then(|a| Chord::parse(a).ok());
+    let default = default(action, style).and_then(|a| Chord::parse(a, style).ok());
+    let wanted_chord = wanted.as_deref().and_then(|a| Chord::parse(a, style).ok());
     if wanted_chord == default {
         next.remove(id);
     } else {
@@ -533,17 +683,21 @@ pub fn bind(
 /// keeps its default. Says what was dropped and why, by action id. Of two overrides that take one
 /// key, the first in order goes.
 pub fn sanitize(overrides: &mut BTreeMap<String, String>) -> Vec<(String, String)> {
+    sanitize_in(Style::HERE, overrides)
+}
+
+fn sanitize_in(style: Style, overrides: &mut BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut dropped = Vec::new();
     let ids: Vec<String> = overrides.keys().cloned().collect();
     for id in ids {
         let value = overrides[&id].clone();
-        let problem = if !rebindable(&id) {
+        let problem = if !rebindable_in(style, &id) {
             Some("isn’t a menu action that can be rebound".to_owned())
         } else if value.trim().is_empty() {
             overrides.insert(id.clone(), String::new());
             None
         } else {
-            match parse(&value) {
+            match parse(&value, style) {
                 Ok(canonical) => {
                     overrides.insert(id.clone(), canonical);
                     None
@@ -559,21 +713,21 @@ pub fn sanitize(overrides: &mut BTreeMap<String, String>) -> Vec<(String, String
     // Drop one override at a time, since dropping one brings its default back.
     loop {
         let found = overrides.iter().find_map(|(id, value)| {
-            let chord = Chord::parse(value).ok()?;
-            taken_by(overrides, id, chord).map(|taken| (id.clone(), value.clone(), taken))
+            let chord = Chord::parse(value, style).ok()?;
+            taken_by(overrides, id, chord, style).map(|taken| (id.clone(), value.clone(), taken))
         });
         let Some((id, value, taken)) = found else {
             break;
         };
         overrides.remove(&id);
-        dropped.push((id, clash(&value, &taken)));
+        dropped.push((id, clash(&value, &taken, style)));
     }
     dropped
 }
 
 /// Says which action already has `accelerator`.
-fn clash(accelerator: &str, taken: &Taken) -> String {
-    let keys = display(accelerator);
+fn clash(accelerator: &str, taken: &Taken, style: Style) -> String {
+    let keys = display_in(accelerator, style);
     match taken.kind {
         Kind::Custom => format!("{keys} is already {}", taken.label),
         Kind::Predefined => format!("{keys} is {}, which can’t be changed", taken.label),
@@ -581,8 +735,15 @@ fn clash(accelerator: &str, taken: &Taken) -> String {
     }
 }
 
-/// Renders an accelerator in macOS glyphs, modifiers in the standard ⌃⌥⇧⌘ order.
-pub fn display(accelerator: &str) -> String {
+/// Renders an accelerator as `style` shows one: in macOS glyphs, modifiers in the standard ⌃⌥⇧⌘
+/// order, or as `Ctrl+Shift+T`.
+fn display_in(accelerator: &str, style: Style) -> String {
+    if style == Style::Pc {
+        return match Chord::parse(accelerator, style) {
+            Ok(chord) => pc_display(chord),
+            Err(_) => accelerator.to_owned(),
+        };
+    }
     let mut parts: Vec<&str> = accelerator.split('+').map(str::trim).collect();
     let key = parts.pop().unwrap_or_default();
     let has = |names: &[&str]| {
@@ -613,6 +774,33 @@ pub fn display(accelerator: &str) -> String {
         }
     }
     out.push_str(&key_glyph(key));
+    out
+}
+
+/// A chord as Linux and Windows show one: `Ctrl+Shift+T`, `Ctrl+Page Up`.
+fn pc_display(chord: Chord) -> String {
+    let mut out = String::new();
+    for (on, name) in [
+        (chord.ctrl || chord.cmd, "Ctrl+"),
+        (chord.alt, "Alt+"),
+        (chord.shift, "Shift+"),
+    ] {
+        if on {
+            out.push_str(name);
+        }
+    }
+    match chord.key {
+        Key::Char(c) => out.push(c),
+        Key::Function(n) => out.push_str(&format!("F{n}")),
+        Key::Named(name) => out.push_str(match name {
+            "Escape" => "Esc",
+            "PageUp" => "Page Up",
+            "PageDown" => "Page Down",
+            "Up" | "Down" | "Left" | "Right" | "Enter" | "Tab" | "Space" | "Backspace"
+            | "Delete" | "Home" | "End" => name,
+            other => return out + &key_glyph(other),
+        }),
+    }
     out
 }
 
@@ -661,17 +849,61 @@ mod tests {
 
     use muda::accelerator::Accelerator;
 
+    // The Mac's shortcuts, on any computer; `pc` has the others'.
+    fn bindings(overrides: &BTreeMap<String, String>) -> Vec<Binding> {
+        bindings_in(Style::Mac, overrides)
+    }
+    fn display(accelerator: &str) -> String {
+        display_in(accelerator, Style::Mac)
+    }
+    fn parse(accelerator: &str) -> Result<String, String> {
+        super::parse(accelerator, Style::Mac)
+    }
+    fn bind(
+        overrides: &BTreeMap<String, String>,
+        id: &str,
+        accelerator: Option<&str>,
+        replace: bool,
+    ) -> Result<BTreeMap<String, String>, BindError> {
+        bind_in(Style::Mac, overrides, id, accelerator, replace)
+    }
+    fn sanitize(overrides: &mut BTreeMap<String, String>) -> Vec<(String, String)> {
+        sanitize_in(Style::Mac, overrides)
+    }
+
     #[test]
     fn every_default_accelerator_parses_and_none_collide() {
-        let mut seen = HashSet::new();
-        for binding in bindings(&BTreeMap::new()) {
-            let Some(accelerator) = binding.accelerator else {
-                continue;
-            };
-            let parsed = Accelerator::from_str(&accelerator).unwrap_or_else(|err| {
-                panic!("{}: {accelerator:?} does not parse: {err}", binding.id)
-            });
-            assert!(seen.insert(parsed), "{} reuses {accelerator}", binding.id);
+        for style in [Style::Mac, Style::Pc] {
+            let mut seen = HashSet::new();
+            for binding in bindings_in(style, &BTreeMap::new()) {
+                let Some(accelerator) = binding.accelerator else {
+                    continue;
+                };
+                Accelerator::from_str(&accelerator).unwrap_or_else(|err| {
+                    panic!("{}: {accelerator:?} does not parse: {err}", binding.id)
+                });
+                let chord = Chord::parse(&accelerator, style).unwrap();
+                assert!(
+                    seen.insert(chord),
+                    "{style:?}: {} reuses {accelerator}",
+                    binding.id
+                );
+                assert_eq!(
+                    taken_by(&BTreeMap::new(), binding.id, chord, style),
+                    None,
+                    "{style:?}: {} takes a key of the command line's",
+                    binding.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn this_computer_has_its_own_style() {
+        let here = super::bindings(&BTreeMap::new());
+        for style in [Style::Mac, Style::Pc] {
+            let theirs = bindings_in(style, &BTreeMap::new());
+            assert_eq!(Style::HERE == style, theirs == here, "{style:?}");
         }
     }
 
@@ -805,7 +1037,11 @@ mod tests {
         }
         for action in ACTIONS {
             for key in action.key_accelerators {
-                assert!(Chord::parse(key).is_ok(), "{}: {key}", action.id);
+                assert!(
+                    Chord::parse(key, Style::Mac).is_ok(),
+                    "{}: {key}",
+                    action.id
+                );
             }
         }
     }
@@ -887,5 +1123,115 @@ mod tests {
             ]),
             "swapping two keys is fine, and a blank one unbinds"
         );
+    }
+
+    /// Off the Mac (USA-02): the keys of GNOME Terminal and Windows Terminal, written out.
+    mod pc {
+        use super::super::*;
+
+        fn bindings(overrides: &BTreeMap<String, String>) -> Vec<Binding> {
+            bindings_in(Style::Pc, overrides)
+        }
+
+        #[test]
+        fn shortcuts_take_ctrl_with_shift_and_leave_ctrl_to_the_terminal() {
+            let bindings = bindings(&BTreeMap::new());
+            for (id, keys) in [
+                ("new-window", "Ctrl+Shift+N"),
+                ("new-tab", "Ctrl+Shift+T"),
+                ("close-tab", "Ctrl+Shift+W"),
+                ("copy", "Ctrl+Shift+C"),
+                ("paste", "Ctrl+Shift+V"),
+                ("find", "Ctrl+Shift+F"),
+                ("settings", "Ctrl+,"),
+                ("next-tab", "Ctrl+Page Down"),
+                ("select-tab-3", "Alt+3"),
+                ("zoom-in", "Ctrl+="),
+                ("fullscreen", "F11"),
+            ] {
+                assert_eq!(find(&bindings, id).display.as_deref(), Some(keys), "{id}");
+            }
+            for binding in &bindings {
+                if let Some(accelerator) = &binding.accelerator {
+                    let chord = Chord::parse(accelerator, Style::Pc).unwrap();
+                    assert!(!chord.cmd, "{}: no ⌘ off the Mac", binding.id);
+                    let plain_ctrl = chord.ctrl && !chord.shift && !chord.alt;
+                    assert!(
+                        !(plain_ctrl
+                            && matches!(chord.key, Key::Char(c) if c.is_ascii_alphabetic())),
+                        "{} takes a control character from the terminal",
+                        binding.id
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn only_items_linux_and_windows_have_are_listed() {
+            let bindings = bindings(&BTreeMap::new());
+            for id in ["cut", "hide", "hide-others"] {
+                assert!(bindings.iter().all(|binding| binding.id != id), "{id}");
+            }
+            for id in ["paste", "minimize", "fullscreen", "quit"] {
+                assert_eq!(
+                    find(&bindings, id).kind,
+                    Kind::Custom,
+                    "{id} is the app's own"
+                );
+            }
+            assert!(PC_DEFAULTS
+                .iter()
+                .all(|(id, _)| bindings.iter().any(|binding| binding.id == *id)));
+        }
+
+        #[test]
+        fn command_line_keys_are_written_out() {
+            let bindings = bindings(&BTreeMap::new());
+            assert_eq!(
+                find(&bindings, "accept-word").display.as_deref(),
+                Some("Alt+→")
+            );
+            assert_eq!(
+                find(&bindings, "previous-candidate").display.as_deref(),
+                Some("Shift+Tab")
+            );
+            assert_eq!(
+                find(&bindings, "delete-word").display.as_deref(),
+                Some("Ctrl+W or Alt+Backspace")
+            );
+        }
+
+        #[test]
+        fn cmd_is_ctrl_and_clashes_are_named() {
+            let none = BTreeMap::new();
+            assert_eq!(
+                super::super::parse("Cmd+Alt+T", Style::Pc).as_deref(),
+                Ok("Ctrl+Alt+T")
+            );
+            assert_eq!(
+                super::super::parse("Shift+T", Style::Pc),
+                Err("needs Ctrl or Alt, unless it is a function key".into())
+            );
+            let moved = bind_in(Style::Pc, &none, "new-tab", Some("Ctrl+Alt+T"), false).unwrap();
+            assert_eq!(moved.get("new-tab").map(String::as_str), Some("Ctrl+Alt+T"));
+            assert_eq!(
+                find(&bindings(&moved), "new-tab").display.as_deref(),
+                Some("Ctrl+Alt+T")
+            );
+            let taken =
+                bind_in(Style::Pc, &none, "new-tab", Some("Ctrl+Shift+W"), false).unwrap_err();
+            assert_eq!(taken.message, "Ctrl+Shift+W is already Close Tab.");
+            let history = bind_in(Style::Pc, &none, "find", Some("Ctrl+R"), true).unwrap_err();
+            assert_eq!(
+                history.message,
+                "Ctrl+R is the command line’s Interactive History Search."
+            );
+            let mut file = BTreeMap::from([("cut".to_owned(), "Ctrl+Alt+X".to_owned())]);
+            assert_eq!(
+                sanitize_in(Style::Pc, &mut file).len(),
+                1,
+                "no Cut off the Mac"
+            );
+        }
     }
 }

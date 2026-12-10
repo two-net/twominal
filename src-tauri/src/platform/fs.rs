@@ -4,7 +4,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -20,16 +20,12 @@ use serde::Serialize;
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     if let Some(dir) = dir {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        private_dirs().create(dir)?;
     }
     sweep_temp_files(path);
     let tmp = temp_path(path);
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut file = private_file().write(true).create_new(true).open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)
@@ -38,12 +34,42 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     written?;
-    // The rename lasts through a power cut once the directory is on disk too.
-    if let Some(dir) = dir.and_then(|dir| File::open(dir).ok()) {
+    if let Some(dir) = dir {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
+/// A builder of folders only the user may open, and of the folders above them (SEC-02). On
+/// Windows, the user's own folders let no one else in, and what is made in them inherits that.
+pub fn private_dirs() -> DirBuilder {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+}
+
+/// Options for a file only the user may read (SEC-02), as for [`private_dirs`].
+pub fn private_file() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+}
+
+/// Makes a rename in `dir` last through a power cut: the directory goes to disk too. NTFS
+/// journals a rename itself.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(dir) {
+        use std::os::fd::AsRawFd;
         // SAFETY: `dir` is an open descriptor for the duration of the call.
         unsafe { libc::fsync(dir.as_raw_fd()) };
     }
-    Ok(())
+    #[cfg(windows)]
+    let _ = dir;
 }
 
 /// A temporary file beside `path` that no other writer uses: `<name>.<pid>.<n>.tmp`.
@@ -86,29 +112,65 @@ fn sweep_temp_files(path: &Path) {
     }
 }
 
+#[cfg(unix)]
 fn process_exists(pid: i32) -> bool {
     // SAFETY: signal 0 only checks whether the process exists.
     let found = unsafe { libc::kill(pid, 0) } == 0;
     found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// What a file was when it was read or written: its device, inode, size and modification time.
-/// Each atomic replacement makes a new inode, so another one shows as a different stamp.
+#[cfg(windows)]
+fn process_exists(pid: i32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: the handle is closed once, below.
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(process) => process,
+        // A process of another user's refuses to be opened, and runs all the same.
+        Err(err) => return err.code() == E_ACCESSDENIED,
+    };
+    let mut code = 0;
+    // SAFETY: `code` outlives the call, and the handle is open until closed below.
+    let asked = unsafe { GetExitCodeProcess(process, &mut code) }.is_ok();
+    // SAFETY: opened above, closed once.
+    let _ = unsafe { CloseHandle(process) };
+    !asked || code == STILL_ACTIVE.0 as u32
+}
+
+/// What a file was when it was read or written: which file it is (its device and inode, or on
+/// Windows when it was made), its size and modification time. Each atomic replacement makes a
+/// new file, so another one shows as a different stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
-    dev: u64,
-    ino: u64,
+    id: (u64, u64),
     len: u64,
     mtime: (i64, i64),
 }
 
 impl Stamp {
+    #[cfg(unix)]
     fn of(meta: &fs::Metadata) -> Self {
         Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
+            id: (meta.dev(), meta.ino()),
             len: meta.len(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
+
+    /// Windows keeps no inode in the metadata std reads, and may give a file renamed over
+    /// another the old one's creation time; when it was last written, to 100 ns, tells them apart.
+    #[cfg(windows)]
+    fn of(meta: &fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            id: (meta.creation_time(), 0),
+            len: meta.len(),
+            mtime: (meta.last_write_time() as i64, 0),
         }
     }
 }
@@ -139,31 +201,38 @@ pub struct FileLock(#[allow(dead_code)] File);
 /// `timeout` for another holder to let it go. `None` where the file system has no locks, as
 /// some network ones don't.
 pub fn lock_file(path: &Path, timeout: Duration) -> io::Result<Option<FileLock>> {
-    let file = OpenOptions::new()
+    let file = private_file()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
         .open(path)?;
     let deadline = Instant::now() + timeout;
     loop {
-        // SAFETY: `file` is an open descriptor for the duration of the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FileLock(file)));
-        }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EWOULDBLOCK) if Instant::now() < deadline => {
+        // `flock` on macOS and Linux, `LockFileEx` on Windows.
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(FileLock(file))),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Some(libc::EWOULDBLOCK) => return Err(io::ErrorKind::TimedOut.into()),
-            // One code on Linux, two on macOS.
-            Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP => return Ok(None),
-            Some(libc::EINTR) => {}
-            _ => return Err(err),
+            Err(fs::TryLockError::WouldBlock) => return Err(io::ErrorKind::TimedOut.into()),
+            Err(fs::TryLockError::Error(err)) if no_locks(&err) => return Ok(None),
+            Err(fs::TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(fs::TryLockError::Error(err)) => return Err(err),
         }
     }
+}
+
+/// Whether `err` says the file system has no locks.
+fn no_locks(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    // One code on Linux, two on macOS.
+    let codes = [libc::ENOTSUP, libc::EOPNOTSUPP];
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+    #[cfg(windows)]
+    let codes = [1, 50];
+    err.kind() == io::ErrorKind::Unsupported
+        || err.raw_os_error().is_some_and(|code| codes.contains(&code))
 }
 
 /// Writes `bytes` to `path` in the background, unless a file is there by then: the file is the
@@ -172,14 +241,9 @@ pub fn lock_file(path: &Path, timeout: Duration) -> io::Result<Option<FileLock>>
 pub fn create_private_in_background(path: PathBuf, bytes: &'static [u8]) {
     let create = move || -> io::Result<()> {
         if let Some(dir) = path.parent() {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            private_dirs().create(dir)?;
         }
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
+        let mut file = match private_file().write(true).create_new(true).open(&path) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
             opened => opened?,
         };
@@ -200,7 +264,12 @@ pub fn create_private_in_background(path: PathBuf, bytes: &'static [u8]) {
 /// Takes away whatever others may do with `path`, a file or directory that should be the user's
 /// alone (SEC-02): one an older version made, or the user, or an editor that saves a new file in
 /// place of the old. The owner keeps their own permissions, so a file made read-only stays so.
-/// Anything not there, or not the user's, is left as it is.
+/// Anything not there, or not the user's, is left as it is. On Windows, where a file's access
+/// list comes from the user's own folder, there is nothing to take away.
+#[cfg(windows)]
+pub fn keep_private(_path: &Path) {}
+
+#[cfg(unix)]
 pub fn keep_private(path: &Path) {
     let Ok(meta) = fs::metadata(path) else { return };
     let mode = meta.permissions().mode();
@@ -224,9 +293,13 @@ pub fn write_private_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-/// Makes the directory at `path` the user's alone (SEC-02).
+/// Makes the directory at `path` the user's alone (SEC-02). On Windows it is, as it lies in the
+/// user's own folders.
 pub fn make_private_dir(path: &Path) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    #[cfg(unix)]
+    return fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    #[cfg(windows)]
+    return fs::metadata(path).map(|_| ());
 }
 
 /// The file at `path`, with when it was last written, where the file system says.
@@ -270,6 +343,18 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
+/// How far apart two changes may be and still get the same modification time: a few
+/// milliseconds on Linux, whose file times come from a clock that moves in steps; a second on
+/// HFS+, two on FAT.
+const CLOCK_STEP: Duration = Duration::from_secs(2);
+
+/// Whether what was read at `read` of a directory last changed at `modified` is all of it while
+/// the time stays the same. A change in the step it was read in could leave the time unchanged.
+pub fn settled(modified: SystemTime, read: SystemTime) -> bool {
+    read.duration_since(modified)
+        .is_ok_and(|age| age > CLOCK_STEP)
+}
+
 /// Whether anything is at `path`, following links. A path that can't be looked at isn't.
 pub fn exists(path: &Path) -> bool {
     path.exists()
@@ -291,11 +376,7 @@ pub fn names_in(dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
 /// Writes `bytes` to a new file at `path` that only the user can read (SEC-02). A file already
 /// there is an error.
 pub fn create_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = private_file().write(true).create_new(true).open(path)?;
     file.write_all(bytes)
 }
 
@@ -317,17 +398,26 @@ pub fn private_temp_file(prefix: &str, extension: &str) -> Option<PathBuf> {
 /// in it can't end up where others read it.
 pub fn private_temp_dir(temp: &Path) -> io::Result<PathBuf> {
     let dir = temp.join(format!("twominal-{}", std::process::id()));
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    private_dirs().create(&dir)?;
     let meta = fs::symlink_metadata(&dir)?;
-    // SAFETY: getuid has no failure.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+    if !meta.is_dir() || !users_own(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} isn’t a folder of Twominal’s own.", dir.display()),
         ));
     }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    make_private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Whether the user owns what `meta` describes. On Windows, the temporary folder is the user's
+/// own, and what is in it theirs.
+fn users_own(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    // SAFETY: getuid has no failure.
+    return meta.uid() == unsafe { libc::getuid() };
+    #[cfg(windows)]
+    return meta.is_dir() || meta.is_file();
 }
 
 /// Runs `work` on its own thread and gives up waiting after `timeout`. A thread stuck on a slow
@@ -502,10 +592,10 @@ const LISTING_MAX_AGE: Duration = Duration::from_secs(2);
 const LISTINGS_KEPT: usize = 8;
 
 /// Listings read moments ago. One is used again for [`LISTING_MAX_AGE`] while the directory's
-/// modification time is unchanged, which it is not once an entry is added, removed or renamed.
-/// An entry can change kind without that, as with `chmod +x`: the age limit bounds how long
-/// another program's change goes unseen, and [`forget_listings`] drops them all once a command
-/// has run.
+/// modification time is unchanged, which it is not once an entry is added, removed or renamed,
+/// unless that happens within the clock's step (a few milliseconds on Linux). An entry can also
+/// change kind without it, as with `chmod +x`: the age limit bounds how long another program's
+/// change goes unseen, and [`forget_listings`] drops them all once a command has run.
 struct Listings(Mutex<Vec<CachedListing>>);
 
 struct CachedListing {
@@ -567,9 +657,29 @@ pub fn path_kind(path: &Path) -> Option<(Kind, bool)> {
 fn describe(path: &Path) -> (Kind, bool) {
     match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => (Kind::Dir, false),
-        Ok(meta) if meta.is_file() => (Kind::File, meta.permissions().mode() & 0o111 != 0),
+        Ok(meta) if meta.is_file() => (Kind::File, runnable(path, &meta)),
         _ => (Kind::Other, false),
     }
+}
+
+/// Whether the file `path` is a program: on macOS and Linux, one anybody may execute; on Windows,
+/// one whose extension the shell runs, as `PATHEXT` lists them.
+#[cfg(unix)]
+fn runnable(_path: &Path, meta: &fs::Metadata) -> bool {
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(windows)]
+fn runnable(path: &Path, _meta: &fs::Metadata) -> bool {
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            pathext
+                .split(';')
+                .filter_map(|listed| listed.strip_prefix('.'))
+                .any(|listed| listed.eq_ignore_ascii_case(ext))
+        })
 }
 
 /// Calls `on_change`, from a thread of its own, whenever the file at `path` may have changed:
@@ -703,16 +813,239 @@ pub fn watch_file(path: PathBuf, on_change: impl Fn() + Send + 'static) -> io::R
     Ok(())
 }
 
-/// Files aren't watched on other platforms yet: changes to the settings file apply at the next
-/// launch, or when made in the Settings window.
-#[cfg(not(target_os = "macos"))]
-pub fn watch_file(_path: PathBuf, _on_change: impl Fn() + Send + 'static) -> io::Result<()> {
+/// As the macOS `watch_file`, with inotify: the folder tells when a file is renamed over the
+/// settings file, created or deleted, and a watch on the file itself, through a link if it is
+/// one, when it is written in place.
+#[cfg(target_os = "linux")]
+pub fn watch_file(path: PathBuf, on_change: impl Fn() + Send + 'static) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn add(fd: RawFd, path: &Path, mask: u32) -> io::Result<i32> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: the path is a valid C string for the duration of the call.
+        let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
+        if watch < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(watch)
+    }
+
+    /// Waits for events, for at most `limit` if one is given; whether any came.
+    fn wait(fd: RawFd, limit: Option<Duration>) -> bool {
+        let mut pending = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = limit.map_or(-1, |limit| limit.as_millis().min(i32::MAX as u128) as i32);
+        // SAFETY: poll reads and writes only the one pollfd, which outlives the call.
+        unsafe { libc::poll(&mut pending, 1, ms) > 0 }
+    }
+
+    /// Reads what events have come, and whether one of them is about the file: on the file's
+    /// own watch, or on the folder's under the file's name.
+    fn read_events(fd: RawFd, file: Option<i32>, name: &[u8]) -> bool {
+        // Aligned for the events' headers.
+        let mut buf = [0u64; 512];
+        // SAFETY: the buffer outlives the call, which writes at most its size.
+        let len = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf)) };
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        let bytes = buf.as_ptr().cast::<u8>();
+        let header = std::mem::size_of::<libc::inotify_event>();
+        let (mut at, mut about) = (0, false);
+        while at + header <= len {
+            // SAFETY: the kernel wrote a whole event at `at`, within `len`.
+            let event: libc::inotify_event =
+                unsafe { bytes.add(at).cast::<libc::inotify_event>().read_unaligned() };
+            let named = event.len as usize;
+            // SAFETY: the name follows its header, NUL-padded, within the event.
+            let raw = unsafe { std::slice::from_raw_parts(bytes.add(at + header), named) };
+            let event_name = raw.split(|&byte| byte == 0).next().unwrap_or_default();
+            about |= Some(event.wd) == file || event_name == name;
+            at += header + named;
+        }
+        about
+    }
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_owned();
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .as_bytes()
+        .to_vec();
+    // SAFETY: inotify_init1 takes only flags.
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor was just opened, and is owned here alone.
+    let inotify = unsafe { OwnedFd::from_raw_fd(fd) };
+    add(
+        fd,
+        &dir,
+        libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_MODIFY
+            | libc::IN_ATTRIB,
+    )?;
+    let file_events = libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    // Watched before returning, so no change made after it is missed.
+    let mut file = add(fd, &path, file_events).ok();
+    std::thread::Builder::new()
+        .name("settings-watch".into())
+        .spawn(move || {
+            let fd = inotify.as_raw_fd();
+            loop {
+                if !wait(fd, None) {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                let mut about = read_events(fd, file, &name);
+                while wait(fd, Some(Duration::from_millis(50))) {
+                    about |= read_events(fd, file, &name);
+                }
+                if !about {
+                    continue;
+                }
+                // The file may be another one now: watch whichever is there. A watch on a file
+                // that has gone ends by itself.
+                let now = add(fd, &path, file_events).ok();
+                if let Some(old) = file.filter(|&old| Some(old) != now) {
+                    // SAFETY: removes one watch of this instance; an ended one fails harmlessly.
+                    unsafe { libc::inotify_rm_watch(fd, old) };
+                }
+                file = now;
+                on_change();
+            }
+        })?;
+    Ok(())
+}
+
+/// As the macOS `watch_file`, with `ReadDirectoryChangesW` on the file's folder, which reports
+/// writes, renames, creation and deletion by name.
+#[cfg(windows)]
+pub fn watch_file(path: PathBuf, on_change: impl Fn() + Send + 'static) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    /// The folder's handle, which the watching thread owns and closes when it ends.
+    struct Folder(HANDLE);
+    // SAFETY: a file handle may be used and closed on any thread.
+    unsafe impl Send for Folder {}
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            // SAFETY: opened below, closed once.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // File names on Windows are the same in any case.
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_string_lossy()
+        .to_lowercase();
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the path is NUL-terminated and outlives the call; the handle is closed by `Folder`.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(io::Error::from)?;
+    let folder = Folder(handle);
+    std::thread::Builder::new()
+        .name("settings-watch".into())
+        .spawn(move || {
+            let folder = folder;
+            // Aligned for the records' headers.
+            let mut buf = [0u32; 4096];
+            loop {
+                let mut len = 0u32;
+                // SAFETY: the buffer and `len` outlive the call, which waits for changes and
+                // writes at most the buffer's size.
+                let read = unsafe {
+                    ReadDirectoryChangesW(
+                        folder.0,
+                        buf.as_mut_ptr().cast(),
+                        std::mem::size_of_val(&buf) as u32,
+                        false,
+                        FILE_NOTIFY_CHANGE_FILE_NAME
+                            | FILE_NOTIFY_CHANGE_LAST_WRITE
+                            | FILE_NOTIFY_CHANGE_SIZE
+                            | FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                        Some(&mut len),
+                        None,
+                        None,
+                    )
+                };
+                if read.is_err() {
+                    break;
+                }
+                // Too many changes to list: one of them may be the file's.
+                let mut about = len == 0;
+                let bytes = buf.as_ptr().cast::<u8>();
+                let mut at = 0usize;
+                while (at as u32) < len {
+                    // SAFETY: Windows wrote a whole record at `at`, within `len`, aligned.
+                    let record = unsafe { &*bytes.add(at).cast::<FILE_NOTIFY_INFORMATION>() };
+                    // SAFETY: the name follows within the record, its length in bytes.
+                    let units = unsafe {
+                        std::slice::from_raw_parts(
+                            record.FileName.as_ptr(),
+                            record.FileNameLength as usize / 2,
+                        )
+                    };
+                    about |= String::from_utf16_lossy(units).to_lowercase() == name;
+                    if record.NextEntryOffset == 0 {
+                        break;
+                    }
+                    at += record.NextEntryOffset as usize;
+                }
+                if about {
+                    // An editor saving makes several changes at once: they come as one.
+                    std::thread::sleep(Duration::from_millis(50));
+                    on_change();
+                }
+            }
+        })?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     /// A fresh directory under the system temp directory, unique to this test.
@@ -723,14 +1056,34 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
+    fn a_change_within_the_clocks_step_can_hide() {
+        let now = SystemTime::now();
+        assert!(settled(now - Duration::from_secs(60), now));
+        assert!(!settled(now - Duration::from_millis(5), now));
+        assert!(!settled(now, now));
+        assert!(
+            !settled(now + Duration::from_secs(60), now),
+            "a clock ahead"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_listing_is_read_again_once_its_directory_changes() {
         let dir = temp_dir("cached");
         fs::write(dir.join("one"), b"").unwrap();
+        // Linux stamps files from a clock that moves every few milliseconds, so "two" added
+        // straight after could leave the time as it is: the directory starts out older.
+        fs::File::open(&dir)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
         let listings = Listings::new();
         let first = listings.get(&dir, 100).unwrap();
         assert!(Arc::ptr_eq(&first, &listings.get(&dir, 100).unwrap()));
@@ -788,11 +1141,15 @@ mod tests {
         write_private_atomic(&path, b"one").unwrap();
         write_private_atomic(&path, b"two").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"two");
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(&dir), 0o700);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(&dir), 0o700);
+        }
         assert_eq!(names(&dir), ["settings.toml"], "no temporary file is left");
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_others_could_read_are_made_private() {
         let dir = temp_dir("loose");
@@ -813,6 +1170,7 @@ mod tests {
         keep_private(&dir.join("missing"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_temp_folder_that_is_a_link_is_refused() {
         let temp = temp_dir("tmp");
@@ -829,7 +1187,13 @@ mod tests {
         let dir = temp_dir("leftover");
         let path = dir.join("history");
         // A process that has ended, whose number is free.
+        #[cfg(unix)]
         let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut gone = std::process::Command::new("cmd.exe")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
         let gone_pid = gone.id();
         gone.wait().unwrap();
         let stale = dir.join(format!("history.{gone_pid}.3.tmp"));
@@ -838,6 +1202,7 @@ mod tests {
         let running = dir.join("history.1.0.tmp");
         fs::write(&running, b"busy").unwrap();
         write_private_atomic(&path, b"fresh").unwrap();
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         assert!(!stale.exists());
         assert!(running.exists());
@@ -894,6 +1259,7 @@ mod tests {
         let dir = temp_dir("lock");
         let path = dir.join("history.jsonl.lock");
         let held = lock_file(&path, Duration::from_secs(1)).unwrap().unwrap();
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         let err = lock_file(&path, Duration::from_millis(30)).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -917,6 +1283,7 @@ mod tests {
         assert_ne!(stamp(&path).unwrap(), Some(read));
     }
 
+    #[cfg(unix)]
     #[test]
     fn listing_reports_kinds_links_and_executables() {
         let dir = temp_dir("list");
@@ -964,6 +1331,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
+    #[cfg(unix)]
     #[test]
     fn path_kinds() {
         let dir = temp_dir("kinds");
@@ -1025,7 +1393,18 @@ mod tests {
         assert_eq!(slow, None);
         assert_eq!(with_deadline(Duration::from_secs(5), || 2), Some(2));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    #[test]
+    fn programs_are_known_by_their_extension() {
+        let dir = temp_dir("kinds");
+        fs::write(dir.join("notes.txt"), b"").unwrap();
+        fs::write(dir.join("tool.EXE"), b"").unwrap();
+        assert_eq!(path_kind(&dir), Some((Kind::Dir, false)));
+        assert_eq!(path_kind(&dir.join("notes.txt")), Some((Kind::File, false)));
+        assert_eq!(path_kind(&dir.join("tool.EXE")), Some((Kind::File, true)));
+        assert_eq!(path_kind(&dir.join("nope")), None);
+    }
+
     #[test]
     fn a_watched_file_reports_each_way_it_changes() {
         let dir = std::env::temp_dir().join(format!("twominal-watch-{}", std::process::id()));

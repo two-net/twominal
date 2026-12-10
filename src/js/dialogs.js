@@ -13,14 +13,17 @@
 export function sheetGroups(bindings) {
   const bound = bindings.filter((binding) => binding.display);
   const selectTabs = bound.filter((binding) => /^select-tab-\d$/.test(binding.id));
-  const collapse = selectTabs.length === 9 && selectTabs.every((binding, i) => binding.display === `⌘${i + 1}`);
+  // The default keys before the digit: ⌘ on a Mac, Alt+ elsewhere.
+  const held = selectTabs[0]?.display.slice(0, -1);
+  const collapse =
+    ["⌘", "Alt+"].includes(held) && selectTabs.length === 9 && selectTabs.every((binding, i) => binding.display === `${held}${i + 1}`);
 
   const groups = new Map();
   for (const binding of bound) {
     let row = { label: binding.label, keys: binding.display };
     if (collapse && binding.id.startsWith("select-tab-")) {
       if (binding.id !== "select-tab-1") continue;
-      row = { label: "Go to Tab 1–8, or the Last Tab", keys: "⌘1 … ⌘9" };
+      row = { label: "Go to Tab 1–8, or the Last Tab", keys: `${held}1 … ${held}9` };
     }
     if (!groups.has(binding.group)) groups.set(binding.group, []);
     groups.get(binding.group).push(row);

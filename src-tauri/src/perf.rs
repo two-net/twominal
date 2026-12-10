@@ -5,9 +5,8 @@
 //! `t`, the milliseconds since the process started, for `tests/perf/measure.mjs` to read. When
 //! it is off, every hook here returns at once.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,10 +32,9 @@ fn log() -> Option<&'static Log> {
         let path = std::env::var_os("TWOMINAL_PERF").filter(|path| !path.is_empty())?;
         // It names programs and tabs, so it is the user's alone, like the app's other files
         // (SEC-02).
-        let file = OpenOptions::new()
+        let file = platform::fs::private_file()
             .create(true)
             .append(true)
-            .mode(0o600)
             .open(&path)
             .map_err(|err| eprintln!("The performance log couldn’t be opened: {err}"))
             .ok()?;

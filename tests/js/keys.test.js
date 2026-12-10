@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { encodeKey, optionIsMeta } from "../../src/js/keys.js";
-import { chordName, menuKey } from "../../src/js/shortcuts.js";
+import { acceleratorFromEvent, chordName, commandKey, menuKey, modifierGlyphs } from "../../src/js/shortcuts.js";
 
 const key = (key, code = key, mods = {}) => ({
   key,
@@ -192,4 +192,40 @@ test("a menu item's ⌃ or ⌥ shortcut goes to the menu, not the program (USA-0
   assert.equal(menuKey(press("KeyT", { metaKey: true }), bindings), null, "⌘ keys reach the menu by themselves");
   assert.equal(menuKey(press("ShiftLeft", { shiftKey: true }), bindings), null);
   assert.equal(menuKey(press("Tab", { ctrlKey: true }), []), null, "unbound, ⌃⇥ is the program's");
+});
+
+// Linux and Windows (POR-01): Alt is Meta with the key's own character, AltGr types, and the
+// app's shortcuts are written out.
+
+test("off the Mac, Alt sends Meta with the character the key types", () => {
+  const pc = { optionAsMeta: true, pc: true };
+  // AZERTY: the key in Q's place types "a", and Alt leaves it so.
+  assert.equal(encodeKey(key("a", "KeyQ", { altKey: true }), pc), "\x1ba");
+  assert.equal(encodeKey(key("B", "KeyB", { altKey: true, shiftKey: true }), pc), "\x1bB");
+});
+
+test("AltGr types its character, though Windows says Ctrl and Alt are held", () => {
+  const altGr = { ...key("@", "KeyQ", { ctrlKey: true, altKey: true }), getModifierState: (name) => name === "AltGraph" };
+  assert.equal(encodeKey(altGr, { optionAsMeta: true, pc: true }), null);
+  // Ctrl and Alt without AltGr are a control key with Meta.
+  const ctrlAlt = { ...key("q", "KeyQ", { ctrlKey: true, altKey: true }), getModifierState: () => false };
+  assert.equal(encodeKey(ctrlAlt, { optionAsMeta: true, pc: true }), "\x1b\x11");
+});
+
+test("off the Mac, shortcuts are recorded and shown written out, and ⌘ is the system's", () => {
+  const press = (code, mods) => ({ code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods });
+  assert.deepEqual(acceleratorFromEvent(press("KeyT", { ctrlKey: true, shiftKey: true }), true), {
+    accelerator: "Ctrl+Shift+T",
+    display: "Ctrl+Shift+T",
+    bindable: true,
+  });
+  assert.equal(acceleratorFromEvent(press("PageDown", { ctrlKey: true }), true).display, "Ctrl+Page Down");
+  assert.equal(acceleratorFromEvent(press("KeyT", { metaKey: true }), true).bindable, false);
+  assert.equal(modifierGlyphs(press("KeyT", { ctrlKey: true, altKey: true }), true), "Ctrl+Alt+");
+  assert.ok(commandKey(press("KeyT", { ctrlKey: true }), true));
+  assert.ok(!commandKey(press("KeyT", { metaKey: true }), true));
+  assert.ok(commandKey(press("KeyT", { metaKey: true }), false));
+  const bindings = [{ id: "new-tab", accelerator: "Ctrl+Shift+T", kind: "custom" }];
+  assert.equal(menuKey(press("KeyT", { ctrlKey: true, shiftKey: true }), bindings), "new-tab");
+  assert.equal(menuKey(press("KeyT", { ctrlKey: true }), bindings), null, "Ctrl+T is the terminal's");
 });

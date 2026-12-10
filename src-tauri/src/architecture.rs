@@ -819,8 +819,7 @@ fn section_6_is_acyclic_and_matches_the_map() {
 /// Code outside the adapters that may name a shell, and why: it says nothing of how the shell
 /// works.
 const NAMES_A_SHELL: &[(&str, &str)] = &[
-    ("platform/shell.rs", "macOS's own login shell, for an account that names none"),
-    ("settings/fields.rs", "a help string's example path"),
+    ("platform/shell.rs", "each system's fallback shell, and a help string's example path"),
 ];
 
 /// Everything Twominal knows of a shell is in its adapter (ARC-05): outside the adapters'

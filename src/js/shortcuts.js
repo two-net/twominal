@@ -2,7 +2,12 @@
 // key press is the shortcut of. The page reads ⌃ and ⌥ shortcuts itself, since the menu never
 // hears keys the page leaves alone; the Settings window records new shortcuts with the same names.
 //
-// Interface: acceleratorFromEvent, chordName, menuKey, modifierGlyphs.
+// Off the Mac, shortcuts are written out, `Ctrl+Shift+T`, and ⌘ (the Windows or Super key)
+// is the system's.
+//
+// Interface: acceleratorFromEvent, chordName, commandKey, menuKey, modifierGlyphs.
+
+import { MAC } from "./ipc.js";
 
 // The keys a shortcut can use, by `KeyboardEvent.code`: their names in an accelerator, which the
 // backend reads, and their glyphs, as the menu shows them. A code names the key where it is, so
@@ -35,18 +40,32 @@ const NAMED_KEYS = {
   PageDown: ["PageDown", "⇟"],
 };
 
+// Keys whose names off the Mac differ from both their accelerator names and their glyphs.
+const PC_NAMES = { Enter: "Enter", Tab: "Tab", Backspace: "Backspace", Delete: "Delete", Escape: "Esc", Home: "Home", End: "End", PageUp: "Page Up", PageDown: "Page Down" };
+
 /** The key a code names, as `[name, glyph]`, or null for a modifier or a key shortcuts can't use. */
-function keyOf(code) {
+function keyOf(code, pc = !MAC) {
   const letter = /^Key([A-Z])$/.exec(code) ?? /^Digit([0-9])$/.exec(code);
   if (letter) return [letter[1], letter[1]];
   const fn = /^F([1-9]|1[0-9]|2[0-4])$/.exec(code);
   if (fn) return [code, code];
-  return NAMED_KEYS[code] ?? null;
+  const named = NAMED_KEYS[code];
+  if (named && pc && named[0] in PC_NAMES) return [named[0], PC_NAMES[named[0]]];
+  return named ?? null;
 }
 
-/** The modifiers held, as glyphs in the menu's order: ⌃⌥⇧⌘. */
-export function modifierGlyphs(event) {
+/**
+ * The modifiers held, as the menu shows them: glyphs in its order, ⌃⌥⇧⌘, on a Mac; written out
+ * elsewhere, `Ctrl+Alt+Shift+`, where ⌘ is the system's.
+ */
+export function modifierGlyphs(event, pc = !MAC) {
+  if (pc) return `${event.ctrlKey ? "Ctrl+" : ""}${event.altKey ? "Alt+" : ""}${event.shiftKey ? "Shift+" : ""}`;
   return `${event.ctrlKey ? "⌃" : ""}${event.altKey ? "⌥" : ""}${event.shiftKey ? "⇧" : ""}${event.metaKey ? "⌘" : ""}`;
+}
+
+/** Whether the key held with a click to open a link, ⌘ on a Mac and Ctrl elsewhere, is down. */
+export function commandKey(event, pc = !MAC) {
+  return pc ? event.ctrlKey && !event.metaKey : event.metaKey;
 }
 
 /**
@@ -57,12 +76,13 @@ export function modifierGlyphs(event) {
  * @param {{code: string, metaKey: boolean, ctrlKey: boolean, altKey: boolean, shiftKey: boolean}} event
  * @returns {{accelerator: string, display: string, bindable: boolean} | null}
  */
-export function acceleratorFromEvent(event) {
-  const key = keyOf(event.code);
+export function acceleratorFromEvent(event, pc = !MAC) {
+  const key = keyOf(event.code, pc);
   if (!key) return null;
   const [name, glyph] = key;
+  const cmd = event.metaKey && !pc;
   const modifiers = [
-    [event.metaKey, "Cmd"],
+    [cmd, "Cmd"],
     [event.ctrlKey, "Ctrl"],
     [event.altKey, "Alt"],
     [event.shiftKey, "Shift"],
@@ -71,8 +91,8 @@ export function acceleratorFromEvent(event) {
     .map(([, modifier]) => modifier);
   return {
     accelerator: [...modifiers, name].join("+"),
-    display: `${modifierGlyphs(event)}${glyph}`,
-    bindable: event.metaKey || event.ctrlKey || event.altKey || /^F\d+$/.test(name),
+    display: `${modifierGlyphs(event, pc)}${glyph}`,
+    bindable: cmd || event.ctrlKey || event.altKey || /^F\d+$/.test(name),
   };
 }
 

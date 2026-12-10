@@ -130,7 +130,7 @@ export function exitMessage(code) {
  */
 export function failureReason(cause) {
   if (cause.failed) {
-    return "This tab’s session stopped because Twominal ran into a problem. A report was kept on this Mac.";
+    return "This tab’s session stopped because Twominal ran into a problem. A report was kept on this computer.";
   }
   if ("error" in cause) return String(cause.error);
   if (cause.code === null || cause.code === undefined) return "The shell was terminated while starting.";

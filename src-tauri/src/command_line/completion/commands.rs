@@ -25,6 +25,9 @@ pub struct Commands(Arc<Mutex<HashMap<PathBuf, Cached>>>);
 
 struct Cached {
     modified: SystemTime,
+    /// Whether the directory last changed well before it was read: until then, a program added
+    /// a moment later could leave its time unchanged, and it is read again each time.
+    settled: bool,
     names: Arc<[String]>,
 }
 
@@ -69,10 +72,11 @@ impl Commands {
             return Arc::from([]);
         };
         if let Some(cached) = self.0.lock().unwrap().get(dir) {
-            if cached.modified == modified {
+            if cached.settled && cached.modified == modified {
                 return cached.names.clone();
             }
         }
+        let read = SystemTime::now();
         let names: Arc<[String]> = match list_dir_blocking(dir, MAX_ENTRIES) {
             Ok(listing) => listing
                 .entries
@@ -84,6 +88,7 @@ impl Commands {
         };
         let cached = Cached {
             modified,
+            settled: platform_fs::settled(modified, read),
             names: names.clone(),
         };
         self.0.lock().unwrap().insert(dir.to_owned(), cached);

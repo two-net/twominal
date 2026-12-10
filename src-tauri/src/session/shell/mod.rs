@@ -360,6 +360,7 @@ fn clean(text: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn no_env(_: &str) -> Option<OsString> {
@@ -490,6 +491,7 @@ mod tests {
         assert_eq!(found[0].commands, [("make".into(), 0)]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn programs_go_to_zsh_with_their_key_and_to_bash_through_its_file() {
         let scripts = Scripts {
@@ -529,6 +531,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn scripts_install_privately() {
         let dir = temp_dir("install");
