@@ -157,7 +157,7 @@ Because the fish-style features live in Twominal rather than in the shell, they 
 | A-02 | For supported shells, Twominal can reliably detect where prompts begin and end, for example through lightweight shell integration. Where it cannot, the smart command line steps aside (SCL-03). |
 | A-03 | Option descriptions for completions come from Twominal's built-in definitions and from manual pages installed on the system. |
 | A-04 | "Reference hardware" for performance targets means a mid-range laptop released within the last three years, on mains power, at default display scaling. |
-| A-05 | The default command-line editing mode is Standard; Vim mode is opt-in (Q-01). |
+| A-05 | The default command-line editing mode is Vim, starting in Insert mode; Standard is a setting away (Q-01). |
 
 ---
 
@@ -381,7 +381,7 @@ Vim is supported in three ways: Vim-style editing of the command line, Vim-style
 
 | ID | Requirement | Priority |
 |---|---|---|
-| VIM-01 | A "Command-line editing" setting shall offer **Standard** (default) and **Vim**. | Must |
+| VIM-01 | A "Command-line editing" setting shall offer **Standard** and **Vim** (default). | Must |
 | VIM-02 | Vim mode shall provide Normal, Insert, Visual (characterwise and linewise), and Replace modes. Each new prompt starts in Insert mode (configurable). | Must |
 | VIM-03 | At least the keys in Appendix B shall work with Vim semantics, including counts (`3w`), operators with motions and text objects (`dw`, `ci"`, `ya(`), and repeat (`.`). | Must |
 | VIM-04 | The cursor shape shall show the mode (block in Normal, bar in Insert, underline in Replace) and change with a brief animation (ANI-01). An optional text indicator may also show the mode. | Must |
@@ -590,7 +590,7 @@ Not part of release 1.0:
 
 | ID | Question | Working assumption |
 |---|---|---|
-| Q-01 | Should Vim be the default command-line editing mode? | No: Standard by default (A-05). |
+| Q-01 | Should Vim be the default command-line editing mode? | Yes: Vim by default (A-05). |
 | Q-02 | Left Option set to Meta enables the fish-style ⌥ shortcuts, but some international layouts type characters such as `@` with Option. Is that default acceptable? | Yes, with a clear setting and a first-run tip. |
 | Q-03 | Should Vim keys also drive app navigation, e.g. `gt` and `gT` between tabs? | Not in release 1.0. |
 | Q-04 | Splash design: logo, motion concept, and whether a tagline appears. | Name and logo, entrance ≤ 800 ms. |
@@ -697,7 +697,7 @@ All shortcuts are rebindable (SET-05). ⌥ shortcuts use an Option key set to Me
 | Bell | Visual on, sound off | TERM-16 |
 | Announce new output to screen readers | On | USA-05 |
 | Smart command line | On | SCL-06 |
-| Command-line editing | Standard | VIM-01 |
+| Command-line editing | Vim | VIM-01 |
 | Vim mode starts in | Insert mode | VIM-02 |
 | Vim yank and put | System clipboard | VIM-07 |
 | History size | 50,000 entries | SCL-47 |

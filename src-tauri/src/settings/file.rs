@@ -406,7 +406,7 @@ gco = "git checkout"
 L = { expansion = "| less", anywhere = true }
 
 [vim]
-enabled = true
+enabled = false
 escape-keys = "jk"
 
 [keyboard.shortcuts]
@@ -430,7 +430,7 @@ when-exits = "keep"
         assert_eq!(s.abbreviations.len(), 2);
         assert_eq!(
             s.command_line_editing,
-            super::super::CommandLineEditing::Vim
+            super::super::CommandLineEditing::Standard
         );
         assert_eq!(
             s.keymap.get("new-tab").map(String::as_str),

@@ -86,7 +86,7 @@ pub struct Settings {
     pub history_size: usize,
     /// Words the smart command line expands as they are typed (SCL-50), by name.
     pub abbreviations: Vec<Abbreviation>,
-    /// Standard or Vim keys edit the command line (VIM-01). Vim is opt-in (A-05).
+    /// Standard or Vim keys edit the command line (VIM-01). Vim is the default (A-05).
     pub command_line_editing: CommandLineEditing,
     /// The Vim mode each new prompt starts in (VIM-02).
     pub vim_start_mode: VimStartMode,
@@ -123,7 +123,7 @@ impl Default for Settings {
             completion_menu_rows: 10,
             history_size: 50_000,
             abbreviations: Vec::new(),
-            command_line_editing: CommandLineEditing::Standard,
+            command_line_editing: CommandLineEditing::Vim,
             vim_start_mode: VimStartMode::Insert,
             vim_clipboard: VimClipboard::System,
             vim_escape_keys: String::new(),
@@ -1069,7 +1069,7 @@ mod tests {
         assert_eq!(settings["completionMenuRows"], 10);
         assert_eq!(settings["historySize"], 50_000);
         assert_eq!(settings["abbreviations"], serde_json::json!([]));
-        assert_eq!(settings["commandLineEditing"], "standard");
+        assert_eq!(settings["commandLineEditing"], "vim");
         assert_eq!(settings["vimStartMode"], "insert");
         assert_eq!(settings["vimClipboard"], "system");
         assert_eq!(settings["vimEscapeKeys"], "");
@@ -1387,17 +1387,17 @@ mod tests {
         let path = temp_path("restore");
         fs::write(
             &path,
-            "[text]\nfont-size = 14\nnonsense = 1\n\n[vim]\nenabled = true\n",
+            "[text]\nfont-size = 14\nnonsense = 1\n\n[vim]\nenabled = false\n",
         )
         .unwrap();
         let store = SettingsStore::load(path.clone());
         let (before, after, problems) = store.restore("text");
         assert_eq!(before.font.size, 14);
         assert_eq!(after.font.size, 13);
-        assert_eq!(after.command_line_editing, CommandLineEditing::Vim);
+        assert_eq!(after.command_line_editing, CommandLineEditing::Standard);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "\n[vim]\nenabled = true\n"
+            "\n[vim]\nenabled = false\n"
         );
         assert_eq!(problems, Some(Vec::new()), "the unknown key went too");
     }
@@ -1408,10 +1408,13 @@ mod tests {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir.join("dotfiles")).unwrap();
         let real = dir.join("dotfiles/settings.toml");
-        fs::write(&real, "[vim]\nenabled = true\n").unwrap();
+        fs::write(&real, "[vim]\nenabled = false\n").unwrap();
         std::os::unix::fs::symlink(&real, &path).unwrap();
         let store = SettingsStore::load(path.clone());
-        assert_eq!(store.get().command_line_editing, CommandLineEditing::Vim);
+        assert_eq!(
+            store.get().command_line_editing,
+            CommandLineEditing::Standard
+        );
         store.apply(&[], |s| s.show_splash = false);
         assert!(fs::symlink_metadata(&path)
             .unwrap()

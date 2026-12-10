@@ -39,7 +39,7 @@ Where each area of SRS ARC-08 is tested:
 | The architecture (ARC-01, ARC-02, ARC-05, ARC-07) | `architecture.rs` and `architecture.test.js`; see [Architecture](#architecture). |
 | Screenshots of both themes | Outside the test runners, as they launch the app: below. |
 
-The screenshots compare the release build with reference images in `tests/screenshots/`: each theme with colours, attributes, ligatures, box drawing and a highlighted command line with a suggestion, each theme with the completion menu, and the plain terminal of AT-18:
+The screenshots compare the release build with reference images in `tests/screenshots/`: each theme with colours, attributes, ligatures, box drawing and a highlighted command line with a suggestion, in Vim's Insert mode as by default, each theme with the completion menu, and the plain terminal of AT-18:
 
 ```sh
 node tests/screenshots/capture.mjs              # builds, then compares every case
@@ -120,7 +120,7 @@ Twominal ▸ Secure Keyboard Entry (`keyboard.secure-entry`, off by default) kee
 
 ## Accessibility
 
-Twominal needs no setting up: on first launch it follows the Mac's light or dark appearance and Reduce Motion, draws ligatures in its bundled font, and the smart command line is on (SRS §5.3, USA-03).
+Twominal needs no setting up: on first launch it follows the Mac's light or dark appearance and Reduce Motion, draws ligatures in its bundled font, and the smart command line is on, with Vim's keys starting in Insert mode (SRS §5.3, USA-03).
 
 ### Keyboard
 
@@ -294,7 +294,7 @@ find = ""
 | `command-line.completion-menu-rows` | `10` | The most rows the completion menu shows at once, 3 to 40. |
 | `command-line.history-size` | `50000` | Commands kept for suggestions and history search, 100 to 1,000,000. |
 | `command-line.abbreviations` | `{}` | A table of abbreviations by name: the expansion, such as `gco = "git checkout"`, or `{ expansion = "…", description = "…", anywhere = true }`. A name is one word of letters, digits and `_.+,:@%-`, not starting with `-`. |
-| `vim.enabled` | `false` | Vim keys on the command line. |
+| `vim.enabled` | `true` | Vim keys on the command line; `false` for the standard ones. |
 | `vim.start-mode` | `"insert"` | The mode each prompt starts in: `"insert"` or `"normal"`. |
 | `vim.clipboard` | `"system"` | Where yank, delete and put keep text: `"system"`, the clipboard, or `"registers"`, Twominal's own. |
 | `vim.escape-keys` | `""` | Two keys that leave Insert mode when typed one after the other, such as `"jk"`, or `""` for none. |

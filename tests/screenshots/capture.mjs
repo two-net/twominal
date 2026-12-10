@@ -3,7 +3,8 @@
 // the plain terminal of AT-18:
 //
 //   dark-sample, light-sample   colours, attributes, ligatures, box drawing, and a typed command
-//                               line with its highlighting and a suggestion
+//                               line with its highlighting and a suggestion, in Vim's Insert
+//                               mode as by default
 //   dark-menu, light-menu       the completion menu, for `twdemo-` and Tab
 //   plain                       the splash, animation, smart command line and Vim mode all off:
 //                               a command's output, ⌃C stopping `sleep 30`, and the screen
