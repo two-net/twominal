@@ -239,7 +239,7 @@ fn open_labelled(
         .initialization_script(appearance.init_script())
         .background_color(background(&appearance))
         .title(&app.package_info().name)
-        .inner_size(800.0, 600.0)
+        .inner_size(640.0, 480.0)
         .min_inner_size(360.0, 200.0);
     if let Some(frame) = frame {
         builder = builder
