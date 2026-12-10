@@ -53,7 +53,16 @@ import {
   routeWheel,
   tabTarget,
 } from "./input.js";
-import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
+import {
+  Channel,
+  closeWindow,
+  destroyWindow,
+  invoke,
+  listenAll,
+  listenHere,
+  onCloseRequested,
+  setWindowTitle,
+} from "./ipc.js";
 import { encodeKey } from "./keys.js";
 import { changeAppearance, motionLevel, watchVisibility, whenFinished } from "./motion.js";
 import { BUTTON, cellAt, encodeMouse, selectionKind, wantsReport } from "./mouse.js";
@@ -79,7 +88,6 @@ import {
 import { Vim } from "./vim.js";
 
 const scriptStart = performance.now();
-const appWindow = currentWindow();
 const init = await invoke("window_init");
 // Measurements, only when the app records them (TWOMINAL_PERF).
 if (init.perf) {
@@ -500,7 +508,7 @@ function onSessionEvent(tab, event) {
       tab.title = event.tab;
       tab.windowTitle = event.window;
       tabBar.render();
-      if (tab === tabs.active) appWindow.setTitle(event.window);
+      if (tab === tabs.active) setWindowTitle(event.window);
       break;
     case "bell":
       ring(tab);
@@ -604,7 +612,7 @@ function showActive(previous = null) {
       if (windowFocused) reportFocus(tab, true);
       if (findBar.isOpen) findBar.search();
     }
-    appWindow.setTitle(tab.windowTitle);
+    setWindowTitle(tab.windowTitle);
     tab.indicators.scl = commandLineIndicator(tab);
     indicators.render(tab.indicators);
     overlays.layout();
@@ -725,7 +733,7 @@ function detachTab(id) {
   tab.view.destroy();
   if (tabs.count === 0) {
     // The last tab left: the window goes, with nothing to ask (TERM-13).
-    appWindow.destroy();
+    destroyWindow();
     return;
   }
   showActive(wasActive ? null : previous);
@@ -831,7 +839,7 @@ function closeTab(id) {
   if (tab.session) invoke("session_close", { id: tab.session });
   if (tabs.count === 0) {
     // Already confirmed, or nothing ran: close without asking again.
-    appWindow.destroy();
+    destroyWindow();
     return;
   }
   showActive(wasActive ? null : previous);
@@ -843,7 +851,7 @@ function busyProgram(tab) {
 }
 
 // Closing the window by any means asks first while programs run (TERM-13).
-appWindow.onCloseRequested(async (event) => {
+onCloseRequested(async (event) => {
   const programs = (await Promise.all(tabs.tabs.map(busyProgram))).filter(Boolean);
   if (programs.length === 0) return;
   const confirmed = await confirmDialog(confirmElement, {
@@ -3036,7 +3044,7 @@ const runAction = createActionRouter({
   "new-private-tab": () => openTab({ cwdFrom: tabs.active?.session ?? null, private: true }),
   "new-window": () => invoke("window_open", { cwdFrom: tabs.active?.session ?? null }),
   "close-tab": () => tabs.active && requestCloseTab(tabs.activeId),
-  "close-window": () => appWindow.close(),
+  "close-window": () => closeWindow(),
   "prev-tab": () => cycleTab(-1),
   "next-tab": () => cycleTab(1),
   "show-prev-tab": () => cycleTab(-1),

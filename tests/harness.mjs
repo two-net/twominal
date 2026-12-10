@@ -19,6 +19,12 @@ export const IDENTIFIER = "com.two.twominal";
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** This macOS's version, such as `27.2.1 (26B131)`. */
+export function macosVersion() {
+  const read = (key) => execFileSync("/usr/bin/sw_vers", [key], { encoding: "utf8" }).trim();
+  return `${read("-productVersion")} (${read("-buildVersion")})`;
+}
+
 /** Builds the release app, as `releaseBinary`. */
 export function buildRelease() {
   execFileSync("cargo", ["tauri", "build", "--no-bundle"], { cwd: root, stdio: "inherit" });

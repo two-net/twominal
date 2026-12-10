@@ -3734,6 +3734,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation",
  "polling",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tauri",

@@ -2,7 +2,7 @@
 //!
 //! The settings file lives in the XDG configuration directory, where terminal users look for a
 //! file to edit by hand. History and app state are data, kept in the app's data directory
-//! (`~/Library/Application Support/<identifier>`, from Tauri's path resolver).
+//! (`~/Library/Application Support/<identifier>`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,26 @@ fn config_dir_from(xdg_config_home: Option<OsString>, home: &Path) -> PathBuf {
         .filter(|dir| dir.is_absolute())
         .unwrap_or_else(|| home.join(".config"))
         .join("twominal")
+}
+
+/// Where the app keeps its data, such as the history and app state: `~/Library/Application
+/// Support/<identifier>`.
+#[cfg(target_os = "macos")]
+pub fn data_dir(identifier: &str) -> PathBuf {
+    super::home_dir()
+        .join("Library/Application Support")
+        .join(identifier)
+}
+
+/// Where the app keeps its data, such as the history and app state: `$XDG_DATA_HOME/<identifier>`,
+/// else `~/.local/share/<identifier>`.
+#[cfg(not(target_os = "macos"))]
+pub fn data_dir(identifier: &str) -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| super::home_dir().join(".local/share"))
+        .join(identifier)
 }
 
 /// Where crash reports are kept (REL-05): `~/Library/Logs/Twominal`, where Console lists them.

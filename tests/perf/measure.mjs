@@ -30,6 +30,7 @@ import {
   freshHome,
   hideApp,
   launch as launchApp,
+  macosVersion,
   mark,
   releaseBinary,
   sleep,
@@ -383,7 +384,7 @@ async function main() {
   for (const name of chosen) if (!SCENARIOS.includes(name)) throw new Error(`no scenario "${name}"`);
   if (build) buildRelease();
   if (!fs.existsSync(binary)) throw new Error(`no release build at ${binary}`);
-  console.log(`Twominal at ${binary}, on ${os.cpus()[0].model}, macOS ${os.release()}\n`);
+  console.log(`Twominal at ${binary}, on ${os.cpus()[0].model}, macOS ${macosVersion()}\n`);
   const scenarios = { startup: () => startup(runs), flood, idle, hidden, memory };
   for (const name of chosen) await scenarios[name]();
   const missed = results.filter((entry) => entry.pass === false);

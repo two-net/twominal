@@ -23,6 +23,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "copyright": "© 2026 Two"
+    "copyright": "© 2026 Two",
+    "macOS": {
+      "minimumSystemVersion": "26.0"
+    }
   }
 }

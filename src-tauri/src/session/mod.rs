@@ -27,9 +27,8 @@ pub mod testing;
 pub mod title;
 
 use std::collections::HashMap;
-use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::ops::{Deref, DerefMut};
-use std::os::fd::{AsRawFd, RawFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,7 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use self::hook::{Ctx, Hook, ShellEvent};
 use crate::perf;
-use crate::platform::{self, Command, PtyFile, PtySpec};
+use crate::platform::{self, Command, PtyFile, PtySpec, Spawned, Tty, Wake, Waker};
 use crate::settings::theme::TerminalColors;
 use self::shell::markers::{Marker, MarkerFilter};
 use self::shell::names::ShellNames;
@@ -570,8 +569,8 @@ struct FilteredReader {
     /// Whether the worker is answering such a query.
     paused: bool,
     /// Readable once the worker has, and never blocks.
-    wake: PipeReader,
-    waker: Arc<PipeWriter>,
+    wake: Wake,
+    waker: Arc<Waker>,
 }
 
 /// Output that makes the event loop's thread panic, for tests of what a bug there does.
@@ -580,11 +579,11 @@ const PANIC_IN_PTY_THREAD: &str = "twominal-test:panic-in-the-pty-thread";
 
 /// Lets a filtered reader paused for a query go on once dropped, when the worker has answered
 /// the query or never will.
-struct Resume(Arc<PipeWriter>);
+struct Resume(Arc<Waker>);
 
 impl Drop for Resume {
     fn drop(&mut self) {
-        let _ = (&*self.0).write(&[0]);
+        self.0.wake();
     }
 }
 
@@ -657,15 +656,16 @@ impl Filters {
 impl FilteredPty {
     fn new(
         pty: Pty,
+        reader: PtyFile,
+        writer: PtyFile,
         worker: Sender<WorkerMsg>,
         token: Option<&str>,
         output: Arc<AtomicU64>,
         written: Arc<AtomicU64>,
     ) -> io::Result<Self> {
-        let (wake, waker) = io::pipe()?;
-        platform::set_nonblocking(wake.as_raw_fd())?;
+        let (wake, waker) = platform::wake_pipe()?;
         let reader = FilteredReader {
-            file: pty.file().try_clone()?,
+            file: reader,
             filters: Filters::new(token),
             out: Vec::new(),
             pos: 0,
@@ -679,7 +679,7 @@ impl FilteredPty {
             waker: Arc::new(waker),
         };
         let writer = PtyWriter {
-            file: pty.file().try_clone()?,
+            file: writer,
             written,
         };
         Ok(Self {
@@ -754,10 +754,10 @@ impl FilteredReader {
             }
             if self.paused {
                 // Ending the read lets the worker lock the terminal and answer.
-                match self.wake.read(&mut [0; 8]) {
-                    Ok(n) if n > 0 => self.paused = false,
-                    _ => return Err(io::ErrorKind::WouldBlock.into()),
+                if !self.wake.woken() {
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
+                self.paused = false;
             }
             if !self.rest.is_empty() {
                 let rest = std::mem::take(&mut self.rest);
@@ -839,7 +839,7 @@ impl EventedPty for FilteredPty {
         if self.reader.paused && matches!(event, Some(ChildEvent::Exited(_))) {
             // The event loop reads what is left once, then stops: with the answer first, the
             // output after the query is in that read. Nothing holds the terminal meanwhile.
-            platform::wait_readable(self.reader.wake.as_raw_fd(), Duration::from_secs(1));
+            self.reader.wake.wait(Duration::from_secs(1));
         }
         event
     }
@@ -857,7 +857,7 @@ struct Session {
     moving: Option<String>,
     outlet: Arc<Outlet>,
     tx: Sender<WorkerMsg>,
-    master: Arc<PtyFile>,
+    tty: Tty,
     cwd: Arc<Mutex<Option<PathBuf>>>,
     /// The shell's `PATH`, as its integration last reported it.
     path_env: Arc<Mutex<Option<String>>>,
@@ -965,7 +965,13 @@ impl Sessions {
                 (Command::Direct(setup.command), setup.integration, setup.off)
             }
         };
-        let pty = platform::spawn_pty(
+        let Spawned {
+            pty,
+            reader,
+            writer,
+            tty,
+            child,
+        } = platform::spawn_pty(
             PtySpec {
                 command,
                 cwd: options.cwd.clone(),
@@ -974,9 +980,6 @@ impl Sessions {
             },
             id,
         )?;
-        // Our own handle on the master side, for `tcgetpgrp`, that outlives the event loop's.
-        let master = Arc::new(pty.file().try_clone()?);
-        let child = pty.child().id() as i32;
 
         let (tx, rx) = mpsc::channel();
         let listener = Listener(tx.clone());
@@ -994,6 +997,8 @@ impl Sessions {
         let written = Arc::new(AtomicU64::new(0));
         let pty = FilteredPty::new(
             pty,
+            reader,
+            writer,
             tx.clone(),
             token.as_deref(),
             output.clone(),
@@ -1031,7 +1036,7 @@ impl Sessions {
             pty: pty_tx,
             pty_thread: Some(pty_thread),
             failure: failure.clone(),
-            master: master.clone(),
+            tty: tty.clone(),
             outlet: outlet.clone(),
             clipboard: options.clipboard,
             size,
@@ -1089,7 +1094,7 @@ impl Sessions {
             moving: None,
             outlet,
             tx,
-            master,
+            tty,
             cwd,
             path_env,
             names,
@@ -1296,7 +1301,9 @@ impl Sessions {
         if session.exited.load(Ordering::Relaxed) {
             return lock(&session.cwd).clone();
         }
-        platform::foreground_pgid(session.master.as_raw_fd())
+        session
+            .tty
+            .foreground_pgid()
             .and_then(platform::process_cwd)
             .or_else(|| lock(&session.cwd).clone())
     }
@@ -1324,15 +1331,15 @@ impl Sessions {
     /// The name of the program running in the session, or `None` while the shell is idle at
     /// its prompt or has exited (TERM-13).
     pub fn busy_program(&self, id: u64) -> Option<String> {
-        let (master, child) = {
+        let (tty, child) = {
             let sessions = lock(&self.sessions);
             let session = sessions.get(&id)?;
             if session.exited.load(Ordering::Relaxed) {
                 return None;
             }
-            (session.master.clone(), session.child)
+            (session.tty.clone(), session.child)
         };
-        let foreground = platform::foreground_pgid(master.as_raw_fd())?;
+        let foreground = tty.foreground_pgid()?;
         // Before the shell takes the terminal, `login` holds it.
         if foreground == child
             || Some(foreground) == platform::process_group(platform::shell_pid(child))
@@ -1642,7 +1649,7 @@ struct Worker {
     /// Until it has ended and been looked at.
     pty_thread: Option<PtyThread>,
     failure: Failure,
-    master: Arc<PtyFile>,
+    tty: Tty,
     outlet: Arc<Outlet>,
     clipboard: ClipboardSink,
     size: WindowSize,
@@ -1741,10 +1748,10 @@ impl Startup {
     }
 }
 
-/// Whether the shell itself is in the foreground of the terminal whose master side is `fd`.
-/// `child` is the first process on the terminal: `login`, or the shell or program itself.
-fn shell_holds_terminal(fd: RawFd, child: i32) -> bool {
-    let Some(foreground) = platform::foreground_pgid(fd) else {
+/// Whether the shell itself is in the foreground of `tty`. `child` is the first process on the
+/// terminal: `login`, or the shell or program itself.
+fn shell_holds_terminal(tty: &Tty, child: i32) -> bool {
+    let Some(foreground) = tty.foreground_pgid() else {
         return false;
     };
     let shell = platform::shell_pid(child);
@@ -2125,7 +2132,7 @@ impl Worker {
             }
             Event::Title(title) => {
                 // The owner is whoever is in the foreground right now, not at the last poll.
-                let pgid = platform::foreground_pgid(self.master.as_raw_fd());
+                let pgid = self.tty.foreground_pgid();
                 self.titles.set_program_title(&title, pgid);
                 self.publish_titles();
             }
@@ -2237,7 +2244,7 @@ impl Worker {
         let before = self.tracker.state();
         let mut tracker = self.tracker;
         tracker.input(bytes, || {
-            !platform::line_editing(self.master.as_raw_fd()) || self.shell_in_front()
+            !self.tty.line_editing() || self.shell_in_front()
         });
         self.tracker = tracker;
         self.dirty |= self.tracker.state() != before;
@@ -2258,7 +2265,7 @@ impl Worker {
 
     /// Whether the shell itself holds the terminal, rather than a program.
     fn shell_in_front(&mut self) -> bool {
-        let front = platform::foreground_pgid(self.master.as_raw_fd());
+        let front = self.tty.foreground_pgid();
         front.is_some() && front == self.shell_group()
     }
 
@@ -2494,7 +2501,7 @@ impl Worker {
 
     /// The directory of the program in front, else the shell's last known one.
     fn current_dir(&self) -> Option<PathBuf> {
-        platform::foreground_pgid(self.master.as_raw_fd())
+        self.tty.foreground_pgid()
             .and_then(platform::process_cwd)
             .or_else(|| lock(&self.cwd).clone())
     }
@@ -2515,10 +2522,10 @@ impl Worker {
             return;
         }
         startup.next_check = now + READY_POLL;
-        let fd = self.master.as_raw_fd();
+        let tty = &self.tty;
         let child = self.child;
-        if startup.is_ready(now, platform::line_editing(fd), || {
-            shell_holds_terminal(fd, child)
+        if startup.is_ready(now, tty.line_editing(), || {
+            shell_holds_terminal(tty, child)
         }) {
             self.startup = None;
             if self.tracker.state() == LineState::Starting {
@@ -2616,7 +2623,7 @@ impl Worker {
     /// nothing typed into it is suggested, highlighted, run or stored (SEC-03).
     fn check_hidden_input(&mut self) {
         if matches!(self.tracker.state(), LineState::Prompt | LineState::Native)
-            && platform::hidden_input(self.master.as_raw_fd())
+            && self.tty.hidden_input()
         {
             self.tracker.hidden_input();
             self.dirty = true;
@@ -2631,7 +2638,7 @@ impl Worker {
         self.next_poll = now + IDLE_POLL;
         self.check_hidden_input();
 
-        let pgid = platform::foreground_pgid(self.master.as_raw_fd());
+        let pgid = self.tty.foreground_pgid();
         // A program in front means the prompt is gone, whatever the markers said (SCL-02).
         if matches!(self.tracker.state(), LineState::Prompt | LineState::Native) {
             let shell = self.shell_group();

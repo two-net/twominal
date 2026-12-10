@@ -11,8 +11,11 @@ cargo tauri dev
 ## Build
 
 ```sh
-cargo tauri build
+rustup target add x86_64-apple-darwin    # once
+cargo tauri build --target universal-apple-darwin
 ```
+
+The app is universal, for Apple silicon and Intel Macs (see [Portability](#portability)).
 
 ## Test
 
@@ -59,7 +62,7 @@ node tests/perf/measure.mjs                               # the app, launched an
 
 With `TWOMINAL_PERF=<file>` set, the app records what it measures in that file: when each stage of the launch finished, key-to-frame times, suggestion, completion and Find times, dropped frames, and frames that reached a hidden window. Without it, nothing is recorded. To measure real use, start the release build with it set, use the app, then run `node tests/perf/measure.mjs --summarize <file>`.
 
-Results on an Apple M2 Pro running macOS 27.2.0, release build:
+Results on an Apple M2 Pro running macOS 27.2.1, release build:
 
 | Target | Result |
 |---|---|
@@ -190,7 +193,24 @@ Each component's interface is listed at the top of its `mod.rs` and of its main 
 | Shell differences live in Shell Adapters | No string outside an adapter names a shell, and a new shell needs only its adapter (`session/shell/`). |
 | Per-tab work runs through the hook | As for cycles: the Session may not name App and UI or the Smart Command Line. |
 
-Beside §6's rules, only App and UI names `tauri`, only the platform layer reaches the operating system, and every crate has a row in [Dependencies](#dependencies) (ARC-07). A known break of a rule would have to be listed in `architecture.rs`, and none is.
+Beside §6's rules, only App and UI names `tauri`, and every crate has a row in [Dependencies](#dependencies) (ARC-07). Only the platform layer reaches the operating system or has code for one OS alone (POR-02): `cfg(target_os)`, foreign functions, native windows, file descriptors (`std::os`), and alacritty's pseudo-terminal beyond its event loop's interface. Tauri tells of a click on the Dock icon with no window open on macOS alone, so App and UI's `RunEvent::Reopen` is the one `cfg(target_os)` outside it, listed in `architecture.rs`. In the page, only `ipc.js` names Tauri's globals (`architecture.test.js`). A known break of a rule would have to be listed in `architecture.rs`, and none is.
+
+## Portability
+
+Twominal runs on macOS 27 and macOS 26, the current release and the one before (SRS §5.6, POR-01), on Apple silicon and on the Intel Macs that macOS 26 still supports. `bundle.macOS.minimumSystemVersion` in `tauri.conf.json` names macOS 26: the release build targets it, and macOS won't open the app on an older release. `portability.test.js` fails should the minimum leave out the release before the Mac's own.
+
+Nothing Twominal asks of macOS is newer than macOS 10.14, and the page's newest web feature, View Transitions (Safari 18), is used only where WebKit has it. Anything newer than the minimum must be checked for before it is used, or the minimum raised.
+
+On macOS 27.2.1, the Intel half of the universal app passes the whole Rust test suite and matches every reference screenshot pixel for pixel, under Rosetta. Twominal hasn't yet run on macOS 26 itself: support for it rests on the minimum above and on Twominal asking nothing newer of macOS.
+
+Only the platform layer knows that Twominal runs on macOS (POR-02). The other components reach the system through it, as plain Rust types: the shell's pseudo-terminal (`Spawned`, with a `Tty` for the terminal's state and a `Wake` that wakes its reader), the clipboard, fonts, appearance, accessibility, files, processes and their locations. Windows are handed to it as the `WindowHandle` every desktop toolkit gives. Where the layer has macOS code, it has a stand-in for other systems that does nothing, so a new platform starts from code that builds and fills in `platform/`. The page reaches the backend and its window through `ipc.js` alone, and its fonts, keys and clipboard through web APIs every webview has. A port would still choose its own keys for ⌘, which App and UI's keymap and the page read as `metaKey`, and its own menu bar for macOS's application menu. Which platform comes next is still open (SRS Q-05).
+
+The backend is type-checked for Linux in Docker, against WebKitGTK:
+
+```sh
+docker build -t twominal-linux tests/linux
+docker run --rm -v "$PWD":/src:ro -v twominal-linux:/cache twominal-linux
+```
 
 ## Dependencies
 
@@ -205,6 +225,7 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `libc` | macOS process queries for window titles (foreground process, its name and directory), the account's login shell, and watching the settings file for edits (kqueue). Already a dependency of Tauri. |
 | `toml_edit` | Reads the settings file and writes changes back into it, keeping the user's comments, order and layout. Already a dependency of Tauri, whose own `toml` is built on it. |
 | `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, each window's title bar in a chosen theme, the clipboard, the user's locale, opening links and files, the alert sound, asking before quitting while programs run, the panels for exporting and importing settings, keeping the system's window tabs off and the Settings window out of full screen, and finding the window a dragged tab is dropped on. Already dependencies of Tauri. |
+| `raw-window-handle` | How App and UI hands a window to the platform layer: the handle every desktop toolkit gives, which Tauri gives for each window on every OS (POR-02). Already a dependency of Tauri. |
 | `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts and which real bold and italic faces each has. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
 | `unicode-width` (tests only) | Checks that the smart command line's cell widths (`src/js/cell-width.js`) match the Terminal Core's, for every character. Already a dependency of `alacritty_terminal`. |

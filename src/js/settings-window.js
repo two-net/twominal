@@ -8,7 +8,7 @@
 import { tabIndexFor } from "./actions.js";
 import { confirmDialog } from "./dialogs.js";
 import { familyOptions, formatFeatures, isFeatureTag, parseFeatures } from "./fonts.js";
-import { currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
+import { closeWindow, invoke, listenAll, listenHere } from "./ipc.js";
 import { changeAppearance } from "./motion.js";
 import { AbbreviationsEditor, FontPreview, ShortcutsEditor } from "./settings-editors.js";
 import {
@@ -598,8 +598,8 @@ const EDIT = {
   },
   undo: () => document.execCommand("undo"),
   redo: () => document.execCommand("redo"),
-  "close-tab": () => currentWindow().close(),
-  "close-window": () => currentWindow().close(),
+  "close-tab": () => closeWindow(),
+  "close-window": () => closeWindow(),
   "prev-tab": () => stepSection(-1),
   "next-tab": () => stepSection(1),
   "show-prev-tab": () => stepSection(-1),

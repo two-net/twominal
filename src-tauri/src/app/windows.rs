@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use raw_window_handle::HasWindowHandle;
 use serde::{Deserialize, Serialize};
 use tauri::webview::NewWindowResponse;
 use tauri::window::Color;
@@ -299,20 +300,13 @@ fn background(appearance: &Appearance) -> Color {
 
 /// Draws the window's title bar in a forced theme, or as the OS does with `None`.
 fn set_window_theme(window: &WebviewWindow, forced: Option<Theme>) {
-    #[cfg(target_os = "macos")]
-    {
-        let dark = forced.map(|theme| theme == Theme::Dark);
-        let target = window.clone();
-        let _ = window.run_on_main_thread(move || {
-            if let Ok(ns_window) = target.ns_window() {
-                // SAFETY: the window is alive while `target` holds it, and this is the main
-                // thread.
-                unsafe { crate::platform::appearance::set_window_theme(ns_window, dark) };
-            }
-        });
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (window, forced);
+    let dark = forced.map(|theme| theme == Theme::Dark);
+    let target = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if let Ok(handle) = target.window_handle() {
+            crate::platform::appearance::set_window_theme(handle, dark);
+        }
+    });
 }
 
 /// The Settings window's label.
@@ -359,17 +353,12 @@ pub fn open_settings(app: &AppHandle, section: Option<&str>) -> tauri::Result<()
         .center()
         .build()?;
     set_window_theme(&window, store.get().theme.forced());
-    #[cfg(target_os = "macos")]
-    {
-        let target = window.clone();
-        let _ = window.run_on_main_thread(move || {
-            if let Ok(ns_window) = target.ns_window() {
-                // SAFETY: the window is alive while `target` holds it, and this is the main
-                // thread.
-                unsafe { crate::platform::window::forbid_full_screen(ns_window) };
-            }
-        });
-    }
+    let target = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if let Ok(handle) = target.window_handle() {
+            crate::platform::window::forbid_full_screen(handle);
+        }
+    });
     Ok(())
 }
 
@@ -714,18 +703,11 @@ pub fn tab_drag_end(app: AppHandle, windows: State<'_, Windows>) {
 
 /// How far below `window`'s top its page starts: its title bar's height. On the main thread.
 fn title_bar_height(window: &WebviewWindow) -> f64 {
-    #[cfg(target_os = "macos")]
-    let height = window
-        .ns_window()
+    window
+        .window_handle()
         .ok()
-        // SAFETY: the window is alive while `window` holds it; off the main thread this is None.
-        .and_then(|ns_window| unsafe { crate::platform::window::title_bar_height(ns_window) });
-    #[cfg(not(target_os = "macos"))]
-    let height = {
-        let _ = window;
-        None
-    };
-    height.unwrap_or(0.0)
+        .and_then(crate::platform::window::title_bar_height)
+        .unwrap_or(0.0)
 }
 
 /// The terminal window whose tab bar strip is frontmost at (`x`, `y`) on screen, and the point's
@@ -738,16 +720,9 @@ fn strip_at(app: &AppHandle, x: f64, y: f64) -> Option<(String, f64)> {
         .into_iter()
         .filter(|(label, _)| is_terminal(label))
         .find_map(|(label, window)| {
-            #[cfg(target_os = "macos")]
-            {
-                let ns_window = window.ns_window().ok()?;
-                // SAFETY: the window is alive while `window` holds it, and this is the main thread.
-                if unsafe { screen::window_number(ns_window) } != Some(number) {
-                    return None;
-                }
+            if screen::window_number(window.window_handle().ok()?) != Some(number) {
+                return None;
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = number;
             let scale = window.scale_factor().ok()?;
             let outer = window.outer_position().ok()?.to_logical::<f64>(scale);
             let size = window.inner_size().ok()?.to_logical::<f64>(scale);

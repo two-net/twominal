@@ -30,6 +30,9 @@ polling = "3"
 libc = "0.2"
 # Reads the settings file and writes it back with the user's comments and layout (SET-02).
 toml_edit = "0.25"
+# How App and UI hands a window to the platform layer, the same on every OS (POR-02). Already a
+# dependency of Tauri.
+raw-window-handle = "0.6"
 
 # The platform layer's macOS services (POR-02). All of these are already dependencies of Tauri.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -62,6 +65,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSResponder",
     "NSSavePanel",
     "NSScreen",
+    "NSView",
     "NSWindow",
     "NSWorkspace",
 ] }

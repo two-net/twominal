@@ -43,6 +43,7 @@ import {
   jxa,
   KEY,
   launch,
+  macosVersion,
   mark,
   pointerOver,
   postKeys,
@@ -342,12 +343,6 @@ function increaseContrast() {
   } catch {
     return false;
   }
-}
-
-/** This macOS's version, such as `27.2.1 (26B131)`. */
-function macosVersion() {
-  const read = (key) => execFileSync("/usr/bin/sw_vers", [key], { encoding: "utf8" }).trim();
-  return `${read("-productVersion")} (${read("-buildVersion")})`;
 }
 
 /** One capture of window `id`, in sRGB. */

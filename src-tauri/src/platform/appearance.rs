@@ -7,9 +7,9 @@
 //! `NSApp.setAppearance` or Tauri's `set_theme`, which sets it app-wide, or this would stop
 //! reporting the OS.
 
-use std::ffi::c_void;
-
 use serde::Serialize;
+
+use super::window::WindowHandle;
 
 /// What the OS asks of apps' appearance right now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -40,23 +40,17 @@ pub fn watch(_on_change: impl Fn(OsAppearance) + 'static) -> OsAppearance {
 
 /// Draws one window's title bar and controls dark or light, or as the OS does with `None`. Does
 /// nothing off the main thread.
-///
-/// # Safety
-///
-/// `ns_window` must point to a live `NSWindow`.
 #[cfg(target_os = "macos")]
-pub unsafe fn set_window_theme(ns_window: *mut c_void, dark: Option<bool>) {
+pub fn set_window_theme(window: WindowHandle<'_>, dark: Option<bool>) {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-        NSWindow,
     };
 
-    if objc2::MainThreadMarker::new().is_none() || ns_window.is_null() {
+    let Some(window) = super::window::ns_window(window) else {
         return;
-    }
-    // SAFETY: the caller vouches for the pointer; AppKit's appearance names are immutable statics.
+    };
+    // SAFETY: AppKit's appearance names are immutable statics.
     unsafe {
-        let window = &*ns_window.cast::<NSWindow>();
         let appearance = dark.and_then(|dark| {
             NSAppearance::appearanceNamed(if dark {
                 NSAppearanceNameDarkAqua
@@ -68,11 +62,8 @@ pub unsafe fn set_window_theme(ns_window: *mut c_void, dark: Option<bool>) {
     }
 }
 
-/// # Safety
-///
-/// Nothing to uphold: there is nothing to draw on other platforms yet.
 #[cfg(not(target_os = "macos"))]
-pub unsafe fn set_window_theme(_window: *mut c_void, _dark: Option<bool>) {}
+pub fn set_window_theme(_window: WindowHandle<'_>, _dark: Option<bool>) {}
 
 #[cfg(target_os = "macos")]
 mod imp {

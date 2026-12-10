@@ -1,26 +1,23 @@
 //! The standard panels for choosing where to save a file and which file to open, shown as a sheet
 //! on a window: for exporting and importing settings (SET-06).
 
-use std::ffi::c_void;
 use std::path::PathBuf;
+
+use super::window::WindowHandle;
 
 /// What the panel asks for.
 pub enum Choose {
     /// Where to save, suggesting this file name.
-    Save(String),
+    Save(#[cfg_attr(not(target_os = "macos"), allow(dead_code))] String),
     /// A file to open.
     Open,
 }
 
-/// Shows the panel as a sheet on `ns_window` and returns at once. `done` gets the chosen path,
-/// or `None` when the user cancels.
-///
-/// # Safety
-///
-/// Call on the main thread, with a live `NSWindow`.
+/// Shows the panel as a sheet on `window` and returns at once. `done` gets the chosen path, or
+/// `None` when the user cancels, or at once off the main thread.
 #[cfg(target_os = "macos")]
-pub unsafe fn choose(
-    ns_window: *mut c_void,
+pub fn choose(
+    window: WindowHandle<'_>,
     what: Choose,
     done: impl FnOnce(Option<PathBuf>) + 'static,
 ) {
@@ -29,17 +26,14 @@ pub unsafe fn choose(
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow};
+    use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel};
     use objc2_foundation::NSString;
 
-    let Some(mtm) = MainThreadMarker::new() else {
+    let (Some(mtm), Some(window)) = (MainThreadMarker::new(), super::window::ns_window(window))
+    else {
         done(None);
         return;
     };
-    if ns_window.is_null() {
-        done(None);
-        return;
-    }
     let panel: Retained<NSSavePanel> = match what {
         Choose::Save(name) => {
             let panel = NSSavePanel::savePanel(mtm);
@@ -67,17 +61,12 @@ pub unsafe fn choose(
             done(path);
         }
     });
-    // SAFETY: the caller vouches for the window pointer.
-    let window = unsafe { &*ns_window.cast::<NSWindow>() };
-    panel.beginSheetModalForWindow_completionHandler(window, &handler);
+    panel.beginSheetModalForWindow_completionHandler(&window, &handler);
 }
 
-/// # Safety
-///
-/// Nothing to uphold: there are no panels on other platforms yet.
 #[cfg(not(target_os = "macos"))]
-pub unsafe fn choose(
-    _ns_window: *mut c_void,
+pub fn choose(
+    _window: WindowHandle<'_>,
     _what: Choose,
     done: impl FnOnce(Option<PathBuf>) + 'static,
 ) {

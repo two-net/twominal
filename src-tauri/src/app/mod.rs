@@ -93,7 +93,7 @@ pub fn run() {
         .manage(command_line::completion::ManPages::default())
         .setup(move |app| {
             perf::mark("setup");
-            let data = app.path().app_data_dir()?;
+            let data = platform::paths::data_dir(&app.config().identifier);
             app.manage(StateStore::load(data.join("state.json")));
             // Commands run from the smart command line go to its history (SCL-10), which keeps
             // as many as the settings say (SCL-47). Every window hears when it changes (SCL-40).

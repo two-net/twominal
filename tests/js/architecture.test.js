@@ -162,6 +162,14 @@ test("modules import only modules of the page, by a literal path", () => {
   }
 });
 
+test("only the platform layer, ipc.js, reaches Tauri and the window (POR-02)", () => {
+  const pages = [...modules.map((module) => `src/js/${module}.js`), "src/index.html", "src/settings.html"];
+  for (const path of pages.filter((path) => path !== "src/js/ipc.js")) {
+    assert.doesNotMatch(read(path), /__TAURI(?:_INTERNALS)?__/, `${path} reaches Tauri itself, not through ipc.js`);
+  }
+  assert.match(read("src/js/ipc.js"), /window\.__TAURI__/);
+});
+
 /** The modules `module` imports, by name. */
 const importsFrom = (module) => graph.get(module).map((specifier) => /^\.\/([\w-]+)\.js$/.exec(specifier)?.[1]);
 

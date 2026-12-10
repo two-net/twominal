@@ -3,7 +3,7 @@
 //! Points are logical points from the top left of the main screen, the one with the menu bar, as
 //! the pages and Tauri give them. AppKit counts up from the bottom left instead.
 
-use std::ffi::c_void;
+use super::window::WindowHandle;
 
 /// How high a terminal window's tab bar is: `--tabbar-h` in styles.css.
 pub const TAB_BAR_HEIGHT: f64 = 30.0;
@@ -18,6 +18,7 @@ pub struct Rect {
 }
 
 /// AppKit's y for `y` on a main screen `height` points high.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn flip(y: f64, height: f64) -> f64 {
     height - y
 }
@@ -50,26 +51,14 @@ pub fn window_number_at(_x: f64, _y: f64) -> Option<isize> {
     None
 }
 
-/// The window's number, as [`window_number_at`] gives it.
-///
-/// # Safety
-///
-/// `ns_window` must point to a live `NSWindow`, on the main thread.
+/// The window's number, as [`window_number_at`] gives it. `None` off the main thread.
 #[cfg(target_os = "macos")]
-pub unsafe fn window_number(ns_window: *mut c_void) -> Option<isize> {
-    if ns_window.is_null() || objc2::MainThreadMarker::new().is_none() {
-        return None;
-    }
-    // SAFETY: the caller vouches for the pointer.
-    let window = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() };
-    Some(window.windowNumber())
+pub fn window_number(window: WindowHandle<'_>) -> Option<isize> {
+    Some(super::window::ns_window(window)?.windowNumber())
 }
 
-/// # Safety
-///
-/// Nothing to uphold: there are no windows to number on other platforms yet.
 #[cfg(not(target_os = "macos"))]
-pub unsafe fn window_number(_ns_window: *mut c_void) -> Option<isize> {
+pub fn window_number(_window: WindowHandle<'_>) -> Option<isize> {
     None
 }
 

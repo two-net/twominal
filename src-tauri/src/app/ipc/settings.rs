@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use raw_window_handle::HasWindowHandle;
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 
@@ -101,16 +102,13 @@ async fn choose(window: &WebviewWindow, what: Choose) -> Result<Option<PathBuf>,
     let target = window.clone();
     window
         .run_on_main_thread(move || {
-            let Ok(ns_window) = target.ns_window() else {
+            let Ok(handle) = target.window_handle() else {
                 let _ = tx.try_send(None);
                 return;
             };
-            // SAFETY: this is the main thread, and `target` keeps the window alive.
-            unsafe {
-                platform::dialogs::choose(ns_window, what, move |path| {
-                    let _ = tx.try_send(path);
-                })
-            };
+            platform::dialogs::choose(handle, what, move |path| {
+                let _ = tx.try_send(path);
+            });
         })
         .map_err(|err| err.to_string())?;
     Ok(rx.recv().await.flatten())

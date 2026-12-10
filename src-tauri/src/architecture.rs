@@ -28,6 +28,14 @@ const MANIFEST: &str = env!("CARGO_MANIFEST_DIR");
 /// now. Each must still happen, so the list can only shrink.
 const EXCEPTIONS: &[(&str, &str, &str)] = &[];
 
+/// Code for one OS outside the platform layer that is no break: what Tauri itself has on that OS
+/// alone, so it is named nowhere else. The file, what it names, and why. Each must still happen.
+const TAURI_ON_ONE_OS: &[(&str, &str, &str)] = &[(
+    "app/mod.rs",
+    "cfg(target_os) on RunEvent::Reopen",
+    "Tauri tells of a click on the Dock icon with no window open on macOS alone",
+)];
+
 /// Who a source file belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Owner {
@@ -475,6 +483,63 @@ fn file_system_calls(tokens: &[Token]) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// The methods that hand out a toolkit's native window, which the platform layer alone takes
+/// (POR-02): it is handed a `WindowHandle` instead.
+const NATIVE_WINDOW_METHODS: &[&str] = &["gtk_window", "hwnd", "ns_view", "ns_window"];
+
+/// Code that only one OS has, which the platform layer alone holds (POR-02): code for one OS
+/// (`target_os`, named with the item it gates, such as `cfg(target_os) on RunEvent::Reopen`),
+/// foreign functions (`extern "C"` and `#[link]`), and calls for native windows.
+fn os_specific_code(tokens: &[Token]) -> Vec<(usize, String)> {
+    let after = |at: usize, c: char| at.checked_sub(1).is_some_and(|before| punct(tokens, before, c));
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(at, token)| {
+            let Tok::Ident(name) = &token.tok else {
+                return None;
+            };
+            let what = match name.as_str() {
+                "target_os" => match gated_item(tokens, at) {
+                    Some(item) => format!("cfg(target_os) on {item}"),
+                    None => "cfg(target_os)".into(),
+                },
+                "extern" if matches!(tokens.get(at + 1), Some(Token { tok: Tok::Str(_), .. })) => {
+                    "extern".into()
+                }
+                "link" if after(at, '[') && at >= 2 && punct(tokens, at - 2, '#') => "#[link]".into(),
+                method
+                    if NATIVE_WINDOW_METHODS.contains(&method)
+                        && after(at, '.')
+                        && punct(tokens, at + 1, '(') =>
+                {
+                    format!("{method}()")
+                }
+                _ => return None,
+            };
+            Some((at, what))
+        })
+        .collect()
+}
+
+/// The item that the attribute holding the `target_os` at `at` gates, when it starts with a path
+/// of more than one name, as `RunEvent::Reopen { .. } =>` does.
+fn gated_item(tokens: &[Token], at: usize) -> Option<String> {
+    let open = (at.saturating_sub(12)..at)
+        .rev()
+        .find(|&i| punct(tokens, i, '[') && (punct(tokens, i - 1, '#') || punct(tokens, i - 1, '!')))?;
+    let mut next = closing(tokens, open) + 1;
+    let mut path = Vec::new();
+    while let Some(Token { tok: Tok::Ident(name), .. }) = tokens.get(next) {
+        path.push(name.as_str());
+        if !matches!(tokens.get(next + 1), Some(Token { tok: Tok::Colons, .. })) {
+            break;
+        }
+        next += 2;
+    }
+    (path.len() > 1).then(|| path.join("::"))
+}
+
 /// The crate module `path` names, from inside `module`, if it starts at `crate` or `super`.
 fn resolve(module: &[String], path: &[String]) -> Option<Vec<String>> {
     match path.first()?.as_str() {
@@ -502,14 +567,19 @@ fn module_of(path: &str) -> Vec<String> {
     module
 }
 
-/// The roots of the paths that reach the operating system.
+/// The roots of the paths that reach the operating system. Of alacritty's pseudo-terminal, the
+/// event loop's interface is the same on every OS, and the rest is the platform layer's.
 fn reaches_os(path: &[String]) -> Option<String> {
     let first = path.first()?.as_str();
     if first == "libc" || first == "block2" || first.starts_with("objc2") {
         return Some(first.to_owned());
     }
     match (first, path.get(1).map(String::as_str)) {
-        ("std", Some(module @ ("fs" | "process" | "env"))) => Some(format!("std::{module}")),
+        ("std", Some(module @ ("fs" | "process" | "env" | "os"))) => Some(format!("std::{module}")),
+        ("alacritty_terminal", Some("tty")) => match path.get(2).map(String::as_str) {
+            Some("ChildEvent" | "EventedPty" | "EventedReadWrite" | "Pty") => None,
+            _ => Some("alacritty_terminal::tty".into()),
+        },
         _ => None,
     }
 }
@@ -668,6 +738,15 @@ fn violations() -> BTreeMap<(String, String), String> {
                 note(&source.path, "std::fs".into(), tokens[at].line, why);
             }
         }
+        for (at, what) in os_specific_code(&tokens) {
+            if !os_exempt && !test[at] {
+                let why = format!(
+                    "only the platform layer has code for one OS, but {} has {what}",
+                    owner.name()
+                );
+                note(&source.path, what, tokens[at].line, why);
+            }
+        }
         let names_store = owner.is(SETTINGS) || owner.is(APP) || owner.outside("lib");
         if !names_store {
             if let Some(token) = tokens.iter().find(|t| t.tok == Tok::Ident("SettingsStore".into())) {
@@ -687,6 +766,7 @@ fn every_component_depends_only_on_what_section_6_lists() {
     let found = violations();
     let excepted: BTreeSet<(String, String)> = EXCEPTIONS
         .iter()
+        .chain(TAURI_ON_ONE_OS)
         .map(|(file, what, _)| (file.to_string(), what.to_string()))
         .collect();
     let unexpected: Vec<&String> = found
@@ -826,6 +906,30 @@ fn the_lexer_sees_paths_and_nothing_else() {
     let calls: Vec<&str> = file_system_calls(&tokens).into_iter().map(|(_, m)| m).collect();
     assert_eq!(calls, ["is_dir"]);
     assert_eq!(tokens.last().unwrap().line, 7);
+}
+
+#[test]
+fn code_for_one_os_is_seen() {
+    let source = r#"
+        use std::os::fd::RawFd;
+        use alacritty_terminal::tty::{self, EventedPty, Pty};
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {}
+        #[cfg(not(target_os = "macos"))]
+        fn stub() {}
+        unsafe extern "C" { fn EnableSecureEventInput() -> i32; }
+        #[link(name = "Carbon", kind = "framework")]
+        extern crate core;
+        let window = target.ns_window()?; let link = "extern \"C\" target_os";
+    "#;
+    let tokens = lex(source);
+    let found: Vec<String> = os_specific_code(&tokens).into_iter().map(|(_, what)| what).collect();
+    assert_eq!(
+        found,
+        ["cfg(target_os) on RunEvent::Reopen", "cfg(target_os)", "extern", "#[link]", "ns_window()"]
+    );
+    let os: Vec<String> = paths(&tokens).iter().filter_map(|(_, path)| reaches_os(path)).collect();
+    assert_eq!(os, ["std::os", "alacritty_terminal::tty"]);
 }
 
 #[test]

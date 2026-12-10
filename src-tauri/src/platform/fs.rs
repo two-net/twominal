@@ -158,7 +158,8 @@ pub fn lock_file(path: &Path, timeout: Duration) -> io::Result<Option<FileLock>>
                 std::thread::sleep(Duration::from_millis(5));
             }
             Some(libc::EWOULDBLOCK) => return Err(io::ErrorKind::TimedOut.into()),
-            Some(libc::ENOTSUP | libc::EOPNOTSUPP) => return Ok(None),
+            // One code on Linux, two on macOS.
+            Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP => return Ok(None),
             Some(libc::EINTR) => {}
             _ => return Err(err),
         }

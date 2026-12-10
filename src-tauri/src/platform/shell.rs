@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use alacritty_terminal::event::WindowSize;
-use alacritty_terminal::tty::{self, Options, Pty, Shell};
+use alacritty_terminal::tty::{self, Options, Shell};
+
+use super::pty::Spawned;
 
 /// Used when the account names no usable shell. It ships with every supported macOS.
 const FALLBACK_SHELL: &str = "/bin/zsh";
@@ -51,7 +53,7 @@ pub struct PtySpec {
 /// Starts a pseudo-terminal running `spec.command` with the SI-02 environment.
 ///
 /// `window_id` only feeds alacritty's `ALACRITTY_WINDOW_ID`/`WINDOWID`, which it always sets.
-pub fn spawn_pty(spec: PtySpec, window_id: u64) -> io::Result<Pty> {
+pub fn spawn_pty(spec: PtySpec, window_id: u64) -> io::Result<Spawned> {
     let (program, args, shell, extra) = match spec.command {
         Command::Program(program, args) => (program, args, None, Vec::new()),
         Command::Shell(command) => {
@@ -80,7 +82,7 @@ pub fn spawn_pty(spec: PtySpec, window_id: u64) -> io::Result<Pty> {
         drain_on_exit: true,
         env,
     };
-    tty::new(&options, spec.size, window_id)
+    Spawned::new(tty::new(&options, spec.size, window_id)?)
 }
 
 /// The shell to run: the one set in Settings (`custom`), else the account's, else zsh (SI-01).

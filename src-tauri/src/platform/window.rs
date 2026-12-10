@@ -1,6 +1,25 @@
 //! Window behaviour that macOS decides: native window tabs and full screen (USA-02).
+//!
+//! The platform layer's functions on one window take it as a [`WindowHandle`], the handle every
+//! desktop toolkit gives for its windows (POR-02). Borrowed, it vouches that the window is alive.
 
-use std::ffi::c_void;
+pub use raw_window_handle::WindowHandle;
+
+/// The `NSWindow` whose content view `window` is. `None` for another kind of handle, a view
+/// outside any window, or off the main thread.
+#[cfg(target_os = "macos")]
+pub(super) fn ns_window(
+    window: WindowHandle<'_>,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    objc2::MainThreadMarker::new()?;
+    let raw_window_handle::RawWindowHandle::AppKit(handle) = window.as_raw() else {
+        return None;
+    };
+    // SAFETY: a borrowed `WindowHandle` keeps its view alive, an AppKit handle's view is an
+    // `NSView`, and this is the main thread.
+    let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.window()
+}
 
 /// Keeps macOS from gathering Twominal's windows into its own window tabs, and from adding its
 /// Show Tab Bar and Show All Tabs items to the View menu: Twominal's windows have their own tab
@@ -17,19 +36,13 @@ pub fn disallow_native_tabs() {}
 
 /// Keeps a window out of full screen, as macOS's own Settings windows are: its green button only
 /// zooms, and View ▸ Enter Full Screen passes it by. Does nothing off the main thread.
-///
-/// # Safety
-///
-/// `ns_window` must point to a live `NSWindow`.
 #[cfg(target_os = "macos")]
-pub unsafe fn forbid_full_screen(ns_window: *mut c_void) {
-    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+pub fn forbid_full_screen(window: WindowHandle<'_>) {
+    use objc2_app_kit::NSWindowCollectionBehavior;
 
-    if objc2::MainThreadMarker::new().is_none() || ns_window.is_null() {
+    let Some(window) = ns_window(window) else {
         return;
-    }
-    // SAFETY: the caller vouches for the pointer.
-    let window = unsafe { &*ns_window.cast::<NSWindow>() };
+    };
     let behavior = window.collectionBehavior();
     window.setCollectionBehavior(
         (behavior - NSWindowCollectionBehavior::FullScreenPrimary)
@@ -37,31 +50,23 @@ pub unsafe fn forbid_full_screen(ns_window: *mut c_void) {
     );
 }
 
-/// # Safety
-///
-/// Nothing to uphold: there are no windows to change on other platforms yet.
 #[cfg(not(target_os = "macos"))]
-pub unsafe fn forbid_full_screen(_ns_window: *mut c_void) {}
+pub fn forbid_full_screen(_window: WindowHandle<'_>) {}
 
 /// How far below the window's top its page starts: the title bar's height, 0 in full screen
 /// without one. The web view fills the whole window and WebKit starts the page below the title
 /// bar, so Tauri's inner position is the window's own, and this tells where the page is.
 /// `None` off the main thread.
-///
-/// # Safety
-///
-/// `ns_window` must point to a live `NSWindow`.
 #[cfg(target_os = "macos")]
-pub unsafe fn title_bar_height(ns_window: *mut c_void) -> Option<f64> {
-    use objc2_app_kit::NSWindow;
-
-    if objc2::MainThreadMarker::new().is_none() || ns_window.is_null() {
-        return None;
-    }
-    // SAFETY: the caller vouches for the pointer.
-    let window = unsafe { &*ns_window.cast::<NSWindow>() };
+pub fn title_bar_height(window: WindowHandle<'_>) -> Option<f64> {
+    let window = ns_window(window)?;
     // In the window's coordinates, which count up from its bottom.
     let layout = window.contentLayoutRect();
     let height = window.frame().size.height;
     Some((height - (layout.origin.y + layout.size.height)).max(0.0))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn title_bar_height(_window: WindowHandle<'_>) -> Option<f64> {
+    None
 }
