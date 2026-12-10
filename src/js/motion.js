@@ -26,13 +26,17 @@ export const FADE_IN = [{ opacity: 0 }, { opacity: 1 }];
 export const FADE_OUT = [{ opacity: 1 }, { opacity: 0 }];
 
 /**
- * The effective motion level: "full", "reduced" or "off".
+ * The effective motion level: "full", "reduced" or "off". The backend puts it on the root before
+ * the page's first frame. Should it ever be missing, Reduce Motion still holds (USA-04): the OS's
+ * setting, as the webview reports it, turns animation off.
  *
  * @param {{ dataset?: Record<string, string> }} [root]
+ * @param {(query: string) => {matches: boolean}} [matchMedia]
  */
-export function motionLevel(root = globalThis.document?.documentElement) {
+export function motionLevel(root = globalThis.document?.documentElement, matchMedia = globalThis.matchMedia) {
   const level = root?.dataset?.motion;
-  return level === "reduced" || level === "off" ? level : "full";
+  if (level === "reduced" || level === "off" || level === "full") return level;
+  return matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? "off" : "full";
 }
 
 /**

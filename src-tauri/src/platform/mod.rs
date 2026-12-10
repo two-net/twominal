@@ -14,7 +14,9 @@ pub mod open;
 pub mod paths;
 pub mod process;
 pub mod reports;
+pub mod screen;
 mod shell;
+pub mod window;
 
 pub use shell::{
     account_shell, available_shells, home_dir, login_shell, random_token, spawn_pty, Command,

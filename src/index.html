@@ -29,9 +29,13 @@
           <button type="button" class="notice-settings" tabindex="-1">Open Settings</button>
         </div>
       </aside>
+      <!-- What screen readers should hear: new output, and where copy mode's cursor goes (USA-05). -->
+      <div id="announcer" class="visually-hidden" aria-live="polite" aria-relevant="additions"></div>
+      <p id="input-hint" class="visually-hidden">Copy Mode, Shift Command C, reads the scrollback a line at a time.</p>
       <textarea
         id="input"
         aria-label="Terminal input"
+        aria-describedby="input-hint"
         autofocus
         autocapitalize="off"
         autocomplete="off"

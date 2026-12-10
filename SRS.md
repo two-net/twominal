@@ -609,8 +609,10 @@ All shortcuts are rebindable (SET-05). ⌥ shortcuts use an Option key set to Me
 | New window | ⌘N |
 | New tab | ⌘T |
 | Close tab | ⌘W |
-| Previous / next tab | ⌘⇧[ / ⌘⇧] |
-| Go to tab 1–9 | ⌘1 … ⌘9 |
+| Previous / next tab | ⌘⇧[ / ⌘⇧], or ⌃⇧Tab / ⌃Tab |
+| Go to tab 1–8 / last tab | ⌘1 … ⌘8 / ⌘9 |
+| Show / hide tab bar (one tab) | ⌘⇧T |
+| Move tab to new window, merge all windows | Window menu |
 | Settings | ⌘, |
 | Keyboard Shortcuts sheet | ⌘/ |
 
@@ -623,6 +625,9 @@ All shortcuts are rebindable (SET-05). ⌥ shortcuts use an Option key set to Me
 | Copy mode | ⌘⇧C |
 | Previous / next prompt | ⌘↑ / ⌘↓ |
 | Zoom in / out / reset | ⌘+ / ⌘- / ⌘0 |
+| Scroll to top / bottom | ⌘Home / ⌘End |
+| Scroll a page up / down | ⌘PageUp / ⌘PageDown |
+| Scroll a line up / down | ⌘⌥PageUp / ⌘⌥PageDown |
 | Open link or path | ⌘-click |
 
 **Smart command line**
@@ -689,6 +694,7 @@ All shortcuts are rebindable (SET-05). ⌥ shortcuts use an Option key set to Me
 | Tab bar with a single tab | Hidden | UI-02 |
 | When the shell exits | Close the tab | TERM-14 |
 | Bell | Visual on, sound off | TERM-16 |
+| Announce new output to screen readers | On | USA-05 |
 | Smart command line | On | SCL-06 |
 | Command-line editing | Standard | VIM-01 |
 | Vim mode starts in | Insert mode | VIM-02 |

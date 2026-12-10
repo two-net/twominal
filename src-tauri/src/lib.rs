@@ -155,6 +155,9 @@ pub fn run() {
             // Reopen the windows of the last quit (TERM-18), or one new window (TERM-01), as soon
             // as they can be drawn; the rest of starting up waits (PERF-01).
             let saved = app.state::<StateStore>().saved_windows();
+            // Twominal's windows have their own tabs, not macOS's (USA-02); before any opens,
+            // so windows reopened together stay apart.
+            platform::window::disallow_native_tabs();
             perf::mark("open-windows");
             windows::open_at_launch(app.handle(), saved)?;
             perf::mark("setup-done");
@@ -169,7 +172,30 @@ pub fn run() {
         })
         .on_menu_event(menu::handle)
         .on_window_event(|window, event| match event {
-            WindowEvent::Focused(true) => window.state::<Windows>().set_focused(window.label()),
+            WindowEvent::Focused(true) => {
+                window.state::<Windows>().set_focused(window.label());
+                // A new window is focused as it opens: Merge All Windows follows (USA-02).
+                menu::windows_changed(window.app_handle(), None);
+                menu::full_screen_changed(
+                    window.app_handle(),
+                    window.is_fullscreen().unwrap_or(false),
+                );
+            }
+            // Full screen comes and goes with a resize: Enter or Exit Full Screen follows.
+            WindowEvent::Resized(_) if window.is_focused().unwrap_or(false) => {
+                menu::full_screen_changed(
+                    window.app_handle(),
+                    window.is_fullscreen().unwrap_or(false),
+                );
+                // macOS leaves the window itself first responder once full screen comes or
+                // goes, so keys would reach nothing until a click: they go to the page again
+                // (USA-01). The page is first responder anyway at any other resize.
+                if windows::is_terminal(window.label()) {
+                    if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                        let _ = AsRef::<tauri::Webview>::as_ref(&webview).set_focus();
+                    }
+                }
+            }
             WindowEvent::Focused(false) | WindowEvent::Destroyed
                 if window.label() == windows::SETTINGS =>
             {
@@ -179,6 +205,7 @@ pub fn run() {
             WindowEvent::Destroyed => {
                 window.state::<Sessions>().close_window(window.label());
                 window.state::<Windows>().forget(window.label());
+                menu::windows_changed(window.app_handle(), Some(window.label()));
             }
             _ => {}
         })
@@ -216,6 +243,7 @@ pub fn run() {
             command_line::history_import,
             command_line::history_import_declined,
             session::session_spawn,
+            session::session_attach,
             session::session_input,
             session::session_command_line,
             session::session_report,
@@ -238,6 +266,7 @@ pub fn run() {
             session::session_busy_program,
             session::session_close,
             menu::menu_sync_tab,
+            menu::menu_key,
             menu::keymap_recording,
             settings::settings_state,
             settings::settings_set,
@@ -255,6 +284,9 @@ pub fn run() {
             windows::window_open,
             windows::settings_open,
             windows::window_tabs_changed,
+            windows::tab_move,
+            windows::tab_drag_over,
+            windows::tab_drag_end,
             windows::app_quit,
         ])
         .build(tauri::generate_context!())

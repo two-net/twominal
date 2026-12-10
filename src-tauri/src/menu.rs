@@ -5,15 +5,15 @@
 //! mean. Only actions that need no window are handled here, and those the Settings window takes
 //! while it is in front: editing its fields and closing it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{
     AboutMetadata, CheckMenuItem, CheckMenuItemBuilder, IsMenuItem, Menu, MenuBuilder, MenuEvent,
-    MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder, HELP_SUBMENU_ID,
+    MenuItem, MenuItemBuilder, MenuItemKind, PredefinedMenuItem, SubmenuBuilder, HELP_SUBMENU_ID,
     WINDOW_SUBMENU_ID,
 };
 
-use tauri::{AppHandle, Emitter, EventTarget, Manager, Wry};
+use tauri::{AppHandle, Emitter, EventTarget, Listener, Manager, Wry};
 
 use crate::keymap;
 use crate::settings::{
@@ -43,14 +43,24 @@ pub struct MenuHandles {
     items: Mutex<Option<Items>>,
     /// The active tab's smart command line, as its window last said.
     tab: Mutex<TabLine>,
+    /// How many terminal windows are open, for Merge All Windows.
+    windows: AtomicUsize,
     /// The Settings window is recording a shortcut: the menu's shortcuts go to it as the keys
     /// recorded, rather than running their actions.
     recording: AtomicBool,
+    /// The focused window is in full screen.
+    full_screen: AtomicBool,
 }
 
 /// Menu items whose state follows settings, or the active tab.
 struct Items {
-    always_show_tab_bar: CheckMenuItem<Wry>,
+    /// Show Tab Bar or Hide Tab Bar, as macOS names it: the Always Show Tab Bar setting (UI-02).
+    tab_bar: MenuItem<Wry>,
+    move_tab_to_new_window: MenuItem<Wry>,
+    merge_all_windows: MenuItem<Wry>,
+    hide_settings_notice: MenuItem<Wry>,
+    /// Enter Full Screen or Exit Full Screen; none while a shortcut is recorded.
+    full_screen: Option<PredefinedMenuItem<Wry>>,
     themes: Vec<CheckMenuItem<Wry>>,
     animations: Vec<CheckMenuItem<Wry>>,
     smooth_cursor: CheckMenuItem<Wry>,
@@ -59,13 +69,39 @@ struct Items {
     vim_mode: CheckMenuItem<Wry>,
 }
 
-/// Where the active tab's smart command line stands (SCL-06).
+/// The focused window as its page last said: where its active tab's smart command line stands
+/// (SCL-06), and how many tabs it has.
 #[derive(Clone, Copy, Debug)]
 struct TabLine {
     /// Its shell can have one: it runs with integration.
     available: bool,
     /// The tab has it on.
     on: bool,
+    tabs: usize,
+}
+
+/// What the items about windows, tabs and the settings notice say, and which can be chosen, as
+/// macOS has them (USA-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowItems {
+    /// The tab bar shows, so the item reads Hide Tab Bar.
+    tab_bar_shown: bool,
+    /// The tab bar can be shown or hidden: a window with several tabs always shows it.
+    tab_bar_enabled: bool,
+    move_tab_to_new_window: bool,
+    merge_all_windows: bool,
+    hide_settings_notice: bool,
+}
+
+/// The items' state for a focused window of `tabs` tabs among `windows` terminal windows.
+fn window_items(tabs: usize, windows: usize, settings: &Settings, notice: bool) -> WindowItems {
+    WindowItems {
+        tab_bar_shown: settings.always_show_tab_bar || tabs > 1,
+        tab_bar_enabled: tabs == 1,
+        move_tab_to_new_window: tabs > 1,
+        merge_all_windows: windows > 1,
+        hide_settings_notice: notice,
+    }
 }
 
 impl MenuHandles {
@@ -84,13 +120,19 @@ impl MenuHandles {
             items.sync_tab(settings, tab);
         }
     }
+
+    /// Brings the items about windows, tabs and the settings notice in line.
+    fn sync_windows(&self, settings: &Settings, notice: bool) {
+        let tab = *self.tab.lock().unwrap();
+        let windows = self.windows.load(Ordering::SeqCst);
+        if let Some(items) = &*self.items.lock().unwrap() {
+            items.sync_windows(window_items(tab.tabs, windows, settings, notice));
+        }
+    }
 }
 
 impl Items {
     fn sync(&self, settings: &Settings, tab: TabLine) {
-        let _ = self
-            .always_show_tab_bar
-            .set_checked(settings.always_show_tab_bar);
         for (item, &(_, theme)) in self.themes.iter().zip(&THEMES) {
             let _ = item.set_checked(settings.theme == theme);
         }
@@ -114,6 +156,83 @@ impl Items {
         let _ = self.smart_command_line_tab.set_enabled(enabled);
         let _ = self.smart_command_line_tab.set_checked(enabled && tab.on);
     }
+
+    fn sync_windows(&self, state: WindowItems) {
+        let _ = self.tab_bar.set_text(if state.tab_bar_shown {
+            "Hide Tab Bar"
+        } else {
+            "Show Tab Bar"
+        });
+        let _ = self.tab_bar.set_enabled(state.tab_bar_enabled);
+        let _ = self
+            .move_tab_to_new_window
+            .set_enabled(state.move_tab_to_new_window);
+        let _ = self.merge_all_windows.set_enabled(state.merge_all_windows);
+        let _ = self
+            .hide_settings_notice
+            .set_enabled(state.hide_settings_notice);
+    }
+
+    /// The item says what it will do, as macOS's own apps' does (USA-02).
+    fn sync_full_screen(&self, on: bool) {
+        if let Some(item) = &self.full_screen {
+            let _ = item.set_text(if on {
+                "Exit Full Screen"
+            } else {
+                "Enter Full Screen"
+            });
+        }
+    }
+}
+
+/// Whether the settings notice shows in the windows (SET-03): there are problems the user hasn't
+/// dismissed.
+fn notice_shows(app: &AppHandle) -> bool {
+    let problems = app.state::<SettingsStore>().problems();
+    !problems.problems.is_empty() && !problems.dismissed
+}
+
+/// The Settings section that shows the first problem the notice names, while it shows, so ⌘,
+/// leads to it from the keyboard (USA-01).
+fn problem_section(app: &AppHandle) -> Option<String> {
+    if !notice_shows(app) {
+        return None;
+    }
+    let problems = app.state::<SettingsStore>().problems();
+    let key = &problems.problems.first()?.key;
+    key.split_once('.').map(|(section, _)| section.to_owned())
+}
+
+/// Brings the window and notice items in line with the app as it is now.
+fn sync_windows(app: &AppHandle) {
+    let handles = app.state::<MenuHandles>();
+    handles.sync_windows(&app.state::<SettingsStore>().get(), notice_shows(app));
+}
+
+/// Counts the terminal windows again, leaving out `closing`, which is going (USA-02).
+pub fn windows_changed(app: &AppHandle, closing: Option<&str>) {
+    let Some(handles) = app.try_state::<MenuHandles>() else {
+        return;
+    };
+    let open = app
+        .webview_windows()
+        .keys()
+        .filter(|label| windows::is_terminal(label) && Some(label.as_str()) != closing)
+        .count();
+    handles.windows.store(open, Ordering::SeqCst);
+    sync_windows(app);
+}
+
+/// The focused window went into full screen or out of it, or another window was focused.
+pub fn full_screen_changed(app: &AppHandle, on: bool) {
+    let Some(handles) = app.try_state::<MenuHandles>() else {
+        return;
+    };
+    handles.full_screen.store(on, Ordering::SeqCst);
+    let items = handles.items.lock().unwrap();
+    if let Some(items) = &*items {
+        items.sync_full_screen(on);
+    }
 }
 
 /// Builds the menu and sets it as the app menu.
@@ -128,8 +247,17 @@ pub fn manage(app: &AppHandle) {
         tab: Mutex::new(TabLine {
             available: false,
             on: true,
+            tabs: 1,
         }),
+        windows: AtomicUsize::new(1),
         recording: AtomicBool::new(false),
+        full_screen: AtomicBool::new(false),
+    });
+    // Hide Settings Notice can be chosen while the notice shows.
+    let handle = app.clone();
+    app.listen("settings-problems", move |_| {
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || sync_windows(&app));
     });
 }
 
@@ -139,7 +267,9 @@ fn rebuild(app: &AppHandle) -> tauri::Result<()> {
     let settings = app.state::<SettingsStore>().get();
     let items = build(app, &settings, handles.recording.load(Ordering::SeqCst))?;
     items.sync_tab(&settings, *handles.tab.lock().unwrap());
+    items.sync_full_screen(handles.full_screen.load(Ordering::SeqCst));
     *handles.items.lock().unwrap() = Some(items);
+    sync_windows(app);
     Ok(())
 }
 
@@ -265,11 +395,7 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         .item(&find)
         .build()?;
 
-    let always_show_tab_bar = check(
-        "always-show-tab-bar",
-        keymap::find(&bindings, "always-show-tab-bar").label,
-        settings.always_show_tab_bar,
-    )?;
+    let tab_bar = item("always-show-tab-bar")?;
     // Within View ▸ Theme and View ▸ Animations the items need no prefix of their own.
     let choice = |id: &str, prefix: &str, checked: bool| {
         let label = keymap::find(&bindings, id).label;
@@ -297,35 +423,62 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         motion = motion.item(item);
     }
     let motion = motion.separator().item(&smooth_cursor).build()?;
+    // The scrollback from the keyboard, as in Terminal.app (USA-01).
+    let scroll = SubmenuBuilder::new(app, "Scroll")
+        .item(&item("scroll-to-top")?)
+        .item(&item("scroll-to-bottom")?)
+        .item(&item("page-up")?)
+        .item(&item("page-down")?)
+        .item(&item("line-up")?)
+        .item(&item("line-down")?)
+        .build()?;
+    let hide_settings_notice = item("hide-settings-notice")?;
+    // AppKit's own, so it gets the system's key, but its title is ours to keep right.
+    let full_screen = (!recording)
+        .then(|| PredefinedMenuItem::fullscreen(app, Some("Enter Full Screen")))
+        .transpose()?;
+    let full_screen_item: Box<dyn IsMenuItem<Wry>> = match &full_screen {
+        Some(item) => Box::new(item.clone()),
+        None => Box::new(labelled("fullscreen", "Enter Full Screen")?),
+    };
     let view = SubmenuBuilder::new(app, "View")
+        .item(&tab_bar)
+        .separator()
         .item(&item("zoom-in")?)
         .item(&item("zoom-out")?)
         .item(&item("zoom-reset")?)
         .item(&item("font-settings")?)
         .separator()
+        .item(&scroll)
+        .separator()
         .item(&theme.build()?)
         .item(&motion)
-        .item(&always_show_tab_bar)
+        .item(&hide_settings_notice)
         .separator()
-        .item(&*native("fullscreen", "Enter Full Screen", &|| {
-            PredefinedMenuItem::fullscreen(app, None)
-        })?)
+        .item(&*full_screen_item)
         .build()?;
 
     let mut go_to_tab = SubmenuBuilder::new(app, "Go to Tab");
     for n in 1..=9 {
         go_to_tab = go_to_tab.item(&item(&format!("select-tab-{n}"))?);
     }
+    // In the order macOS gives a window's tabs (USA-02).
+    let move_tab_to_new_window = item("move-tab-to-new-window")?;
+    let merge_all_windows = item("merge-all-windows")?;
     let window = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
         .item(&*native("minimize", "Minimize", &|| {
             PredefinedMenuItem::minimize(app, None)
         })?)
         .maximize()
         .separator()
+        .item(&item("show-prev-tab")?)
+        .item(&item("show-next-tab")?)
+        .item(&move_tab_to_new_window)
+        .item(&merge_all_windows)
+        .separator()
         .item(&item("prev-tab")?)
         .item(&item("next-tab")?)
         .item(&go_to_tab.build()?)
-        .separator()
         .item(&item("move-tab-left")?)
         .item(&item("move-tab-right")?)
         .separator()
@@ -342,7 +495,11 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
         .build()?;
     app.set_menu(menu)?;
     Ok(Items {
-        always_show_tab_bar,
+        tab_bar,
+        move_tab_to_new_window,
+        merge_all_windows,
+        hide_settings_notice,
+        full_screen,
         themes,
         animations,
         smooth_cursor,
@@ -354,18 +511,30 @@ fn build(app: &AppHandle, settings: &Settings, recording: bool) -> tauri::Result
 
 /// Brings the menu in line with changed settings: its check items, and its shortcuts when the
 /// user rebound one, which every window's Keyboard Shortcuts sheet hears of too (UI-06).
+///
+/// The menu changes on the main thread alone, where each item changes at once. A change made on
+/// another thread, as the settings file's watcher, waits for the main thread while holding the
+/// items' lock, which the main thread may be waiting for itself.
 pub fn settings_changed(app: &AppHandle, change: &Change) {
-    let Some(handles) = app.try_state::<MenuHandles>() else {
-        return;
-    };
-    if change.before.keymap == change.after.keymap {
-        handles.sync(change.after);
+    if app.try_state::<MenuHandles>().is_none() {
         return;
     }
-    if let Err(err) = rebuild(app) {
-        eprintln!("Couldn’t rebuild the menu: {err}");
-    }
-    let _ = app.emit("keymap-changed", keymap::bindings(&change.after.keymap));
+    let rebound = change.before.keymap != change.after.keymap;
+    let after = change.after.clone();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let app = &handle;
+        if !rebound {
+            let handles = app.state::<MenuHandles>();
+            handles.sync(&after);
+            handles.sync_windows(&after, notice_shows(app));
+            return;
+        }
+        if let Err(err) = rebuild(app) {
+            eprintln!("Couldn’t rebuild the menu: {err}");
+        }
+        let _ = app.emit("keymap-changed", keymap::bindings(&after.keymap));
+    });
 }
 
 /// While the Settings window records a shortcut, a key the menu has goes to the window as the
@@ -417,13 +586,21 @@ fn record(app: &AppHandle, id: &str) -> bool {
 }
 
 /// The focused window's active tab: whether its shell can have the smart command line, and
-/// whether the tab has it on. Sent when either changes, the tab changes, or the window gains
-/// focus, so the Shell menu shows the tab the menu acts on.
+/// whether the tab has it on; and how many tabs the window has. Sent when any of them changes,
+/// the tab changes, or the window gains focus, so the menu shows the window it acts on.
 #[tauri::command]
-pub fn menu_sync_tab(app: AppHandle, available: bool, on: bool) {
+pub fn menu_sync_tab(app: AppHandle, available: bool, on: bool, tabs: Option<usize>) {
     let handles = app.state::<MenuHandles>();
-    *handles.tab.lock().unwrap() = TabLine { available, on };
+    {
+        let mut tab = handles.tab.lock().unwrap();
+        *tab = TabLine {
+            available,
+            on,
+            tabs: tabs.unwrap_or(tab.tabs),
+        };
+    }
     handles.sync_tab(&app.state::<SettingsStore>().get());
+    sync_windows(&app);
 }
 
 /// Changes a setting from the menu. Every window hears of it through `settings-changed`, and
@@ -435,7 +612,7 @@ fn change(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
 
 /// The actions the Settings window takes while it is in front: editing its fields, closing it,
 /// and moving between its sections as between tabs.
-const SETTINGS_ACTIONS: [&str; 8] = [
+const SETTINGS_ACTIONS: [&str; 10] = [
     "copy",
     "select-all",
     "undo",
@@ -444,6 +621,8 @@ const SETTINGS_ACTIONS: [&str; 8] = [
     "close-window",
     "prev-tab",
     "next-tab",
+    "show-prev-tab",
+    "show-next-tab",
 ];
 
 /// Whether the Settings window takes action `id` while it is in front.
@@ -452,14 +631,58 @@ fn for_settings(id: &str) -> bool {
 }
 
 pub fn handle(app: &AppHandle, event: MenuEvent) {
-    let id = event.id().as_ref();
+    activate(app, event.id().as_ref());
+}
+
+/// A menu item's ⌃ or ⌥ shortcut, pressed in a page (USA-02). WKWebView gives the page every key
+/// without ⌘ first, and one the page leaves alone goes on up to the window, never to the menu: so
+/// the page sends it here instead, and it does what choosing the item would. A disabled item does
+/// nothing, and a check item changes as it would when chosen.
+#[tauri::command]
+pub fn menu_key(app: AppHandle, id: String) {
+    let Some(item) = app
+        .menu()
+        .and_then(|menu| find_item(menu.items().ok()?, &id))
+    else {
+        return;
+    };
+    match item {
+        MenuItemKind::MenuItem(item) if item.is_enabled().unwrap_or(false) => {}
+        MenuItemKind::Check(item) if item.is_enabled().unwrap_or(false) => {
+            let _ = item.set_checked(!item.is_checked().unwrap_or(false));
+        }
+        _ => return,
+    }
+    activate(&app, &id);
+}
+
+/// The item `id`, in `items` or the submenus in them.
+fn find_item(items: Vec<MenuItemKind<Wry>>, id: &str) -> Option<MenuItemKind<Wry>> {
+    items.into_iter().find_map(|item| match item {
+        MenuItemKind::Submenu(submenu) => find_item(submenu.items().ok()?, id),
+        item if item.id() == id => Some(item),
+        _ => None,
+    })
+}
+
+/// Does what choosing menu item `id` does.
+fn activate(app: &AppHandle, id: &str) {
     if record(app, id) {
         return;
     }
     if id == "always-show-tab-bar" {
+        // Show Tab Bar or Hide Tab Bar: the item says which.
         change(app, |settings| {
             settings.always_show_tab_bar = !settings.always_show_tab_bar
         });
+        return;
+    }
+    if id == "hide-settings-notice" {
+        app.state::<SettingsStore>().dismiss_problems(app);
+        return;
+    }
+    if id == "merge-all-windows" {
+        merge_all_windows(app);
         return;
     }
     if let Some(&(_, theme)) = THEMES.iter().find(|(theme_id, _)| *theme_id == id) {
@@ -500,15 +723,16 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
             .sync_tab(&app.state::<SettingsStore>().get());
     }
 
-    // Settings and the dialogs it took over (SET-01).
+    // Settings and the dialogs it took over (SET-01). While the notice of invalid settings shows,
+    // Settings opens where the first of them is (USA-01).
     let section = match id {
-        "settings" => Some(None),
-        "font-settings" => Some(Some("text")),
-        "abbreviations" => Some(Some("command-line")),
+        "settings" => Some(problem_section(app)),
+        "font-settings" => Some(Some("text".to_owned())),
+        "abbreviations" => Some(Some("command-line".to_owned())),
         _ => None,
     };
     if let Some(section) = section {
-        if let Err(err) = windows::open_settings(app, section) {
+        if let Err(err) = windows::open_settings(app, section.as_deref()) {
             eprintln!("Couldn’t open Settings: {err}");
         }
         return;
@@ -540,10 +764,58 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
     }
 }
 
+/// Merge All Windows (USA-02): every other terminal window moves its tabs into the one the menu
+/// acts on, which their pages do, as a dragged tab's would.
+fn merge_all_windows(app: &AppHandle) {
+    let Some(target) = windows::menu_target(app) else {
+        return;
+    };
+    for label in app.webview_windows().keys() {
+        if windows::is_terminal(label) && *label != target {
+            let _ = app.emit_to(
+                EventTarget::webview_window(label),
+                "merge-into",
+                target.clone(),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keymap::Kind;
+
+    #[test]
+    fn window_items_follow_macos() {
+        let mut settings = Settings::default();
+        let one = window_items(1, 1, &settings, false);
+        assert_eq!(
+            one,
+            WindowItems {
+                tab_bar_shown: false,
+                tab_bar_enabled: true,
+                move_tab_to_new_window: false,
+                merge_all_windows: false,
+                hide_settings_notice: false,
+            },
+            "Show Tab Bar; a lone tab is a window already; nothing to merge"
+        );
+        let several = window_items(3, 2, &settings, true);
+        assert!(
+            several.tab_bar_shown && !several.tab_bar_enabled,
+            "Hide Tab Bar, greyed out"
+        );
+        assert!(several.move_tab_to_new_window && several.merge_all_windows);
+        assert!(several.hide_settings_notice);
+        settings.always_show_tab_bar = true;
+        let shown = window_items(1, 1, &settings, false);
+        assert!(shown.tab_bar_shown && shown.tab_bar_enabled, "Hide Tab Bar");
+        assert!(
+            !window_items(0, 0, &settings, false).tab_bar_enabled,
+            "no window"
+        );
+    }
 
     #[test]
     fn the_settings_window_takes_only_actions_it_can_do() {

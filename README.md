@@ -78,6 +78,43 @@ If the smart command line fails, the shell's own line editor takes over for the 
 
 Crash reports are kept on this Mac only, and never sent anywhere (REL-05). They go in `~/Library/Logs/Twominal/`, which keeps the newest 20. Each holds what failed and where, with the app's and macOS's versions. It may hold text from the moment of the failure, such as a file name in an error message, but never the line you were typing. Reports are yours to read, delete or send. In a tab that failed, Show Report reveals the newest in the Finder, and Console.app lists them under Log Reports. Crashes in native code are reported by macOS itself, in `~/Library/Logs/DiagnosticReports/`.
 
+## Accessibility
+
+Twominal needs no setting up: on first launch it follows the Mac's light or dark appearance and Reduce Motion, draws ligatures in its bundled font, and the smart command line is on (SRS §5.3, USA-03).
+
+### Keyboard
+
+Everything can be done from the keyboard (USA-01). Tab belongs to the terminal and the smart command line, so the window's controls are menu items with keys instead. Any menu item is also reached with the Help menu's search (⇧⌘/), or with ⌃F2 (fn⌃F2 on most Mac keyboards), which moves to the menu bar. Where the mouse would be used:
+
+| With the mouse | From the keyboard |
+|---|---|
+| Clicking a tab | ⌘1 – ⌘8, ⌘9 for the last tab, ⇧⌘[ and ⇧⌘], or ⌃⇥ and ⌃⇧⇥ |
+| Dragging a tab | Window ▸ Move Tab Left, Move Tab Right, Move Tab to New Window and Merge All Windows |
+| The tab bar's + | ⌘T |
+| Scrolling | View ▸ Scroll: ⌘Home and ⌘End, ⌘PageUp and ⌘PageDown, ⌥⌘PageUp and ⌥⌘PageDown for a line |
+| The New output button | ⌘End |
+| Selecting and copying text | Copy mode (⇧⌘C): Vim's motions, `v`, `V` or ⌃V to select, `y` to copy |
+| ⌘-clicking a link | `gx` in copy mode, twice |
+| The completion menu | ⇥, ⇧⇥, the arrow keys and ↩ |
+| The settings notice | ⌘, opens Settings where the first problem is; View ▸ Hide Settings Notice puts it away |
+| A failed tab's buttons | ⇥ and ⇧⇥ go between Restart, Show Report and Open Settings |
+
+In the Settings window, ⇥ and ⇧⇥ move through the controls. While the Mac's Keyboard navigation setting (System Settings ▸ Keyboard) is off, macOS leaves some of them, such as buttons, to ⌥⇥. The arrow keys move through its sections, and ⌘1 – ⌘8 go straight to one.
+
+Menus, shortcuts, full screen and tabs follow the Mac's own apps (USA-02). Windows have Twominal's tab bar rather than the system's window tabs, which are turned off, with the Window menu commands Terminal and Safari have. A tab dragged out of its bar moves to another window's bar, or to a new window where it is dropped, though a window's only tab moves only to another window; Esc cancels the drag. A moved tab keeps its session running, its scrollback and its command line. The tab bar shows or hides with ⇧⌘T while a window has one tab, and the Settings window doesn't go full screen.
+
+### VoiceOver
+
+The terminal's screen is a region named "Terminal screen", which VoiceOver reads a line at a time (USA-05). A suggestion is read after the line as "suggestion: …". The scrollback is read in copy mode (⇧⌘C): each move reads the line the cursor lands on, or the character or word for moves within the line, and searches read the line they find. The completion menu and history search read the selected entry as it changes, with its place in the list, and a change of Vim mode is said. While VoiceOver runs, the field that takes your typing is an ordinary empty text field, as VoiceOver expects; otherwise it holds a hidden placeholder that saves the energy a blinking caret would cost.
+
+New output is read as it comes, unless General ▸ "Announce new output with VoiceOver" is off (`general.announce-output`). It is read after a short pause, or every second while output keeps coming, up to 10 lines at a time; past three such announcements in a row, "Output continuing." is said once, then the last lines when it stops. What you type isn't read back as output, and a line rewritten in place, such as a progress bar, is read when it stops changing. Nothing is announced from full-screen programs such as Vim or `top`, from tabs in the background, from windows that aren't in front, or while the view is scrolled back, where "New output." is said once instead.
+
+### Motion and text size
+
+Reduce Motion is always honoured (USA-04). With View ▸ Animations ▸ System, the default, turning it on in System Settings ▸ Accessibility ▸ Motion makes animations fades, at once and without a relaunch; Reduced does the same whatever the Mac's setting, and Off has no animation at all. Windows, sheets and full screen are animated by macOS, which follows Reduce Motion itself.
+
+Text can be from 8 to 72 points (USA-06), in Settings ▸ Text or with ⌘+, ⌘- and ⌘0.
+
 ## Dependencies
 
 Each dependency is kept on purpose (SRS ARC-07):
@@ -90,7 +127,7 @@ Each dependency is kept on purpose (SRS ARC-07):
 | `polling` | Names the poller in the pseudo-terminal traits, so the query filter (THM-07, VIM-20, VIM-22) can sit between the pseudo-terminal and the parser, and wake the event loop once a query it held output up for is answered. Already a dependency of `alacritty_terminal`. |
 | `libc` | macOS process queries for window titles (foreground process, its name and directory), the account's login shell, and watching the settings file for edits (kqueue). Already a dependency of Tauri. |
 | `toml_edit` | Reads the settings file and writes changes back into it, keeping the user's comments, order and layout. Already a dependency of Tauri, whose own `toml` is built on it. |
-| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, each window's title bar in a chosen theme, the clipboard, the user's locale, opening links and files, the alert sound, asking before quitting while programs run, and the panels for exporting and importing settings. Already dependencies of Tauri. |
+| `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit` | The platform layer's macOS services: light/dark appearance, Reduce Motion and Increase Contrast with their change notifications, each window's title bar in a chosen theme, the clipboard, the user's locale, opening links and files, the alert sound, asking before quitting while programs run, the panels for exporting and importing settings, keeping the system's window tabs off and the Settings window out of full screen, and finding the window a dragged tab is dropped on. Already dependencies of Tauri. |
 | `objc2-core-foundation`, `objc2-core-text` | Listing installed monospaced fonts and which real bold and italic faces each has. Already dependencies of Tauri. |
 | `muda` (tests only) | Checks that every default shortcut parses. Already a dependency of Tauri. |
 | `unicode-width` (tests only) | Checks that the smart command line's cell widths (`src/js/cell-width.js`) match the Terminal Core's, for every character. Already a dependency of `alacritty_terminal`. |
@@ -143,6 +180,7 @@ find = ""
 | `general.scrollback-lines` | `10000` | Lines of output each tab keeps to scroll back through, 0 to 100,000. |
 | `general.visual-bell` | `true` | Flash the window on a bell. |
 | `general.bell-sound` | `false` | Play the alert sound on a bell. |
+| `general.announce-output` | `true` | VoiceOver reads new output as it comes, except from full-screen programs. |
 | `appearance.theme` | `"system"` | `"system"`, which follows macOS, `"dark"` or `"light"`. |
 | `appearance.animations` | `"system"` | `"system"`, which is full unless Reduce Motion is on, `"full"`, `"reduced"` or `"off"`. |
 | `appearance.smooth-cursor` | `false` | The cursor glides to where it goes, with full animations. |
@@ -171,9 +209,9 @@ find = ""
 
 A shortcut is written as modifiers and a key joined by `+`, such as `Cmd+Shift+BracketLeft` or `Ctrl+Alt+F5`, with `Cmd`, `Ctrl`, `Alt` (or `Option`) and `Shift`. It needs ⌘, ⌃ or ⌥ unless it is a function key, and can't be a key another action, macOS's own menu items or the smart command line already use. The actions are:
 
-- Windows and tabs: `new-window`, `new-tab`, `new-private-tab`, `close-tab`, `close-window`, `prev-tab`, `next-tab`, `select-tab-1`, `select-tab-2`, `select-tab-3`, `select-tab-4`, `select-tab-5`, `select-tab-6`, `select-tab-7`, `select-tab-8`, `select-tab-9`, `move-tab-left`, `move-tab-right`, `always-show-tab-bar`, `settings`, `keyboard-shortcuts`, `welcome-tour`
+- Windows and tabs: `new-window`, `new-tab`, `new-private-tab`, `close-tab`, `close-window`, `show-prev-tab`, `show-next-tab`, `move-tab-to-new-window`, `merge-all-windows`, `prev-tab`, `next-tab`, `select-tab-1`, `select-tab-2`, `select-tab-3`, `select-tab-4`, `select-tab-5`, `select-tab-6`, `select-tab-7`, `select-tab-8`, `select-tab-9`, `move-tab-left`, `move-tab-right`, `always-show-tab-bar`, `settings`, `hide-settings-notice`, `keyboard-shortcuts`, `welcome-tour`
 - Application: `theme-system`, `theme-dark`, `theme-light`, `animations-system`, `animations-full`, `animations-reduced`, `animations-off`, `smooth-cursor`
-- Terminal: `copy`, `select-all`, `copy-mode`, `find`, `find-next`, `find-previous`, `zoom-in`, `zoom-out`, `zoom-reset`, `font-settings`
+- Terminal: `copy`, `select-all`, `copy-mode`, `find`, `find-next`, `find-previous`, `zoom-in`, `zoom-out`, `zoom-reset`, `font-settings`, `scroll-to-top`, `scroll-to-bottom`, `page-up`, `page-down`, `line-up`, `line-down`
 - Smart command line: `undo`, `redo`, `smart-command-line`, `smart-command-line-tab`, `vim-mode`, `clear-history`, `abbreviations`
 
 ## Shell integration

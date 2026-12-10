@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createActionRouter } from "../../src/js/actions.js";
+import { createActionRouter, tabIndexFor } from "../../src/js/actions.js";
 import { runningMessage, sheetGroups, shellOptions } from "../../src/js/dialogs.js";
 import { fieldKeyAction, statusText } from "../../src/js/find-bar.js";
-import { zoomedFontSize } from "../../src/js/fonts.js";
+import { clampFontSize, FONT_SIZE, zoomedFontSize } from "../../src/js/fonts.js";
 import { indicatorItems } from "../../src/js/indicators.js";
 import {
   cssColor,
@@ -13,6 +13,7 @@ import {
   failureReason,
   failureTitle,
   glide,
+  nextFocus,
   rowText,
   runCells,
   spanRects,
@@ -56,7 +57,7 @@ test("the shortcuts sheet groups bound shortcuts and collapses default tab numbe
       name: "Tabs",
       rows: [
         { label: "New Tab", keys: "⌘T" },
-        { label: "Go to Tab 1–9", keys: "⌘1 … ⌘9" },
+        { label: "Go to Tab 1–8, or the Last Tab", keys: "⌘1 … ⌘9" },
       ],
     },
     { name: "Terminal", rows: [{ label: "Copy", keys: "⌘C" }] },
@@ -90,8 +91,15 @@ test("actions route by id, with tab numbers parsed", () => {
   });
   run("new-tab");
   run("select-tab-3");
+  run("select-tab-8");
+  run("select-tab-9");
   run("toString");
-  assert.deepEqual(calls, ["new-tab", "tab 2"]);
+  assert.deepEqual(calls, ["new-tab", "tab 2", "tab 7", "tab -1"], "⌘9 is the last tab, as in Safari");
+  const tabs = ["a", "b", "c"];
+  assert.equal(tabs.at(tabIndexFor("select-tab-9")), "c");
+  assert.equal(tabs.at(tabIndexFor("select-tab-2")), "b");
+  assert.equal(tabIndexFor("select-tab-0"), null);
+  assert.equal(tabIndexFor("new-tab"), null);
 });
 
 test("colours map to theme variables, the 256-colour palette and RGB", () => {
@@ -130,6 +138,23 @@ test("zoom steps by a point between 8 and 72", () => {
   assert.equal(zoomedFontSize(72, "zoom-in"), 72);
   assert.equal(zoomedFontSize(8, "zoom-out"), 8);
   assert.equal(zoomedFontSize(30, "zoom-reset", 16), 16, "back to the Font setting's size");
+});
+
+test("font sizes stay whole points from 8 to 72 (USA-06)", () => {
+  assert.deepEqual(FONT_SIZE, { MIN: 8, MAX: 72, DEFAULT: 13 });
+  assert.equal(clampFontSize(8), 8);
+  assert.equal(clampFontSize(72), 72);
+  assert.equal(clampFontSize(7), 8);
+  assert.equal(clampFontSize(73), 72);
+  assert.equal(clampFontSize(14.4), 14, "rounded to a whole point");
+  assert.equal(clampFontSize(14.5), 15);
+  // Zoom walks every size in between and stops at each end.
+  let size = 8;
+  for (let i = 0; i < 100; i++) size = zoomedFontSize(size, "zoom-in");
+  assert.equal(size, 72);
+  for (let i = 0; i < 100; i++) size = zoomedFontSize(size, "zoom-out");
+  assert.equal(size, 8);
+  assert.equal(zoomedFontSize(20, "zoom-reset", 72), 72);
 });
 
 test("the exit banner gives the status, or says a signal ended the shell", () => {
@@ -225,4 +250,13 @@ test("the smooth cursor glides from its old cell, with a trail along a row (ANI-
   });
   assert.deepEqual(glide([2, 8, 0, true], [2, 6, 0, true]).trail, { row: 2, col: 6, cols: 3, toRight: false });
   assert.deepEqual(glide([1, 8, 0, true], [2, 0, 0, true]), { dx: 8, dy: -1, trail: null }, "no trail across rows");
+});
+
+test("Tab goes round the error view's buttons (USA-01)", () => {
+  assert.equal(nextFocus(0, 3), 1);
+  assert.equal(nextFocus(2, 3), 0, "past the last, back to the first");
+  assert.equal(nextFocus(0, 3, true), 2, "⇧Tab from the first goes to the last");
+  assert.equal(nextFocus(-1, 3), 0, "from outside, the first");
+  assert.equal(nextFocus(-1, 3, true), 2);
+  assert.equal(nextFocus(0, 0), null);
 });

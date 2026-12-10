@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { encodeKey, optionIsMeta } from "../../src/js/keys.js";
+import { chordName, encodeKey, menuKey, optionIsMeta } from "../../src/js/keys.js";
 
 const key = (key, code = key, mods = {}) => ({
   key,
@@ -163,4 +163,32 @@ test("with the kitty protocol, ⌃ keys are named as on a US keyboard where the 
   assert.equal(encodeKey(key("с", "KeyC", { ctrlKey: true }), { ...kitty, layout: russian }), "\x1b[99;5u");
   const azerty = { KeyQ: ["a", "A"] };
   assert.equal(encodeKey(key("a", "KeyQ", { ctrlKey: true }), { ...kitty, layout: azerty }), "\x1b[97;5u");
+});
+
+test("accelerators compare in any spelling", () => {
+  assert.equal(chordName("CmdOrCtrl+Shift+KeyT"), "Cmd+Shift+T");
+  assert.equal(chordName("Shift+Ctrl+Tab"), "Ctrl+Shift+Tab");
+  assert.equal(chordName("Option+Control+ArrowUp"), "Ctrl+Alt+Up");
+  assert.equal(chordName("Cmd+Digit9"), "Cmd+9");
+});
+
+test("a menu item's ⌃ or ⌥ shortcut goes to the menu, not the program (USA-02)", () => {
+  const press = (code, mods = {}) => ({ code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods });
+  const bindings = [
+    { id: "show-next-tab", accelerator: "Ctrl+Tab", kind: "custom" },
+    { id: "show-prev-tab", accelerator: "Ctrl+Shift+Tab", kind: "custom" },
+    { id: "new-tab", accelerator: "CmdOrCtrl+T", kind: "custom" },
+    { id: "find", accelerator: "Ctrl+Alt+KeyF", kind: "custom" },
+    { id: "unbound", accelerator: null, kind: "custom" },
+    { id: "complete", accelerator: null, kind: "key" },
+  ];
+  assert.equal(menuKey(press("Tab", { ctrlKey: true }), bindings), "show-next-tab");
+  assert.equal(menuKey(press("Tab", { ctrlKey: true, shiftKey: true }), bindings), "show-prev-tab");
+  assert.equal(menuKey(press("KeyF", { ctrlKey: true, altKey: true }), bindings), "find", "a rebind to ⌃⌥F");
+  assert.equal(menuKey(press("Tab"), bindings), null, "Tab completes");
+  assert.equal(menuKey(press("Tab", { altKey: true }), bindings), null);
+  assert.equal(menuKey(press("KeyF", { ctrlKey: true }), bindings), null, "⌃F is the program's");
+  assert.equal(menuKey(press("KeyT", { metaKey: true }), bindings), null, "⌘ keys reach the menu by themselves");
+  assert.equal(menuKey(press("ShiftLeft", { shiftKey: true }), bindings), null);
+  assert.equal(menuKey(press("Tab", { ctrlKey: true }), []), null, "unbound, ⌃⇥ is the program's");
 });

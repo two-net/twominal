@@ -104,6 +104,35 @@ export class CommandLine {
     return this.text === "";
   }
 
+  /**
+   * What a command line moving with its tab to another window keeps (USA-02): the line, its
+   * undo and redo, and what ⌃Y yanks. Suggestions and highlighting are asked for again.
+   */
+  toState() {
+    const copy = (states) => states.map(({ text, cursor }) => ({ text, cursor }));
+    return {
+      text: this.text,
+      cursor: this.cursor,
+      undos: copy(this.undos),
+      redos: copy(this.redos),
+      kills: [...this.kills],
+    };
+  }
+
+  /** The command line `toState` gave. */
+  static fromState(state) {
+    const line = new CommandLine(state?.text ?? "", state?.cursor);
+    line.cursor = Math.max(0, Math.min(line.text.length, Number(line.cursor) || 0));
+    const states = (list) =>
+      (Array.isArray(list) ? list : [])
+        .filter((step) => typeof step?.text === "string")
+        .map(({ text, cursor }) => ({ text, cursor: Math.max(0, Math.min(text.length, Number(cursor) || 0)) }));
+    line.undos = states(state?.undos);
+    line.redos = states(state?.redos);
+    line.kills = (Array.isArray(state?.kills) ? state.kills : []).filter((kill) => typeof kill === "string");
+    return line;
+  }
+
   /** Whether the cursor is on the command's first line, and on its last. */
   get onFirstLine() {
     return this.text.lastIndexOf("\n", this.cursor - 1) < 0;

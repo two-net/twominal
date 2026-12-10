@@ -1,4 +1,5 @@
-//! OS appearance (SI-03) and display accessibility options (SI-04).
+//! OS appearance (SI-03), display accessibility options (SI-04), and whether VoiceOver is
+//! running (USA-05).
 //!
 //! The light/dark value is the application's effective appearance, which follows the system as
 //! long as nobody sets an appearance on the application object. So a forced Dark or Light theme
@@ -17,6 +18,8 @@ pub struct OsAppearance {
     pub dark: bool,
     pub reduce_motion: bool,
     pub increase_contrast: bool,
+    /// VoiceOver is running.
+    pub screen_reader: bool,
 }
 
 /// Reads the OS appearance and calls `on_change` with each later change, for the rest of the
@@ -73,20 +76,68 @@ pub unsafe fn set_window_theme(_window: *mut c_void, _dark: Option<bool>) {}
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::ffi::c_void;
     use std::ptr::NonNull;
+    use std::rc::Rc;
 
     use block2::RcBlock;
-    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{define_class, msg_send, AnyThread, MainThreadMarker};
     use objc2_app_kit::{
         NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSWorkspace,
         NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
     };
     use objc2_foundation::{
-        ns_string, NSArray, NSDistributedNotificationCenter, NSNotification, NSOperationQueue,
+        ns_string, NSArray, NSDistributedNotificationCenter, NSKeyValueObservingOptions,
+        NSNotification, NSObject, NSObjectNSKeyValueObserverRegistration, NSOperationQueue,
+        NSString,
     };
 
     use super::OsAppearance;
+
+    thread_local! {
+        /// Reads the appearance again and reports a change: set by `watch`, on the main thread.
+        static RECHECK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and this class has no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[name = "TwominalVoiceOverObserver"]
+        struct VoiceOverObserver;
+
+        impl VoiceOverObserver {
+            /// VoiceOver started or stopped: NSWorkspace tells of it by key-value observing alone.
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe(
+                &self,
+                _key_path: Option<&NSString>,
+                _object: Option<&AnyObject>,
+                _change: Option<&AnyObject>,
+                _context: *mut c_void,
+            ) {
+                let block = RcBlock::new(|| {
+                    RECHECK.with(|recheck| {
+                        if let Some(recheck) = recheck.borrow().clone() {
+                            recheck();
+                        }
+                    });
+                });
+                // SAFETY: the block captures nothing, so it may run on the main thread.
+                unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
+            }
+        }
+    );
+
+    impl VoiceOverObserver {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(());
+            // SAFETY: NSObject's designated initializer.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     pub fn read(mtm: MainThreadMarker) -> OsAppearance {
         let app = NSApplication::sharedApplication(mtm);
@@ -100,6 +151,7 @@ mod imp {
             dark: best.is_some_and(|name| &*name == dark_aqua),
             reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
             increase_contrast: workspace.accessibilityDisplayShouldIncreaseContrast(),
+            screen_reader: workspace.isVoiceOverEnabled(),
         }
     }
 
@@ -109,12 +161,14 @@ mod imp {
     ) -> OsAppearance {
         let current = read(mtm);
         let last = Cell::new(current);
-        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        let recheck: Rc<dyn Fn()> = Rc::new(move || {
             let now = read(mtm);
             if last.replace(now) != now {
                 on_change(now);
             }
         });
+        RECHECK.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&recheck)));
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| recheck());
         let main_queue = NSOperationQueue::mainQueue();
         let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
         // SAFETY: both observers run on the main queue, the thread this block was made on, so
@@ -139,6 +193,41 @@ mod imp {
             std::mem::forget(theme);
             std::mem::forget(accessibility);
         }
+        let observer = VoiceOverObserver::new();
+        let workspace: &NSObject = &NSWorkspace::sharedWorkspace();
+        // SAFETY: `voiceOverEnabled` is a key path NSWorkspace supports observing, and the
+        // observer is never released, so it outlives the registration.
+        unsafe {
+            workspace.addObserver_forKeyPath_options_context(
+                &observer,
+                ns_string!("voiceOverEnabled"),
+                NSKeyValueObservingOptions::New,
+                std::ptr::null_mut(),
+            );
+        }
+        std::mem::forget(observer);
         current
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_voiceover_observer_takes_what_key_value_observing_sends() {
+            // Registering the class checks the method against NSObject's own declaration, in
+            // debug builds; calling it as NSWorkspace would only queues a check on the main thread.
+            let observer = VoiceOverObserver::new();
+            let workspace = NSWorkspace::sharedWorkspace();
+            let _: () = unsafe {
+                msg_send![
+                    &*observer,
+                    observeValueForKeyPath: ns_string!("voiceOverEnabled"),
+                    ofObject: &*workspace,
+                    change: Option::<&AnyObject>::None,
+                    context: std::ptr::null_mut::<c_void>()
+                ]
+            };
+        }
     }
 }

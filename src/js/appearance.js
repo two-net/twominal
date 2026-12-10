@@ -3,12 +3,13 @@
 // queries, so a chosen theme and the Animations setting override the OS without touching the CSS
 // rules.
 
-const KEYS = ["theme", "motion", "contrast"];
+const KEYS = ["theme", "motion", "contrast", "screenReader"];
 
 /**
- * Sets `data-theme` ("dark" | "light"), `data-motion` ("full" | "reduced" | "off") and `data-contrast`
- * ("normal" | "more") on `root`, and each colour of the theme as a custom property, e.g.
- * `--term-bg`. The backend's init script does the same before the page first draws.
+ * Sets `data-theme` ("dark" | "light"), `data-motion` ("full" | "reduced" | "off"), `data-contrast`
+ * ("normal" | "more") and `data-screen-reader` ("on" | "off") on `root`, and each colour of the
+ * theme as a custom property, e.g. `--term-bg`. The backend's init script does the same before
+ * the page first draws.
  *
  * @param {{ dataset: Record<string, string>, style: CSSStyleDeclaration }} root
  * @param {{ theme: string, motion: string, contrast: string, colors: Record<string, string> }} appearance

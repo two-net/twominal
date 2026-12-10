@@ -63,3 +63,21 @@ test("the tab bar is hidden with one tab unless always shown", () => {
   assert.equal(tabBarVisible(2, false), true);
   assert.equal(tabBarVisible(1, true), true);
 });
+
+test("a tab moved in goes where it was dropped, the active tab staying active (USA-02)", () => {
+  const model = new TabModel();
+  const a = model.add({ title: "a" });
+  model.add({ title: "b" });
+  model.activate(a.id);
+  const moved = model.insert({ title: "moved" }, 1);
+  assert.deepEqual(model.tabs.map((tab) => tab.title), ["a", "moved", "b"]);
+  assert.equal(model.activeId, a.id);
+  model.insert({ title: "end" }, 99);
+  model.insert({ title: "start" }, -5);
+  assert.deepEqual(model.tabs.map((tab) => tab.title), ["start", "a", "moved", "b", "end"]);
+  assert.notEqual(moved.id, a.id, "a tab moved in gets an id of this window's");
+
+  const empty = new TabModel();
+  const only = empty.insert({ title: "only" }, 0);
+  assert.equal(empty.activeId, only.id, "in a window with no tabs it is the active one");
+});

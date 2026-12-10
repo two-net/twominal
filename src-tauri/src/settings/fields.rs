@@ -148,6 +148,12 @@ pub static FIELDS: &[Field] = &[
         help: "",
         kind: Kind::Bool { get: |s| s.bell_sound, set: |s, v| s.bell_sound = v },
     },
+    Field {
+        key: "general.announce-output",
+        label: "Announce new output with VoiceOver",
+        help: "VoiceOver reads new lines as programs write them. Full-screen programs aren’t announced.",
+        kind: Kind::Bool { get: |s| s.announce_output, set: |s, v| s.announce_output = v },
+    },
     // Appearance
     Field {
         key: "appearance.theme",
@@ -1016,5 +1022,56 @@ mod tests {
             json!({ "value": "dark", "label": "Dark" })
         );
         assert_eq!(values(&Settings::default())["appearance.theme"], "system");
+    }
+
+    #[test]
+    fn font_sizes_run_from_8_to_72_points() {
+        // USA-06: whole points from 8 to 72, both ends included.
+        let size = field("text.font-size").unwrap();
+        for points in [8, 13, 72] {
+            let mut settings = Settings::default();
+            assert!(
+                size.set(&mut settings, &json!(points)).is_empty(),
+                "{points} pt"
+            );
+            assert_eq!(i64::from(settings.font.size), points);
+        }
+        for refused in [
+            json!(7),
+            json!(73),
+            json!(0),
+            json!(-13),
+            json!(14.5),
+            json!(14.0),
+            json!("14"),
+        ] {
+            let mut settings = Settings::default();
+            let problems = size.set(&mut settings, &refused);
+            assert_eq!(
+                problems
+                    .iter()
+                    .map(|p| p.message.as_str())
+                    .collect::<Vec<_>>(),
+                ["must be a whole number from 8 to 72"],
+                "{refused}"
+            );
+            assert_eq!(
+                settings.font.size,
+                Settings::default().font.size,
+                "{refused} kept the default"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_zooms_within_the_same_font_sizes() {
+        // Zoom (TERM-15) clamps to what fonts.js says, which must be what this file allows.
+        let Kind::Integer { min, max, .. } = field("text.font-size").unwrap().kind else {
+            panic!("the font size is a whole number");
+        };
+        let default = Settings::default().font.size;
+        let js = include_str!("../../../src/js/fonts.js");
+        let expected = format!("FONT_SIZE = {{ MIN: {min}, MAX: {max}, DEFAULT: {default} }}");
+        assert!(js.contains(&expected), "fonts.js should say {expected}");
     }
 }

@@ -54,6 +54,8 @@ pub struct Settings {
     pub visual_bell: bool,
     /// Play the system alert sound on a bell (TERM-16).
     pub bell_sound: bool,
+    /// Screen readers announce new output as it comes (USA-05).
+    pub announce_output: bool,
     /// Show the splash screen when the app starts (SPL-07).
     pub show_splash: bool,
     /// Dark, Light, or follow the OS (THM-01).
@@ -100,6 +102,7 @@ impl Default for Settings {
             when_shell_exits: ShellExit::Close,
             visual_bell: true,
             bell_sound: false,
+            announce_output: true,
             show_splash: true,
             theme: ThemeSetting::System,
             animations: AnimationSetting::System,
@@ -307,7 +310,16 @@ pub enum Motion {
     Off,
 }
 
-/// How every window looks right now. The frontend sets the first three as `data-*` attributes on
+/// Whether a screen reader is running (USA-05). The terminal's input then rests empty with a
+/// caret, which VoiceOver reads as a plain text field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenReader {
+    Off,
+    On,
+}
+
+/// How every window looks right now. The frontend sets the first four as `data-*` attributes on
 /// its root element and each colour as a custom property (`--term-bg`, …); styles follow them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -315,6 +327,7 @@ pub struct Appearance {
     pub theme: Theme,
     pub motion: Motion,
     pub contrast: Contrast,
+    pub screen_reader: ScreenReader,
     pub colors: Palette,
 }
 
@@ -341,6 +354,11 @@ impl Appearance {
             theme,
             motion: settings.animations.motion(os.reduce_motion),
             contrast,
+            screen_reader: if os.screen_reader {
+                ScreenReader::On
+            } else {
+                ScreenReader::Off
+            },
             colors: Palette::new(theme, contrast, overrides),
         }
     }
@@ -355,12 +373,13 @@ impl Appearance {
         let colors = serde_json::to_string(&self.colors).unwrap_or_else(|_| "{}".into());
         format!(
             "(root => {{ root.dataset.theme = {theme:?}; root.dataset.motion = {motion:?}; \
-             root.dataset.contrast = {contrast:?}; \
+             root.dataset.contrast = {contrast:?}; root.dataset.screenReader = {screen_reader:?}; \
              for (const [name, value] of Object.entries({colors})) \
              root.style.setProperty(`--${{name}}`, value); }})(document.documentElement);",
             theme = name(self.theme),
             motion = name(self.motion),
             contrast = name(self.contrast),
+            screen_reader = name(self.screen_reader),
         )
     }
 
@@ -956,6 +975,7 @@ mod tests {
             dark: true,
             reduce_motion: false,
             increase_contrast: true,
+            screen_reader: false,
         };
         let dark = Appearance::resolve(&settings, os);
         assert_eq!(
@@ -1066,6 +1086,7 @@ mod tests {
         assert_eq!(settings["whenShellExits"], "close");
         assert_eq!(settings["visualBell"], true);
         assert_eq!(settings["bellSound"], false);
+        assert_eq!(settings["announceOutput"], true);
         assert_eq!(settings["showSplash"], true);
         assert_eq!(settings["theme"], "system");
         assert_eq!(settings["animations"], "system");
@@ -1129,6 +1150,27 @@ mod tests {
     }
 
     #[test]
+    fn a_running_screen_reader_reaches_every_page() {
+        let off = Appearance::resolve(&Settings::default(), OsAppearance::default());
+        let on = Appearance::resolve(
+            &Settings::default(),
+            OsAppearance {
+                screen_reader: true,
+                ..OsAppearance::default()
+            },
+        );
+        assert_eq!(off.screen_reader, ScreenReader::Off);
+        assert_eq!(on.screen_reader, ScreenReader::On);
+        // VoiceOver starting changes the effective appearance, so the pages hear of it.
+        assert_ne!(on, off);
+        let script = on.init_script();
+        assert!(
+            script.contains(r#"root.dataset.screenReader = "on""#),
+            "{script}"
+        );
+    }
+
+    #[test]
     fn init_script_sets_the_same_names_the_frontend_receives() {
         let appearance = Appearance::resolve(
             &Settings::default(),
@@ -1141,6 +1183,7 @@ mod tests {
         assert_eq!(json["theme"], "dark");
         assert_eq!(json["motion"], "full");
         assert_eq!(json["contrast"], "normal");
+        assert_eq!(json["screenReader"], "off");
         assert_eq!(json["colors"]["term-bg"], "#16181d");
         let script = appearance.init_script();
         assert!(
@@ -1153,6 +1196,10 @@ mod tests {
         );
         assert!(
             script.contains(r#"root.dataset.contrast = "normal""#),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"root.dataset.screenReader = "off""#),
             "{script}"
         );
         assert!(script.contains(r##""term-bg":"#16181d""##), "{script}");
@@ -1198,6 +1245,44 @@ mod tests {
         assert_eq!(mode(&path), 0o600, "SEC-02");
         assert_eq!(mode(path.parent().unwrap()), 0o700);
         assert!(matches!(store.reread(), Reread::Same));
+    }
+
+    #[test]
+    fn first_launch_needs_no_configuration() {
+        // USA-03: with no settings file, themes, animation, ligatures and the smart command line
+        // all work as they are.
+        let path = temp_path("unconfigured")
+            .parent()
+            .unwrap()
+            .join("none/settings.toml");
+        let settings = SettingsStore::load(path).get();
+        assert_eq!(settings, Settings::default());
+        assert_eq!(
+            settings.font.family, "Cascadia Code",
+            "the bundled font (FNT-02)"
+        );
+        assert!(settings.font.ligatures);
+        assert!(settings.smart_command_line);
+        for dark in [false, true] {
+            for reduce_motion in [false, true] {
+                let os = OsAppearance {
+                    dark,
+                    reduce_motion,
+                    ..OsAppearance::default()
+                };
+                let appearance = Appearance::resolve(&settings, os);
+                assert_eq!(appearance.dark(), dark, "the theme follows the OS (THM-01)");
+                let motion = if reduce_motion {
+                    Motion::Reduced
+                } else {
+                    Motion::Full
+                };
+                assert_eq!(
+                    appearance.motion, motion,
+                    "motion follows Reduce Motion (USA-04)"
+                );
+            }
+        }
     }
 
     #[test]

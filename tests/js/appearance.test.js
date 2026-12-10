@@ -48,6 +48,15 @@ test("the effective appearance becomes data attributes on the root", () => {
   assert.deepEqual(root.dataset, { theme: "dark", motion: "full", contrast: "normal" });
 });
 
+test("a running screen reader becomes data-screen-reader, and switches without a cross-fade (USA-05)", () => {
+  const root = fakeRoot();
+  const doc = fakeDocument();
+  applyAppearance(root, { ...DARK, screenReader: "off" });
+  changeAppearance(root, { ...DARK, screenReader: "on" }, doc);
+  assert.equal(root.dataset.screenReader, "on");
+  assert.equal(doc.fades, 0, "VoiceOver starting doesn't change the look");
+});
+
 test("the theme's colours become custom properties on the root", () => {
   const root = fakeRoot();
   applyAppearance(root, DARK);

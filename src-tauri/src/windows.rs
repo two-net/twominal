@@ -3,15 +3,17 @@
 //! front at launch shows the splash screen; no later window does (SPL-01, SPL-08).
 //!
 //! Each window is one webview with its own tab bar; native window tabbing stays off. Tabs are
-//! owned by the window's frontend, sessions by `Sessions`. The Settings window (SET-01) is a
-//! window of its own, one at most, and never the target of terminal actions.
+//! owned by the window's frontend, sessions by `Sessions`. A tab can move to another window, or
+//! to a new one, its shell running on (USA-02). The Settings window (SET-01) is a window of its
+//! own, one at most, and never the target of terminal actions.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::window::Color;
 use tauri::{
     AppHandle, Emitter, EventTarget, Manager, State, WebviewUrl, WebviewWindow,
@@ -31,7 +33,57 @@ pub struct Restore {
     /// Each tab's working directory, in order.
     pub tabs: Vec<PathBuf>,
     pub active: usize,
+    /// Tabs moved here from another window, which open instead (USA-02).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adopt: Vec<MovingTab>,
 }
+
+/// A tab on its way to another window (USA-02): its session, and what its page knew of it, which
+/// the page of the window it goes to takes up as it is. A tab whose shell didn't start has no
+/// session, only its error view to show again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovingTab {
+    pub session: Option<u64>,
+    pub state: serde_json::Value,
+}
+
+/// A point in logical points: on screen, from its top left, or in a page.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Where tabs move to.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MoveTo {
+    /// Into the tab bar of window `label`, where it is at `x` in its page, or at its end.
+    Window { label: String, x: Option<f64> },
+    /// Into a new window. Dropped at `drop` on screen, it opens with the point `grab` of its
+    /// page there, so the tab stays under the pointer; otherwise it opens a little below and
+    /// to the right of the window it left.
+    #[serde(rename_all = "camelCase")]
+    NewWindow {
+        drop: Option<Point>,
+        grab: Option<Point>,
+    },
+}
+
+/// What a window's page hears when tabs move in.
+#[derive(Clone, Debug, Serialize)]
+struct Adoption {
+    tabs: Vec<MovingTab>,
+    x: Option<f64>,
+}
+
+/// How long a tab may take to arrive in its new window before it goes back, as long as a
+/// shell may take to start.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How far a window opened from another is placed below and to its right, as macOS cascades
+/// windows.
+const CASCADE: f64 = 22.0;
 
 #[derive(Default)]
 pub struct Windows {
@@ -46,6 +98,8 @@ pub struct Windows {
     keyboard: Mutex<LayoutMap>,
     /// The window showing the splash screen, until its page asks (SPL-01).
     splash: Mutex<Option<String>>,
+    /// The window whose tab bar a tab dragged from another is over, while it is (USA-02).
+    drag_over: Mutex<Option<String>>,
     /// The user confirmed quitting with programs running.
     quit_confirmed: AtomicBool,
     /// The windows were saved for this quit.
@@ -53,6 +107,21 @@ pub struct Windows {
 }
 
 impl Windows {
+    fn next_label(&self) -> String {
+        format!("win-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// Takes tabs `ids` out of window `label`'s, as they leave it.
+    fn tabs_left(&self, label: &str, ids: &[u64]) {
+        if let Some((tabs, active)) = self.tabs.lock().unwrap().get_mut(label) {
+            let active_id = tabs.get(*active).copied();
+            tabs.retain(|id| !ids.contains(id));
+            *active = active_id
+                .and_then(|id| tabs.iter().position(|&tab| tab == id))
+                .unwrap_or(0);
+        }
+    }
+
     pub fn focused(&self) -> Option<String> {
         self.focused.lock().unwrap().clone()
     }
@@ -118,7 +187,7 @@ const FIRST_FRAME_SCRIPT: &str =
 pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindow> {
     let restore = cwd.map(|cwd| Restore {
         tabs: vec![cwd],
-        active: 0,
+        ..Restore::default()
     });
     open_with(app, restore, None, false)
 }
@@ -129,6 +198,7 @@ fn reopen(app: &AppHandle, saved: SavedWindow, splash: bool) -> tauri::Result<We
     let restore = (!saved.tabs.is_empty()).then(|| Restore {
         active: saved.active.min(saved.tabs.len() - 1),
         tabs: saved.tabs,
+        adopt: Vec::new(),
     });
     open_with(app, restore, frame, splash)
 }
@@ -139,8 +209,18 @@ fn open_with(
     frame: Option<WindowFrame>,
     splash: bool,
 ) -> tauri::Result<WebviewWindow> {
+    let label = app.state::<Windows>().next_label();
+    open_labelled(app, label, restore, frame, splash)
+}
+
+fn open_labelled(
+    app: &AppHandle,
+    label: String,
+    restore: Option<Restore>,
+    frame: Option<WindowFrame>,
+    splash: bool,
+) -> tauri::Result<WebviewWindow> {
     let windows = app.state::<Windows>();
-    let label = format!("win-{}", windows.next.fetch_add(1, Ordering::Relaxed) + 1);
     if let Some(restore) = restore {
         windows
             .restore
@@ -236,7 +316,7 @@ fn set_window_theme(window: &WebviewWindow, forced: Option<Theme>) {
 pub const SETTINGS: &str = "settings";
 
 /// Whether `label` is a terminal window's, rather than the Settings window's.
-fn is_terminal(label: &str) -> bool {
+pub fn is_terminal(label: &str) -> bool {
     label.starts_with("win-")
 }
 
@@ -274,6 +354,17 @@ pub fn open_settings(app: &AppHandle, section: Option<&str>) -> tauri::Result<()
         .center()
         .build()?;
     set_window_theme(&window, store.get().theme.forced());
+    #[cfg(target_os = "macos")]
+    {
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(ns_window) = target.ns_window() {
+                // SAFETY: the window is alive while `target` holds it, and this is the main
+                // thread.
+                unsafe { crate::platform::window::forbid_full_screen(ns_window) };
+            }
+        });
+    }
     Ok(())
 }
 
@@ -446,6 +537,227 @@ pub async fn window_open(
     open(&app, cwd).map(drop).map_err(|err| err.to_string())
 }
 
+/// Moves tabs from this window to another, or to a new one (USA-02), their shells running on.
+/// Their sessions wait, parked, until the page they go to takes them up. Returns the window
+/// they went to; if they can't go, they stay, and nothing changed.
+#[tauri::command]
+pub async fn tab_move(
+    app: AppHandle,
+    window: WebviewWindow,
+    tabs: Vec<MovingTab>,
+    to: MoveTo,
+) -> Result<String, String> {
+    let from = window.label().to_owned();
+    if tabs.is_empty() {
+        return Err("no tabs to move".into());
+    }
+    let ids: Vec<u64> = tabs.iter().filter_map(|tab| tab.session).collect();
+    let windows = app.state::<Windows>();
+    let sessions = app.state::<Sessions>();
+    let target = match &to {
+        MoveTo::Window { label, .. } => {
+            if !is_terminal(label) || *label == from || app.get_webview_window(label).is_none() {
+                return Err(format!("tabs can’t move to window {label}"));
+            }
+            label.clone()
+        }
+        MoveTo::NewWindow { .. } => windows.next_label(),
+    };
+    sessions.park(&ids, &from, &target)?;
+    match to {
+        MoveTo::Window { x, .. } => {
+            let adoption = Adoption {
+                tabs: tabs.clone(),
+                x,
+            };
+            let _ = app.emit_to(EventTarget::webview_window(&target), "tabs-adopt", adoption);
+            if let Some(target) = app.get_webview_window(&target) {
+                let _ = target.set_focus();
+            }
+        }
+        MoveTo::NewWindow { drop, grab } => {
+            let frame = new_window_frame(&app, &window, drop, grab);
+            let restore = Restore {
+                active: tabs.len() - 1,
+                adopt: tabs.clone(),
+                ..Restore::default()
+            };
+            if let Err(err) = open_labelled(&app, target.clone(), Some(restore), frame, false) {
+                sessions.unpark(&ids);
+                return Err(err.to_string());
+            }
+        }
+    }
+    windows.tabs_left(&from, &ids);
+    expire_move(app.clone(), tabs, target.clone(), Some(from));
+    Ok(target)
+}
+
+/// Where a tab dragged out of `source` opens its new window: with the point `grab` of its page
+/// at `drop` on screen, at the source's size; or, without them or off every screen, cascaded
+/// from the source.
+fn new_window_frame(
+    app: &AppHandle,
+    source: &WebviewWindow,
+    drop: Option<Point>,
+    grab: Option<Point>,
+) -> Option<WindowFrame> {
+    let frame = window_frame(source)?;
+    // The new window's page starts as far below its top as the source's does.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let window = source.clone();
+    let asked = source.run_on_main_thread(move || {
+        let _ = sender.send(title_bar_height(&window));
+    });
+    let title = asked
+        .ok()
+        .and_then(|()| receiver.recv_timeout(Duration::from_secs(1)).ok())
+        .unwrap_or(0.0);
+    let dropped = drop.zip(grab).map(|(drop, grab)| WindowFrame {
+        x: drop.x - grab.x,
+        y: drop.y - grab.y - title,
+        ..frame
+    });
+    dropped
+        .filter(|dropped| on_screen(app, dropped))
+        .or(Some(WindowFrame {
+            x: frame.x + CASCADE,
+            y: frame.y + CASCADE,
+            ..frame
+        }))
+}
+
+/// Gives tabs that haven't arrived in `to` a while after they left back to the window they
+/// came from, `back`, if it is still open; and closes those that come back neither, so no
+/// shell is left running with no tab.
+fn expire_move(app: AppHandle, tabs: Vec<MovingTab>, to: String, back: Option<String>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(MOVE_TIMEOUT);
+        let sessions = app.state::<Sessions>();
+        let ids: Vec<u64> = tabs.iter().filter_map(|tab| tab.session).collect();
+        let left = sessions.unclaimed(&ids, &to);
+        if left.is_empty() {
+            return;
+        }
+        let back = back.filter(|label| app.get_webview_window(label).is_some());
+        let Some(back) = back else {
+            sessions.close_all(&left);
+            return;
+        };
+        sessions.redirect(&left, &back);
+        let tabs: Vec<MovingTab> = tabs
+            .into_iter()
+            .filter(|tab| tab.session.is_some_and(|id| left.contains(&id)))
+            .collect();
+        let _ = app.emit_to(
+            EventTarget::webview_window(&back),
+            "tabs-adopt",
+            Adoption {
+                tabs: tabs.clone(),
+                x: None,
+            },
+        );
+        expire_move(app.clone(), tabs, back, None);
+    });
+}
+
+/// Another window's tab bar under a dragged tab: the window, and where the tab is in its page.
+#[derive(Clone, Debug, Serialize)]
+pub struct DragTarget {
+    label: String,
+    x: f64,
+}
+
+#[derive(Clone, Serialize)]
+struct DragOver {
+    x: f64,
+}
+
+/// A tab dragged out of this window's tab bar is at (`x`, `y`) on screen (USA-02). Returns the
+/// other window whose tab bar strip is frontmost there, if any, and where the tab is in its
+/// page; that window shows where the tab would go, and the one it left stops showing it.
+#[tauri::command]
+pub fn tab_drag_over(
+    app: AppHandle,
+    window: WebviewWindow,
+    windows: State<'_, Windows>,
+    x: f64,
+    y: f64,
+) -> Option<DragTarget> {
+    let found = strip_at(&app, x, y).filter(|(label, _)| label != window.label());
+    let label = found.as_ref().map(|(label, _)| label.clone());
+    let left = std::mem::replace(&mut *windows.drag_over.lock().unwrap(), label.clone());
+    if let Some(left) = left.filter(|left| Some(left) != label.as_ref()) {
+        let _ = app.emit_to(EventTarget::webview_window(left), "tab-drag-leave", ());
+    }
+    let (label, x) = found?;
+    let _ = app.emit_to(
+        EventTarget::webview_window(&label),
+        "tab-drag-over",
+        DragOver { x },
+    );
+    Some(DragTarget { label, x })
+}
+
+/// The drag of a tab ended: no window shows where it would go any more.
+#[tauri::command]
+pub fn tab_drag_end(app: AppHandle, windows: State<'_, Windows>) {
+    if let Some(left) = windows.drag_over.lock().unwrap().take() {
+        let _ = app.emit_to(EventTarget::webview_window(left), "tab-drag-leave", ());
+    }
+}
+
+/// How far below `window`'s top its page starts: its title bar's height. On the main thread.
+fn title_bar_height(window: &WebviewWindow) -> f64 {
+    #[cfg(target_os = "macos")]
+    let height = window
+        .ns_window()
+        .ok()
+        // SAFETY: the window is alive while `window` holds it; off the main thread this is None.
+        .and_then(|ns_window| unsafe { crate::platform::window::title_bar_height(ns_window) });
+    #[cfg(not(target_os = "macos"))]
+    let height = {
+        let _ = window;
+        None
+    };
+    height.unwrap_or(0.0)
+}
+
+/// The terminal window whose tab bar strip is frontmost at (`x`, `y`) on screen, and the point's
+/// x in its page. On the main thread, where synchronous commands run.
+fn strip_at(app: &AppHandle, x: f64, y: f64) -> Option<(String, f64)> {
+    use crate::platform::screen::{self, Rect, TAB_BAR_HEIGHT};
+
+    let number = screen::window_number_at(x, y)?;
+    app.webview_windows()
+        .into_iter()
+        .filter(|(label, _)| is_terminal(label))
+        .find_map(|(label, window)| {
+            #[cfg(target_os = "macos")]
+            {
+                let ns_window = window.ns_window().ok()?;
+                // SAFETY: the window is alive while `window` holds it, and this is the main thread.
+                if unsafe { screen::window_number(ns_window) } != Some(number) {
+                    return None;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = number;
+            let scale = window.scale_factor().ok()?;
+            let outer = window.outer_position().ok()?.to_logical::<f64>(scale);
+            let size = window.inner_size().ok()?.to_logical::<f64>(scale);
+            let title = title_bar_height(&window);
+            let page = Rect {
+                x: outer.x,
+                y: outer.y + title,
+                width: size.width,
+                height: size.height - title,
+            };
+            let page_x = screen::in_strip(x, y, outer.y, page, TAB_BAR_HEIGHT)?;
+            Some((label, page_x))
+        })
+}
+
 /// Records a window's tabs, in order, for restoring after a relaunch.
 #[tauri::command]
 pub fn window_tabs_changed(
@@ -488,6 +800,64 @@ mod tests {
             "a reload doesn't show it again"
         );
     }
+    #[test]
+    fn tabs_that_leave_are_no_longer_saved_with_their_window() {
+        let windows = Windows::default();
+        windows
+            .tabs
+            .lock()
+            .unwrap()
+            .insert("win-1".into(), (vec![4, 5, 6, 7], 2));
+        windows.tabs_left("win-1", &[5]);
+        assert_eq!(windows.tabs.lock().unwrap()["win-1"], (vec![4, 6, 7], 1));
+        windows.tabs_left("win-1", &[6]);
+        assert_eq!(
+            windows.tabs.lock().unwrap()["win-1"],
+            (vec![4, 7], 0),
+            "the active tab left"
+        );
+        windows.tabs_left("win-2", &[1]);
+    }
+
+    #[test]
+    fn a_move_says_where_tabs_go() {
+        let to: MoveTo =
+            serde_json::from_str(r#"{"kind":"window","label":"win-3","x":120.5}"#).unwrap();
+        assert_eq!(
+            to,
+            MoveTo::Window {
+                label: "win-3".into(),
+                x: Some(120.5)
+            }
+        );
+        let to: MoveTo = serde_json::from_str(
+            r#"{"kind":"newWindow","drop":{"x":400,"y":300},"grab":{"x":60,"y":15}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            to,
+            MoveTo::NewWindow {
+                drop: Some(Point { x: 400.0, y: 300.0 }),
+                grab: Some(Point { x: 60.0, y: 15.0 })
+            }
+        );
+        let restore = Restore {
+            adopt: vec![MovingTab {
+                session: Some(3),
+                state: serde_json::json!({"title": "vim"}),
+            }],
+            ..Restore::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&restore).unwrap(),
+            serde_json::json!({"tabs": [], "active": 0, "adopt": [{"session": 3, "state": {"title": "vim"}}]})
+        );
+        assert!(
+            serde_json::to_value(Restore::default()).unwrap()["adopt"].is_null(),
+            "a window that adopts nothing says nothing of it"
+        );
+    }
+
     #[test]
     fn the_settings_window_is_never_a_terminal_target() {
         let windows = Windows::default();

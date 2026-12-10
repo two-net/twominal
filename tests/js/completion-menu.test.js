@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   CompletionMenu,
+  CompletionMenuView,
   fitText,
   layoutMenu,
   menuKeyAction,
@@ -151,4 +152,46 @@ test("a menu with nothing left says so in one row", () => {
     more: 0,
     height: 1,
   });
+});
+
+/** Just enough of a document to render into. */
+function fakeDocument() {
+  const element = () => {
+    const node = {
+      children: [],
+      attributes: {},
+      dataset: {},
+      style: { setProperty: () => {} },
+      className: "",
+      id: "",
+      textContent: "",
+      setAttribute: (name, value) => (node.attributes[name] = value),
+      addEventListener: () => {},
+      append: (...children) => node.children.push(...children),
+      replaceChildren: () => (node.children = []),
+    };
+    return node;
+  };
+  return { createElement: element };
+}
+
+test("the menu's options say which of how many they are, the selected one's id given (USA-05)", () => {
+  const view = new CompletionMenuView(fakeDocument(), { pick: () => {} });
+  const menu = new CompletionMenu(completion([item("one"), item("two"), item("three")], 40));
+  menu.move(1);
+  const selectedId = view.render(menu, layoutMenu(menu, { cols: 80, maxRows: 10 }));
+  const options = view.element.children.flatMap((row) => row.children ?? []).filter((node) => node.attributes.role === "option");
+  assert.equal(view.element.id, "completions");
+  assert.deepEqual(
+    options.map((option) => [option.id, option.attributes["aria-posinset"], option.attributes["aria-setsize"]]),
+    [
+      ["completion-option-0", "1", "40"],
+      ["completion-option-1", "2", "40"],
+      ["completion-option-2", "3", "40"],
+    ],
+  );
+  assert.equal(selectedId, "completion-option-1");
+  assert.equal(view.element.attributes["aria-activedescendant"], undefined, "the input has it, not the list");
+  const none = new CompletionMenu(completion([]));
+  assert.equal(view.render(none, layoutMenu(none, { cols: 80, maxRows: 10 })), null);
 });

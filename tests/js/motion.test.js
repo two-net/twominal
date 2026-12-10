@@ -15,10 +15,15 @@ test("full motion moves, reduced only fades, off plays nothing (ANI-05)", () => 
 });
 
 test("the motion level comes from the root, full unless it says otherwise", () => {
+  const reduce = (matches) => (query) => ({ matches: matches && query === "(prefers-reduced-motion: reduce)" });
   assert.equal(motionLevel({ dataset: { motion: "reduced" } }), "reduced");
   assert.equal(motionLevel({ dataset: { motion: "off" } }), "off");
   assert.equal(motionLevel({ dataset: { motion: "full" } }), "full");
+  assert.equal(motionLevel({ dataset: { motion: "full" } }, reduce(true)), "full", "the setting can ask for full motion");
   assert.equal(motionLevel({ dataset: {} }), "full");
+  assert.equal(motionLevel({ dataset: {} }, reduce(false)), "full");
+  // USA-04: should the level ever be missing, the OS's Reduce Motion still holds.
+  assert.equal(motionLevel({ dataset: {} }, reduce(true)), "off");
 });
 
 test("every duration lasts 100–300 ms (ANI-02)", () => {
@@ -159,6 +164,51 @@ test("the stylesheet's motion tokens match motion.js", () => {
   assert.equal(timeMs("var(--motion-settle)"), MOTION.SETTLE_MS);
   assert.equal(tokens.get("--ease-out"), MOTION.EASE_OUT);
   assert.equal(tokens.get("--ease-in"), MOTION.EASE_IN);
+});
+
+// Keyframes that move or resize something, rather than only fade it.
+const MOVING = /\b(transform|translate|scale|rotate|width|height|left|right|top|bottom|clip-path)\s*:/;
+
+const keyframes = new Map(
+  [...css.matchAll(/@keyframes\s+([\w-]+)\s*\{((?:[^{}]*\{[^{}]*\})*\s*)\}/g)].map(([, name, body]) => [name, body]),
+);
+
+/** The keyframes a rule's animation plays, if any. */
+function animationName(rule) {
+  const declaration = rule.declarations.find(([property]) => property === "animation" || property === "animation-name");
+  return declaration ? splitTop(declaration[1], " ").find((part) => keyframes.has(part)) ?? null : null;
+}
+
+const REDUCED = ':root[data-motion="reduced"] ';
+
+test("everything that moves only fades, or stays still, with reduced motion (USA-04)", () => {
+  const moving = [...keyframes].filter(([, body]) => MOVING.test(body)).map(([name]) => name);
+  assert.ok(moving.includes("tab-in") && moving.includes("dialog-in"), `found ${moving}`);
+  const overridden = new Set(
+    rules
+      .filter((rule) => rule.declarations.some(([property]) => property === "animation" || property === "animation-name"))
+      .flatMap((rule) => splitTop(rule.selector, ","))
+      .filter((selector) => selector.startsWith(REDUCED))
+      .map((selector) => selector.slice(REDUCED.length)),
+  );
+  const users = rules.filter((rule) => moving.includes(animationName(rule)) && !rule.selector.includes("data-motion"));
+  assert.ok(users.length >= 5, "the rules that play moving keyframes are found");
+  for (const rule of users) {
+    for (const selector of splitTop(rule.selector, ",")) {
+      assert.ok(overridden.has(selector), `${selector} plays ${animationName(rule)} with reduced motion too`);
+    }
+  }
+});
+
+test("the Settings window's styles add no motion of their own (USA-04)", () => {
+  const settingsCss = readFileSync(new URL("../../src/settings.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.doesNotMatch(settingsCss, /\b(animation|transition)[\w-]*\s*:/);
+  assert.doesNotMatch(settingsCss, /@keyframes/);
+});
+
+test("without its motion level, the page still honours Reduce Motion (USA-04)", () => {
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{\s*:root:not\(\[data-motion\]\) \*/);
+  assert.ok(rules.some((rule) => rule.selector.includes(":root:not([data-motion]) *")));
 });
 
 test("animations off and out of sight have rules of their own (ANI-05, ANI-06)", () => {

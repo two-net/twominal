@@ -1,7 +1,8 @@
 // Tabs (UI-02): the window's tab list and its tab bar. The window's frontend owns its tabs;
 // each tab holds the id of its session.
 
-import { FADE_OUT, MOTION, play, whenFinished } from "./motion.js";
+import { FADE_IN, FADE_OUT, MOTION, play, whenFinished } from "./motion.js";
+import { dragZone, insertionIndex } from "./tab-move.js";
 
 export class TabModel {
   constructor() {
@@ -31,6 +32,17 @@ export class TabModel {
     const tab = { ...data, id: this.nextId++ };
     this.tabs.push(tab);
     this.activeId = tab.id;
+    return tab;
+  }
+
+  /**
+   * Inserts a tab at `index`, clamped to the ends, as a tab moved in from another window is
+   * (USA-02). It becomes active only if no tab was.
+   */
+  insert(data, index) {
+    const tab = { ...data, id: this.nextId++ };
+    this.tabs.splice(Math.max(0, Math.min(this.count, index)), 0, tab);
+    this.activeId ??= tab.id;
     return tab;
   }
 
@@ -148,6 +160,14 @@ export class TabBar {
     if (before) this.slideFrom(before);
   }
 
+  /** Where each tab is drawn in the page, in order: none is anywhere while the bar is hidden. */
+  rects() {
+    return this.model.tabs.map((tab) => {
+      const rect = this.elements.get(tab.id)?.getBoundingClientRect();
+      return rect ? { left: rect.left, width: rect.width } : { left: 0, width: 0 };
+    });
+  }
+
   /** Where each tab is drawn now, mid-slide included, relative to the list. */
   positions() {
     const origin = this.list.getBoundingClientRect().left;
@@ -233,7 +253,11 @@ export class TabBar {
     return element;
   }
 
-  /** Selects on press, like Safari's tabs, and reorders when dragged. */
+  /**
+   * Selects on press, like Safari's tabs. Dragged along the bar, the tab moves along it; dragged
+   * off it, the tab goes to the window whose tab bar it is dropped on, or to a new window where
+   * it is dropped (USA-02). Esc puts it back.
+   */
   startDrag(event) {
     const element = event.target.closest(".tab");
     if (!element || event.button !== 0 || event.target.closest(".close")) return;
@@ -241,28 +265,158 @@ export class TabBar {
     this.handlers.onSelect(id);
 
     const startX = event.clientX;
+    const rect = element.getBoundingClientRect();
+    // Where the pointer holds the tab, so a new window opens with the tab under it.
+    const held = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const pointerId = event.pointerId;
     let dragging = false;
-    element.setPointerCapture(event.pointerId);
+    let out = false;
+    let ghost = null;
+    // The window whose tab bar is under the pointer, as last heard, and the pointer meanwhile.
+    let over = null;
+    let point = null;
+    let asking = false;
+    let frame = 0;
+    let finished = false;
+    element.setPointerCapture(pointerId);
 
+    const ask = () => {
+      frame = 0;
+      if (asking || !point || !out) return;
+      asking = true;
+      const asked = point;
+      Promise.resolve(this.handlers.onDragOver?.(asked))
+        .then((found) => {
+          if (!finished && point === asked) over = found ?? null;
+        })
+        .catch(() => {})
+        .finally(() => {
+          asking = false;
+          if (!finished && point !== asked) frame ||= requestAnimationFrame(ask);
+        });
+    };
+    const setOut = (now, moveEvent) => {
+      if (now === out) return;
+      out = now;
+      element.classList.toggle("detached", out);
+      if (out) {
+        element.style.transform = "";
+        ghost = element.cloneNode(true);
+        ghost.classList.remove("dragging", "detached", "entering");
+        ghost.classList.add("drag-ghost");
+        ghost.removeAttribute("role");
+        ghost.setAttribute("aria-hidden", "true");
+        ghost.style.width = `${rect.width}px`;
+        document.body.append(ghost);
+      } else {
+        ghost?.remove();
+        ghost = null;
+        over = null;
+        this.handlers.onDragEnd?.();
+      }
+      if (moveEvent) move(moveEvent);
+    };
     const move = (moveEvent) => {
       const dx = moveEvent.clientX - startX;
-      if (!dragging && Math.abs(dx) < 4) return;
+      const bar = this.nav.getBoundingClientRect();
+      const dy = moveEvent.clientY < bar.top ? moveEvent.clientY - bar.top : Math.max(0, moveEvent.clientY - bar.bottom);
+      if (!dragging && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
       dragging = true;
       element.classList.add("dragging");
-      element.style.transform = `translateX(${dx}px)`;
+      const offWindow = moveEvent.clientX < 0 || moveEvent.clientX > innerWidth;
+      const leaving = offWindow || dragZone(dy) === "out";
+      if (leaving !== out) return setOut(leaving, moveEvent);
+      if (!out) {
+        element.style.transform = `translateX(${dx}px)`;
+        return;
+      }
+      ghost.style.transform = `translate(${moveEvent.clientX - held.x}px, ${moveEvent.clientY - held.y}px)`;
+      point = { x: moveEvent.screenX, y: moveEvent.screenY };
+      frame ||= requestAnimationFrame(ask);
     };
-    const end = (endEvent) => {
+    const finish = () => {
+      if (finished) return false;
+      finished = true;
+      cancelAnimationFrame(frame);
       element.removeEventListener("pointermove", move);
-      element.removeEventListener("pointerup", end);
-      element.removeEventListener("pointercancel", end);
-      if (!dragging) return;
-      element.classList.remove("dragging");
-      this.handlers.onMove(id, this.dropIndex(element, endEvent.clientX));
-      this.render({ flip: true });
+      element.removeEventListener("pointerup", drop);
+      element.removeEventListener("pointercancel", cancel);
+      element.removeEventListener("lostpointercapture", cancel);
+      removeEventListener("keydown", escape, true);
+      if (element.hasPointerCapture?.(pointerId)) element.releasePointerCapture(pointerId);
+      ghost?.remove();
+      element.classList.remove("dragging", "detached");
+      if (out) this.handlers.onDragEnd?.();
+      return dragging;
+    };
+    const drop = (endEvent) => {
+      const wasOut = out;
+      const target = over;
+      if (!finish()) return;
+      if (!wasOut) {
+        this.handlers.onMove(id, this.dropIndex(element, endEvent.clientX));
+        this.render({ flip: true });
+        return;
+      }
+      const list = this.list.getBoundingClientRect();
+      const moved = this.handlers.onDragOut?.(id, {
+        over: target,
+        drop: { x: endEvent.screenX, y: endEvent.screenY },
+        // In the new window, the tab is the first in its bar.
+        grab: { x: list.left + held.x, y: list.top + held.y },
+      });
+      Promise.resolve(moved).then((went) => {
+        if (!went) this.render({ flip: true });
+      });
+    };
+    const cancel = () => {
+      if (finish()) this.render({ flip: true });
+    };
+    const escape = (keyEvent) => {
+      if (keyEvent.key !== "Escape") return;
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      cancel();
     };
     element.addEventListener("pointermove", move);
-    element.addEventListener("pointerup", end);
-    element.addEventListener("pointercancel", end);
+    element.addEventListener("pointerup", drop);
+    element.addEventListener("pointercancel", cancel);
+    element.addEventListener("lostpointercapture", cancel);
+    // On the window, so it comes before the page's own keys, which go to the terminal.
+    addEventListener("keydown", escape, true);
+  }
+
+  /**
+   * Shows where a tab dragged from another window would go, dropped at `x` (USA-02). A hidden bar
+   * shows over the window meanwhile, so nothing below it moves.
+   */
+  showDrop(x) {
+    if (this.nav.hidden) {
+      this.nav.classList.add("drop-preview");
+      this.nav.hidden = false;
+    }
+    let marker = this.nav.querySelector(".drop-marker");
+    if (!marker) {
+      marker = document.createElement("div");
+      marker.className = "drop-marker";
+      marker.setAttribute("aria-hidden", "true");
+      this.list.append(marker);
+      play(marker, { full: FADE_IN, reduced: FADE_IN }, { duration: MOTION.ENTER_MS, easing: MOTION.EASE_OUT });
+    }
+    const rects = this.rects();
+    const index = insertionIndex(x, rects);
+    const origin = this.list.getBoundingClientRect().left;
+    const edge = index < rects.length ? rects[index].left : (rects.at(-1)?.left ?? origin) + (rects.at(-1)?.width ?? 0);
+    marker.style.left = `${edge - origin}px`;
+  }
+
+  /** The drag left this window, or ended. */
+  hideDrop() {
+    this.nav.querySelector(".drop-marker")?.remove();
+    if (this.nav.classList.contains("drop-preview")) {
+      this.nav.classList.remove("drop-preview");
+      this.nav.hidden = true;
+    }
   }
 
   /** The index a dragged tab lands at: the number of other tabs whose centre it has passed. */

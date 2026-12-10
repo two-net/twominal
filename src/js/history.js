@@ -293,6 +293,7 @@ export class HistorySearchView {
     this.owner = null;
     this.element = document.createElement("div");
     this.element.className = "history-search";
+    this.element.id = "history-results";
     this.element.setAttribute("role", "listbox");
     this.element.setAttribute("aria-label", "History");
     this.element.addEventListener("mousedown", (event) => {
@@ -302,25 +303,32 @@ export class HistorySearchView {
     });
   }
 
-  /** Draws `search` as `layout` lays it out. */
+  /**
+   * Draws `search` as `layout` lays it out. Returns the id of the selected option, for the input
+   * to point screen readers to (USA-05), or null.
+   */
   render(search, layout) {
     const doc = this.document;
     const element = this.element;
     element.replaceChildren();
     element.style.setProperty("--width", layout.width);
-    element.removeAttribute("aria-activedescendant");
+    let selectedId = null;
     if (!layout.rows.length) {
       element.append(note(doc, "No matches"));
-      return;
+      return null;
     }
     for (const row of layout.rows) {
       const item = doc.createElement("div");
       item.className = "history-item";
       item.setAttribute("role", "option");
       item.dataset.index = row.index;
+      // By its place among the matches, which only some of show (USA-05).
+      item.id = `history-option-${row.index}`;
+      item.setAttribute("aria-setsize", String(search.total));
+      item.setAttribute("aria-posinset", String(row.index + 1));
       const selected = row.index === search.selected;
       item.setAttribute("aria-selected", String(selected));
-      if (selected) item.id = "history-selected";
+      if (selected) selectedId = item.id;
       const command = doc.createElement("span");
       command.className = "history-command";
       for (const [text, matched] of row.runs) {
@@ -342,8 +350,8 @@ export class HistorySearchView {
       }
       element.append(item);
     }
-    element.setAttribute("aria-activedescendant", "history-selected");
     if (layout.more) element.append(note(doc, moreText(layout.more)));
+    return selectedId;
   }
 }
 

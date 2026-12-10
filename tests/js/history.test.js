@@ -239,14 +239,18 @@ test("history search draws its rows, the selected one and the matches marked", (
   const view = new HistorySearchView(fakeDocument(), { pick: () => {} });
   const items = [found("git checkout main", { ranges: [[13, 17]] }), found("ls")];
   const search = searching(items, 5, 1);
-  view.render(search, layoutSearch(search, { cols: 60, maxRows: 10, now: 0 }));
+  const selectedId = view.render(search, layoutSearch(search, { cols: 60, maxRows: 10, now: 0 }));
   const [first, second, note] = view.element.children;
   assert.equal(view.element.attributes.role, "listbox");
+  assert.equal(view.element.id, "history-results");
   assert.equal(view.element.style.props["--width"], 58);
   assert.equal(first.attributes["aria-selected"], "false");
   assert.equal(second.attributes["aria-selected"], "true");
-  assert.equal(second.id, "history-selected");
-  assert.equal(view.element.attributes["aria-activedescendant"], "history-selected");
+  // The input points screen readers to the selected option, by its place (USA-05).
+  assert.equal(second.id, "history-option-1");
+  assert.equal(selectedId, "history-option-1");
+  assert.deepEqual([second.attributes["aria-posinset"], second.attributes["aria-setsize"]], ["2", "5"]);
+  assert.equal(view.element.attributes["aria-activedescendant"], undefined, "the input has it, not the list");
   const [command, meta] = first.children;
   assert.equal(command.text, "git checkout main");
   assert.equal(command.children[1].className, "history-match");
@@ -254,7 +258,7 @@ test("history search draws its rows, the selected one and the matches marked", (
   assert.equal(meta.text, "~/src");
   assert.equal(note.text, "and 3 more");
 
-  view.render(searching([]), layoutSearch(searching([]), { cols: 60, maxRows: 10, now: 0 }));
+  const none = view.render(searching([]), layoutSearch(searching([]), { cols: 60, maxRows: 10, now: 0 }));
   assert.equal(view.element.children[0].text, "No matches");
-  assert.equal(view.element.attributes["aria-activedescendant"], undefined);
+  assert.equal(none, null);
 });

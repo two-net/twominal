@@ -158,8 +158,87 @@ pub enum LineAction {
     Key { key: String },
 }
 
-/// Shared by the worker and what watches over it, which tells the tab if the worker fails.
+/// Where a tab takes in its session's events.
 type Sink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+
+/// Where a session's events go: to its tab, or nowhere while the tab moves to another window
+/// (USA-02). Shared by the worker and what watches over it, which tells the tab if the worker
+/// fails. Each event is sent under the lock, so none slips past a move as it starts or ends.
+struct Outlet(Mutex<Route>);
+
+enum Route {
+    /// To the tab. A tab that has just moved takes no frame until a full one, which draws all
+    /// of the screen in its new view.
+    Live { sink: Sink, full_only: bool },
+    /// The tab is on its way to another window; `prior` is where it was. Of what happens
+    /// meanwhile, only whether the session failed, or rang, is kept to tell the tab; the worker
+    /// gives the rest again once the tab arrives.
+    Parked {
+        prior: Sink,
+        failed: bool,
+        rang: bool,
+    },
+}
+
+impl Outlet {
+    fn new(sink: Sink) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Route::Live {
+            sink,
+            full_only: false,
+        })))
+    }
+
+    fn send(&self, event: SessionEvent) {
+        let mut route = lock(&self.0);
+        match &mut *route {
+            Route::Live { sink, full_only } => {
+                if let SessionEvent::Frame(frame) = &event {
+                    if *full_only && !frame.full {
+                        return;
+                    }
+                    *full_only = false;
+                }
+                sink(event);
+            }
+            Route::Parked { failed, rang, .. } => match event {
+                SessionEvent::Failed => *failed = true,
+                SessionEvent::Bell => *rang = true,
+                _ => {}
+            },
+        }
+    }
+
+    fn park(&self) {
+        let mut route = lock(&self.0);
+        if let Route::Live { sink, .. } = &*route {
+            *route = Route::Parked {
+                prior: sink.clone(),
+                failed: false,
+                rang: false,
+            };
+        }
+    }
+
+    /// Ends a move: events go to `sink`, or to where they went before. Whether the session
+    /// failed, and whether it rang, meanwhile.
+    fn resume(&self, sink: Option<Sink>) -> (bool, bool) {
+        let mut route = lock(&self.0);
+        let Route::Parked {
+            prior,
+            failed,
+            rang,
+        } = &*route
+        else {
+            return (false, false);
+        };
+        let (failed, rang) = (*failed, *rang);
+        *route = Route::Live {
+            full_only: sink.is_some(),
+            sink: sink.unwrap_or_else(|| prior.clone()),
+        };
+        (failed, rang)
+    }
+}
 /// Receives text that a program put on the clipboard (OSC 52).
 type ClipboardSink = Box<dyn Fn(String) + Send>;
 /// Told of each command the smart command line runs, with the shell's directory.
@@ -250,6 +329,12 @@ enum WorkerMsg {
     /// The event loop's thread is ending on a panic: the session has failed.
     PtyFailed,
     Close,
+    /// The session's tab has moved to another window, whose view shows it at `size` (USA-02):
+    /// what the tab knew is told again, as the old window's channel may have swallowed some.
+    Attached {
+        size: WindowSize,
+        visible: bool,
+    },
     /// A bug in the worker, for tests of what one does.
     #[cfg(test)]
     Panic,
@@ -270,7 +355,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// when the worker itself is what panicked.
 #[derive(Clone)]
 struct Failure {
-    sink: Sink,
+    outlet: Arc<Outlet>,
     pty: EventLoopSender,
     exited: Arc<AtomicBool>,
     reported: Arc<AtomicBool>,
@@ -283,7 +368,7 @@ impl Failure {
         }
         let _ = self.pty.send(Msg::Shutdown);
         self.exited.store(true, Ordering::SeqCst);
-        (self.sink)(SessionEvent::Failed);
+        self.outlet.send(SessionEvent::Failed);
     }
 }
 
@@ -697,6 +782,9 @@ impl OnResize for FilteredPty {
 
 struct Session {
     window: String,
+    /// The window the session's tab is on its way to (USA-02).
+    moving: Option<String>,
+    outlet: Arc<Outlet>,
     tx: Sender<WorkerMsg>,
     master: Arc<File>,
     cwd: Arc<Mutex<Option<PathBuf>>>,
@@ -846,8 +934,9 @@ impl Sessions {
         let names = SharedNames::default();
         let adapter = integration.as_ref().map(|integration| integration.adapter);
         let exited = Arc::new(AtomicBool::new(false));
+        let outlet = Outlet::new(sink);
         let failure = Failure {
-            sink: sink.clone(),
+            outlet: outlet.clone(),
             pty: pty_tx.clone(),
             exited: exited.clone(),
             reported: Arc::default(),
@@ -869,7 +958,7 @@ impl Sessions {
             pty_thread: Some(pty_thread),
             failure: failure.clone(),
             master: master.clone(),
-            sink,
+            outlet: outlet.clone(),
             clipboard: options.clipboard,
             size,
             visible: true,
@@ -897,6 +986,7 @@ impl Sessions {
             on_command: options.on_command.filter(|_| !options.private),
             child,
             startup: Some(Startup::new(Instant::now())),
+            announced_ready: false,
             palette: options.palette,
             dark: options.dark,
             scheme_subscribed: false,
@@ -926,6 +1016,8 @@ impl Sessions {
 
         let session = Session {
             window: window.to_owned(),
+            moving: None,
+            outlet,
             tx,
             master,
             cwd,
@@ -1087,16 +1179,117 @@ impl Sessions {
         }
     }
 
-    /// Ends every session of a window, e.g. when it closes or its page reloads.
+    /// Ends every session of a window, e.g. when it closes or its page reloads. A session whose
+    /// tab is moving to another window is spared: it belongs to neither until it arrives.
     pub fn close_window(&self, window: &str) {
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, session| {
-            let keep = session.window != window;
+            let keep = session.window != window || session.moving.is_some();
             if !keep {
                 let _ = session.tx.send(WorkerMsg::Close);
             }
             keep
         });
+    }
+}
+
+/// Moving tabs between windows (USA-02). A session's tab leaves one window and arrives in
+/// another, its shell running on: the session is parked, its events held back, until the new
+/// tab attaches to it.
+impl Sessions {
+    /// Parks sessions `ids` of window `from` for a move to window `to`. All or none: each must
+    /// be `from`'s and not moving already.
+    pub fn park(&self, ids: &[u64], from: &str, to: &str) -> Result<(), String> {
+        let mut sessions = lock(&self.sessions);
+        for id in ids {
+            let session = sessions.get(id).ok_or_else(|| format!("no session {id}"))?;
+            if session.window != from || session.moving.is_some() {
+                return Err(format!("session {id} can’t move from this window"));
+            }
+        }
+        for id in ids {
+            let session = sessions.get_mut(id).expect("checked above");
+            session.outlet.park();
+            session.moving = Some(to.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Sends parked sessions to window `to` instead, as when the window they were going to
+    /// never took them.
+    pub fn redirect(&self, ids: &[u64], to: &str) {
+        let mut sessions = lock(&self.sessions);
+        for id in ids {
+            if let Some(session) = sessions.get_mut(id).filter(|s| s.moving.is_some()) {
+                session.moving = Some(to.to_owned());
+            }
+        }
+    }
+
+    /// Ends the moves of `ids` that haven't arrived: each session stays where it was, its
+    /// events going to its old tab again.
+    pub fn unpark(&self, ids: &[u64]) {
+        let mut sessions = lock(&self.sessions);
+        for id in ids {
+            if let Some(session) = sessions.get_mut(id).filter(|s| s.moving.is_some()) {
+                session.moving = None;
+                let (failed, _) = session.outlet.resume(None);
+                if failed {
+                    session.outlet.send(SessionEvent::Failed);
+                }
+            }
+        }
+    }
+
+    /// Of `ids`, those still on their way to window `to`.
+    pub fn unclaimed(&self, ids: &[u64], to: &str) -> Vec<u64> {
+        let sessions = lock(&self.sessions);
+        ids.iter()
+            .copied()
+            .filter(|id| {
+                sessions
+                    .get(id)
+                    .is_some_and(|session| session.moving.as_deref() == Some(to))
+            })
+            .collect()
+    }
+
+    /// Closes sessions `ids`: their tabs are gone.
+    pub fn close_all(&self, ids: &[u64]) {
+        for &id in ids {
+            self.close(id);
+        }
+    }
+
+    /// The tab of parked session `id` has arrived in window `window`, whose view shows it at
+    /// `size`: its events go to `sink` from now on, and it is told what it needs to know.
+    pub fn attach(
+        &self,
+        id: u64,
+        window: &str,
+        sink: Sink,
+        size: WindowSize,
+        visible: bool,
+    ) -> Result<(), String> {
+        let mut sessions = lock(&self.sessions);
+        let session = sessions
+            .get_mut(&id)
+            .ok_or_else(|| format!("no session {id}"))?;
+        if session.moving.as_deref() != Some(window) {
+            return Err(format!("session {id} isn’t moving to this window"));
+        }
+        session.moving = None;
+        session.window = window.to_owned();
+        let (failed, rang) = session.outlet.resume(Some(sink));
+        if failed {
+            session.outlet.send(SessionEvent::Failed);
+            return Ok(());
+        }
+        if rang {
+            session.outlet.send(SessionEvent::Bell);
+        }
+        let _ = session.tx.send(WorkerMsg::Attached { size, visible });
+        Ok(())
     }
 }
 
@@ -1254,7 +1447,7 @@ struct Worker {
     pty_thread: Option<PtyThread>,
     failure: Failure,
     master: Arc<File>,
-    sink: Sink,
+    outlet: Arc<Outlet>,
     clipboard: ClipboardSink,
     size: WindowSize,
     /// Hidden tabs get no frames; they get a full one when shown again.
@@ -1295,6 +1488,8 @@ struct Worker {
     child: i32,
     /// Until the shell waits for input; `None` once the tab was told, or the shell exited.
     startup: Option<Startup>,
+    /// The tab was told the shell waits for input.
+    announced_ready: bool,
     /// The colours programs see when they ask, unless they set their own.
     palette: Palette,
     dark: bool,
@@ -1441,6 +1636,66 @@ impl Worker {
         }
     }
 
+    fn resize(&mut self, size: WindowSize) {
+        self.size = size;
+        let grid = Size {
+            cols: usize::from(size.num_cols),
+            rows: usize::from(size.num_lines),
+        };
+        let shared = self.term.clone();
+        let mut term = shared.all();
+        let cell = match self.follow_copy(&mut term) {
+            true => self.copy.as_ref().map(|copy| copy.view_cell(&term)),
+            false => None,
+        };
+        term.resize(grid);
+        // Narrowing can move a wide character's spacer to the start of a line.
+        term_core::repair::all(&mut term);
+        if let (Some(copy), Some(cell)) = (&mut self.copy, cell) {
+            copy.resized(&mut term, cell);
+        }
+        self.offset = term.grid().display_offset();
+        drop(term);
+        let _ = self.pty.send(Msg::Resize(size));
+        self.dirty = true;
+    }
+
+    /// The tab has moved to another window (USA-02). Its new view starts with nothing: it is
+    /// sent all it needs, in the order the tab first heard it. The screen, whole; where the
+    /// shell stands; the titles; that the shell waits for input; and that it has exited.
+    fn attached(&mut self, size: WindowSize, visible: bool) {
+        let same = |a: WindowSize, b: WindowSize| {
+            (a.num_lines, a.num_cols, a.cell_width, a.cell_height)
+                == (b.num_lines, b.num_cols, b.cell_width, b.cell_height)
+        };
+        if !same(size, self.size) {
+            self.resize(size);
+        }
+        self.visible = visible;
+        self.frame_in_flight = None;
+        self.force_full = true;
+        self.dirty = true;
+        self.scroll_seq = 0;
+        self.published_line = None;
+        self.published = None;
+        self.titles_sent = None;
+        self.titles_due = None;
+        if self.visible {
+            self.render();
+        } else {
+            self.publish_line();
+        }
+        self.send_titles(Instant::now());
+        if self.announced_ready {
+            self.outlet.send(SessionEvent::Ready);
+        }
+        if self.exited.load(Ordering::SeqCst) {
+            self.outlet.send(SessionEvent::Exited {
+                code: self.exit_code,
+            });
+        }
+    }
+
     /// The session has failed: the tab is told, the shell hung up, and the worker stops.
     fn fail(&mut self) {
         self.failure.report();
@@ -1494,29 +1749,7 @@ impl Worker {
                 self.typed(&bytes);
                 self.write(bytes);
             }
-            WorkerMsg::Resize(size) => {
-                self.size = size;
-                let grid = Size {
-                    cols: usize::from(size.num_cols),
-                    rows: usize::from(size.num_lines),
-                };
-                let shared = self.term.clone();
-                let mut term = shared.all();
-                let cell = match self.follow_copy(&mut term) {
-                    true => self.copy.as_ref().map(|copy| copy.view_cell(&term)),
-                    false => None,
-                };
-                term.resize(grid);
-                // Narrowing can move a wide character's spacer to the start of a line.
-                term_core::repair::all(&mut term);
-                if let (Some(copy), Some(cell)) = (&mut self.copy, cell) {
-                    copy.resized(&mut term, cell);
-                }
-                self.offset = term.grid().display_offset();
-                drop(term);
-                let _ = self.pty.send(Msg::Resize(size));
-                self.dirty = true;
-            }
+            WorkerMsg::Resize(size) => self.resize(size),
             WorkerMsg::Scroll(scroll, seq) => {
                 self.scroll(scroll);
                 if let Some(seq) = seq {
@@ -1674,6 +1907,7 @@ impl Worker {
                 self.running = false;
             }
             WorkerMsg::PtyFailed => self.fail(),
+            WorkerMsg::Attached { size, visible } => self.attached(size, visible),
             #[cfg(test)]
             WorkerMsg::Panic => panic!("a bug in the worker, for a test"),
             #[cfg(test)]
@@ -1735,7 +1969,7 @@ impl Worker {
                 self.startup = None;
                 self.tracker.exited();
                 self.editing = None;
-                (self.sink)(SessionEvent::Exited {
+                self.outlet.send(SessionEvent::Exited {
                     code: self.exit_code,
                 });
             }
@@ -1768,7 +2002,7 @@ impl Worker {
             return;
         }
         self.last_bell = Some(now);
-        (self.sink)(SessionEvent::Bell);
+        self.outlet.send(SessionEvent::Bell);
     }
 
     /// Answers what the query filter took out of the output, or follows a mode it noted.
@@ -2196,7 +2430,8 @@ impl Worker {
             if self.tracker.state() == LineState::Starting {
                 self.confirm_by = Some(now + CONFIRM_GRACE);
             }
-            (self.sink)(SessionEvent::Ready);
+            self.announced_ready = true;
+            self.outlet.send(SessionEvent::Ready);
         }
     }
 
@@ -2264,7 +2499,7 @@ impl Worker {
             // The prompt may be in this frame.
             startup.next_check = startup.next_check.min(self.last_frame);
         }
-        (self.sink)(SessionEvent::Frame(Box::new(frame)));
+        self.outlet.send(SessionEvent::Frame(Box::new(frame)));
         self.publish_line();
     }
 
@@ -2273,7 +2508,7 @@ impl Worker {
         let line = (self.tracker.state(), self.tracker.seq());
         if self.published_line != Some(line) {
             self.published_line = Some(line);
-            (self.sink)(SessionEvent::CommandLine {
+            self.outlet.send(SessionEvent::CommandLine {
                 state: line.0,
                 seq: line.1,
             });
@@ -2328,7 +2563,7 @@ impl Worker {
         if self.published.as_ref() != Some(&titles) {
             self.published = Some(titles.clone());
             self.titles_sent = Some(now);
-            (self.sink)(SessionEvent::Title(titles));
+            self.outlet.send(SessionEvent::Title(titles));
         }
     }
 
@@ -2448,6 +2683,28 @@ pub async fn session_spawn(
         .map_err(|err| err.to_string())
 }
 
+/// A tab moved here from another window (USA-02) takes over session `id`, whose events now come
+/// to `on_event`; its view here is `cols` × `rows` cells, and shown or not.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn session_attach(
+    window: WebviewWindow,
+    sessions: State<'_, Sessions>,
+    on_event: Channel<SessionEvent>,
+    id: u64,
+    cols: u16,
+    rows: u16,
+    cell_width: f64,
+    cell_height: f64,
+    visible: bool,
+) -> Result<(), String> {
+    let sink: Sink = Arc::new(move |event| {
+        let _ = on_event.send(event);
+    });
+    let size = window_size(cols, rows, cell_width, cell_height);
+    sessions.attach(id, window.label(), sink, size, visible)
+}
+
 #[tauri::command]
 pub fn session_input(sessions: State<'_, Sessions>, id: u64, data: String) -> Result<(), String> {
     sessions.send(id, WorkerMsg::Input(data.into_bytes()))
@@ -2498,18 +2755,25 @@ pub fn session_resize(
 
 /// Scrolls the view by `delta` lines (positive is up, into history), or to the bottom. Frames
 /// echo `seq` from the first one that shows this scroll.
+/// Scrolls the view by `delta` lines, up for positive; or to the bottom; or, with `to`, to the top
+/// or bottom or by a page, as View ▸ Scroll does (USA-01).
 #[tauri::command]
 pub fn session_scroll(
     sessions: State<'_, Sessions>,
     id: u64,
     delta: i32,
     to_bottom: Option<bool>,
+    to: Option<String>,
     seq: Option<u32>,
 ) -> Result<(), String> {
-    let scroll = if to_bottom == Some(true) {
-        Scroll::Bottom
-    } else {
-        Scroll::Delta(delta)
+    let scroll = match to.as_deref() {
+        Some("top") => Scroll::Top,
+        Some("bottom") => Scroll::Bottom,
+        Some("page-up") => Scroll::PageUp,
+        Some("page-down") => Scroll::PageDown,
+        Some(other) => return Err(format!("can’t scroll to {other}")),
+        None if to_bottom == Some(true) => Scroll::Bottom,
+        None => Scroll::Delta(delta),
     };
     sessions.send(id, WorkerMsg::Scroll(scroll, seq))
 }
@@ -4689,5 +4953,254 @@ mkcd() { mkdir -p "$1" && cd "$1"; }
         let stats = Stats::of(runs);
         report("⌃C during a flood until the program has exited", &stats);
         assert!(stats.max < Duration::from_millis(100), "{stats}");
+    }
+
+    /// A sink that takes in frames as the page does, for a session already running.
+    fn attach_sink(sessions: &Sessions, id: u64) -> (Sink, Receiver<SessionEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let worker = sessions.worker(id).unwrap();
+        let sink: Sink = Arc::new(move |event| {
+            if let SessionEvent::Frame(_) = &event {
+                let _ = worker.send(WorkerMsg::FrameShown);
+            }
+            let _ = tx.send(event);
+        });
+        (sink, rx)
+    }
+
+    fn frame_text(frame: &Frame) -> String {
+        frame
+            .lines
+            .iter()
+            .flat_map(|row| row.1.iter().map(|run| run.1.as_str()))
+            .collect()
+    }
+
+    /// Everything that comes from `rx` within `limit`.
+    fn events_for(rx: &Receiver<SessionEvent>, limit: Duration) -> Vec<SessionEvent> {
+        let until = Instant::now() + limit;
+        let mut events = Vec::new();
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(event) => events.push(event),
+                Err(_) => break,
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn a_moving_session_tells_its_old_tab_nothing_and_its_new_one_everything() {
+        let sessions = Sessions::default();
+        let old = spawn(
+            &sessions,
+            "/bin/sh",
+            &[
+                "-c",
+                "printf 'title\\033]2;moved\\007'; while :; do echo tick; sleep 0.05; done",
+            ],
+        );
+        frame_where(&old, |frame| frame_text(frame).contains("tick"));
+
+        sessions.park(&[1], "win-test", "win-2").unwrap();
+        // Whatever was on its way, then nothing, though output goes on.
+        let _ = events_for(&old, Duration::from_millis(100));
+        let quiet = events_for(&old, Duration::from_millis(300));
+        assert!(quiet.is_empty(), "{} events after parking", quiet.len());
+
+        let (sink, new) = attach_sink(&sessions, 1);
+        sessions
+            .attach(1, "win-2", sink, window_size(30, 4, 8.0, 16.0), true)
+            .unwrap();
+        let events = events_for(&new, Duration::from_millis(500));
+        let SessionEvent::Frame(first) = &events[0] else {
+            panic!("a frame should come first");
+        };
+        assert!(first.full, "the new view is drawn whole first");
+        assert_eq!((first.cols, first.rows), (30, 4), "at the new view's size");
+        assert!(
+            matches!(events[1], SessionEvent::CommandLine { .. }),
+            "then where the shell stands"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Title(_))),
+            "and the titles"
+        );
+        let frames = events
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::Frame(_)))
+            .count();
+        assert!(frames > 1, "then output goes on");
+        assert!(
+            events_for(&old, Duration::from_millis(100)).is_empty(),
+            "the old tab hears no more"
+        );
+        assert_eq!(lock(&sessions.sessions)[&1].window, "win-2");
+        sessions.close(1);
+    }
+
+    #[test]
+    fn a_moved_tab_draws_no_change_before_the_whole_screen() {
+        let (tx, rx) = mpsc::channel();
+        let sink: Sink = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let outlet = Outlet::new(sink.clone());
+        let frame = |full| {
+            SessionEvent::Frame(Box::new(Frame {
+                full,
+                cols: 1,
+                rows: 1,
+                lines: Vec::new(),
+                cursor: None,
+                mode: 0,
+                offset: 0,
+                above: None,
+                below: None,
+                scroll_seq: 0,
+                selection: None,
+                matches: Vec::new(),
+                focused: None,
+                find: None,
+                new_output: false,
+                copy: None,
+            }))
+        };
+        outlet.park();
+        outlet.send(frame(true));
+        outlet.send(SessionEvent::Bell);
+        assert_eq!(
+            outlet.resume(Some(sink)),
+            (false, true),
+            "it rang meanwhile"
+        );
+        outlet.send(frame(false));
+        outlet.send(SessionEvent::Bell);
+        outlet.send(frame(true));
+        outlet.send(frame(false));
+        let fulls: Vec<_> = rx
+            .try_iter()
+            .map(|event| match event {
+                SessionEvent::Frame(frame) => Some(frame.full),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fulls, [None, Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn a_session_that_exits_on_the_way_says_so_once_it_arrives() {
+        let sessions = Sessions::default();
+        let old = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", "echo ready; read line; exit 3"],
+        );
+        frame_where(&old, |frame| frame_text(frame).contains("ready"));
+        sessions.park(&[1], "win-test", "win-2").unwrap();
+        sessions.send(1, WorkerMsg::Input(b"\r".to_vec())).unwrap();
+        let shell = child_of(&sessions, 1);
+        assert!(ends(shell));
+        std::thread::sleep(Duration::from_millis(200));
+
+        let (sink, new) = attach_sink(&sessions, 1);
+        sessions
+            .attach(1, "win-2", sink, window_size(40, 5, 8.0, 16.0), true)
+            .unwrap();
+        let events = events_for(&new, Duration::from_millis(500));
+        assert!(matches!(&events[0], SessionEvent::Frame(frame) if frame.full));
+        let exited: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Exited { code } => Some(*code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exited, [Some(3)], "once, with its code");
+        assert!(
+            matches!(events.last(), Some(SessionEvent::Exited { .. })),
+            "after the rest"
+        );
+        let ready = events
+            .iter()
+            .position(|event| matches!(event, SessionEvent::Ready));
+        if let Some(ready) = ready {
+            assert!(ready < events.len() - 1, "Ready comes before Exited");
+        }
+        sessions.close(1);
+    }
+
+    #[test]
+    fn a_session_that_fails_on_the_way_says_so_once_it_arrives() {
+        let sessions = Sessions::default();
+        let old = spawn(&sessions, "/bin/sh", &["-c", "echo started; sleep 30"]);
+        frame_where(&old, |frame| frame_text(frame).contains("started"));
+        let shell = child_of(&sessions, 1);
+        sessions.park(&[1], "win-test", "win-2").unwrap();
+        sessions.send(1, WorkerMsg::Panic).unwrap();
+        assert!(ends(shell), "its shell was hung up");
+        assert!(events_for(&old, Duration::from_millis(200))
+            .iter()
+            .all(|event| !matches!(event, SessionEvent::Failed)));
+
+        let (sink, new) = attach_sink(&sessions, 1);
+        sessions
+            .attach(1, "win-2", sink, window_size(40, 5, 8.0, 16.0), true)
+            .unwrap();
+        until_failed(&new);
+        sessions.close(1);
+    }
+
+    #[test]
+    fn closing_either_window_spares_a_session_on_its_way() {
+        let sessions = Sessions::default();
+        let old = spawn(&sessions, "/bin/sh", &["-c", "echo started; sleep 30"]);
+        frame_where(&old, |frame| frame_text(frame).contains("started"));
+        sessions.park(&[1], "win-test", "win-2").unwrap();
+        // The old window closes as its last tab leaves; the new one's page loads.
+        sessions.close_window("win-test");
+        sessions.close_window("win-2");
+        let (sink, new) = attach_sink(&sessions, 1);
+        sessions
+            .attach(1, "win-2", sink, window_size(40, 5, 8.0, 16.0), true)
+            .unwrap();
+        frame_where(&new, |frame| frame_text(frame).contains("started"));
+        // Once there, it is the new window's.
+        let shell = child_of(&sessions, 1);
+        sessions.close_window("win-2");
+        assert!(ends(shell));
+    }
+
+    #[test]
+    fn a_session_moves_only_from_its_own_window_to_where_it_was_sent() {
+        let sessions = Sessions::default();
+        let old = spawn(
+            &sessions,
+            "/bin/sh",
+            &["-c", "while :; do echo tick; sleep 0.05; done"],
+        );
+        frame_where(&old, |frame| frame_text(frame).contains("tick"));
+        assert!(sessions.park(&[1], "win-other", "win-2").is_err());
+        assert!(sessions.park(&[1, 9], "win-test", "win-2").is_err());
+        assert!(
+            sessions.unclaimed(&[1], "win-2").is_empty(),
+            "a refused move parks none"
+        );
+        sessions.park(&[1], "win-test", "win-2").unwrap();
+        assert!(sessions.park(&[1], "win-test", "win-3").is_err(), "once");
+        let (sink, _new) = attach_sink(&sessions, 1);
+        assert!(sessions
+            .attach(1, "win-3", sink, window_size(40, 5, 8.0, 16.0), true)
+            .is_err());
+        assert_eq!(sessions.unclaimed(&[1], "win-2"), [1]);
+
+        // Unclaimed, it stays where it was, its old tab hearing it again.
+        sessions.unpark(&[1]);
+        assert!(sessions.unclaimed(&[1], "win-2").is_empty());
+        let _ = events_for(&old, Duration::from_millis(50));
+        frame_where(&old, |frame| frame_text(frame).contains("tick"));
+        sessions.close(1);
     }
 }

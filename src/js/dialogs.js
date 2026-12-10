@@ -4,8 +4,8 @@
 // the menu uses, so the user's changes in Settings appear there too (SET-05).
 
 /**
- * Groups the bound shortcuts for display. Go to Tab 1–9 collapses into one row while all nine
- * keep their defaults.
+ * Groups the bound shortcuts for display. Go to Tab 1–8 and Go to Last Tab collapse into one row
+ * while all nine keep their defaults.
  *
  * @param {{id: string, label: string, group: string, display: string|null}[]} bindings
  * @returns {{name: string, rows: {label: string, keys: string}[]}[]}
@@ -20,7 +20,7 @@ export function sheetGroups(bindings) {
     let row = { label: binding.label, keys: binding.display };
     if (collapse && binding.id.startsWith("select-tab-")) {
       if (binding.id !== "select-tab-1") continue;
-      row = { label: "Go to Tab 1–9", keys: "⌘1 … ⌘9" };
+      row = { label: "Go to Tab 1–8, or the Last Tab", keys: "⌘1 … ⌘9" };
     }
     if (!groups.has(binding.group)) groups.set(binding.group, []);
     groups.get(binding.group).push(row);

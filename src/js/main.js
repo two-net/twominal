@@ -31,14 +31,16 @@ import {
 import { Indicators } from "./indicators.js";
 import { InfoPanelView, layoutPanel, listingPanel, notePanel } from "./info-panel.js";
 import { Channel, currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
-import { encodeKey, holdInput, optionIsMeta } from "./keys.js";
+import { encodeKey, holdInput, menuKey, optionIsMeta } from "./keys.js";
 import { MOTION, motionLevel, watchVisibility } from "./motion.js";
 import { BUTTON, MOUSE, cellAt, encodeMouse, selectionKind, tracksMouse, wantsReport } from "./mouse.js";
 import { SettingsNotice } from "./notice.js";
 import { OverlayHost } from "./overlays.js";
 import { perf, startRecording } from "./perf.js";
 import { ScrollTracker } from "./scroll.js";
+import { Announcer, Reader, ScreenText, afterPaint, copyAnnouncement } from "./screen-reader.js";
 import { Splash, splashKey } from "./splash.js";
+import { adoptFields, canMove, insertionIndex, tabState } from "./tab-move.js";
 import { TabBar, TabModel, tabBarVisible } from "./tabs.js";
 import {
   MODE,
@@ -48,6 +50,7 @@ import {
   failureTitle,
   fitGrid,
   measureCell,
+  rowText,
 } from "./terminal-view.js";
 import { Vim } from "./vim.js";
 
@@ -106,6 +109,8 @@ const area = document.getElementById("terminal-area");
 const views = document.getElementById("views");
 const input = document.getElementById("input");
 const newOutputButton = document.getElementById("new-output");
+// Says what screen readers should hear without moving focus (USA-05).
+const announcer = new Announcer(document.getElementById("announcer"));
 const linkTarget = document.getElementById("link-target");
 const shortcutsDialog = document.getElementById("shortcuts");
 const tourDialog = document.getElementById("tour");
@@ -131,6 +136,16 @@ const tabBar = new TabBar(document.getElementById("tabbar"), tabs, {
   onClose: (id) => requestCloseTab(id),
   onNew: () => runAction("new-tab"),
   onMove: (id, index) => moveTab(id, index),
+  // Dragged off the bar (USA-02): onto another window's tab bar, or anywhere else for a new
+  // window there. A lone tab dropped anywhere but another window stays.
+  onDragOver: (point) => invoke("tab_drag_over", point),
+  onDragOut: (id, { over, drop, grab }) => {
+    const tab = tabs.get(id);
+    if (over) return moveTabs([tab], { kind: "window", label: over.label, x: over.x });
+    if (tabs.count < 2) return false;
+    return moveTabs([tab], { kind: "newWindow", drop, grab });
+  },
+  onDragEnd: () => invoke("tab_drag_end").catch(() => {}),
 });
 const overlays = new OverlayHost(document.getElementById("overlay-layer"), {
   metrics: () => {
@@ -191,17 +206,35 @@ function withSession(call) {
 // Tabs and sessions
 
 /** Opens a tab in `cwd`, or where session `cwdFrom` is; nothing typed in a `private` one is kept. */
-function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}) {
+function openTab(where = {}) {
   const previous = tabs.active;
-  const tab = tabs.add({
+  const tab = tabs.add(tabFields(where));
+  syncVim(tab);
+  showActive(previous);
+  startSession(tab);
+  return tab;
+}
+
+/** What a new tab starts with, its view included, before its shell starts. */
+function tabFields({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}) {
+  const view = new TerminalView(views, {
+    smoothCursor: () => settings.smoothCursor,
+    splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
+    cell: () => cell,
+  });
+  // Its screen as text for screen readers, and its new output said (USA-05).
+  const reader = new Reader({
+    view,
+    screenText: new ScreenText(document, view.grid),
+    say: (text) => announcer.say(text),
+    context: () => (tabs.active?.reader === reader ? readingKey(tabs.active) : null),
+  });
+  return {
     title: "Twominal",
     windowTitle: "Twominal",
     session: null,
-    view: new TerminalView(views, {
-      smoothCursor: () => settings.smoothCursor,
-      splitLigatures: () => ligaturesOn() && settings.font.splitLigaturesAtCursor,
-      cell: () => cell,
-    }),
+    view,
+    reader,
     // Reported by copy mode, Vim mode, private mode and the smart command line (UI-05).
     indicators: { copy: null, vimMode: null, private: isPrivate, scl: null },
     // Nothing typed here is stored, by Twominal or by the shell, nor reopened (SCL-45).
@@ -246,15 +279,14 @@ function openTab({ cwd = null, cwdFrom = null, private: isPrivate = false } = {}
     // The shell waits for input; until then, typing is held in `pending` (SPL-04).
     ready: false,
     pending: [],
-    // The shell didn't start, and the error view shows (SPL-09).
+    // The shell didn't start, and the error view shows (SPL-09), with why: `{cause, detail}`.
     failed: false,
+    failure: null,
     // Counts starts, so events from an abandoned start are ignored.
     attempt: 0,
-  });
-  syncVim(tab);
-  showActive(previous);
-  startSession(tab);
-  return tab;
+    // On its way to another window (USA-02).
+    moving: false,
+  };
 }
 
 /**
@@ -350,10 +382,24 @@ function fail(tab, cause) {
   if (tab.session) invoke("session_close", { id: tab.session });
   tab.session = null;
   tab.failed = true;
+  // As plain data, so it can go with the tab to another window (USA-02).
+  tab.failure = { cause: "error" in cause ? { error: String(cause.error) } : { ...cause }, detail };
   closeCompletion(tab);
   closeSearch(tab);
   closeInfo(tab);
   showCommandLine(tab);
+  showFailure(tab);
+  if (tab === splashTab) splash.ready();
+  reportTabs();
+  // Focused once the splash is gone, so keys typed over it don't press Retry.
+  Promise.resolve(splash?.closed).then(() => {
+    if (tab === tabs.active && tab.failed && !document.querySelector("dialog[open]")) focusTerminal();
+  });
+}
+
+/** Shows `tab`'s error view, for the failure it records, with what can be done about it. */
+function showFailure(tab) {
+  const { cause, detail } = tab.failure;
   const actions = cause.failed
     ? [
         { label: "Restart", run: () => retry(tab) },
@@ -362,14 +408,10 @@ function fail(tab, cause) {
     : [
         { label: "Retry", run: () => retry(tab) },
         { label: "Choose Another Shell…", run: () => chooseShell(tab) },
+        // The Shell section, where a custom shell can be set or cleared (SPL-09).
+        { label: "Open Settings", run: () => invoke("settings_open", { section: "shell" }).catch((error) => console.warn(error)) },
       ];
   tab.view.showFailure({ title: failureTitle(cause), reason: failureReason(cause), detail, actions });
-  if (tab === splashTab) splash.ready();
-  reportTabs();
-  // Focused once the splash is gone, so keys typed over it don't press Retry.
-  Promise.resolve(splash?.closed).then(() => {
-    if (tab === tabs.active && tab.failed && !document.querySelector("dialog[open]")) focusTerminal();
-  });
 }
 
 function retry(tab) {
@@ -394,9 +436,22 @@ async function chooseShell(tab) {
   retry(tab);
 }
 
+/**
+ * What saying `tab`'s new output depends on, or null while it isn't said (USA-05): with the
+ * setting off, in a window in the background, while a full-screen program runs, while the view is
+ * scrolled back, or in copy mode, which says where its cursor goes instead.
+ */
+function readingKey(tab) {
+  const view = tab.view;
+  if (!settings.announceOutput || !windowFocused || document.hidden) return null;
+  if (tab.copy || tab.failed || view.offset > 0 || view.mode & MODE.ALT_SCREEN) return null;
+  return `${view.rowRuns.length}x${view.cols}`;
+}
+
 function showFrame(tab, event) {
   perf.frame(document.hidden);
   tab.view.applyFrame(event, copyFrame(tab, event));
+  tab.reader.changed();
   if (tab === tabs.active) {
     // In the same task as the frame, so a scrolled line hands over without a jump.
     followScroll(tab, event);
@@ -519,6 +574,8 @@ function showActive(previous = null) {
   if (tab) {
     tab.view.show();
     tab.bell = false;
+    tab.reader.reset();
+    tab.reader.changed();
     if (tab.session && previous !== tab) {
       syncDrawing(tab);
       if (windowFocused) reportFocus(tab, true);
@@ -556,6 +613,14 @@ function cycleTab(delta) {
   if (tabs.cycle(delta)) showActive(previous);
 }
 
+/** Scrolls the active tab's view, as View ▸ Scroll asks; copy mode moves its own view. */
+function scrollView({ delta = 0, to = null }) {
+  const tab = tabs.active;
+  if (!tab?.session || tab.copy) return;
+  resetScroll();
+  invoke("session_scroll", { id: tab.session, delta, to }).catch((error) => console.warn(error));
+}
+
 function moveTab(id, index) {
   if (!tabs.move(id, index)) return;
   tabBar.render({ flip: true });
@@ -578,6 +643,150 @@ async function requestCloseTab(id) {
   closeTab(id);
 }
 
+// Moving tabs between windows (USA-02): Window ▸ Move Tab to New Window and Merge All Windows,
+// and dragging a tab out of the bar. The tab's shell runs on: its session waits while the tab is
+// on its way, then the window it goes to takes it up, with what this page knew of it.
+
+/**
+ * Moves `list`'s tabs to `to`: `{kind: "window", label, x}` or `{kind: "newWindow", drop, grab}`.
+ * Those that can't move now stay. Resolves to whether any went.
+ */
+async function moveTabs(list, to) {
+  const moving = list.filter(canMove);
+  if (moving.length === 0) return false;
+  for (const tab of moving) {
+    prepareMove(tab);
+    tab.moving = true;
+  }
+  const payload = moving.map((tab) => ({ session: tab.session ?? null, state: tabState(tab) }));
+  try {
+    await invoke("tab_move", { tabs: payload, to });
+  } catch (error) {
+    console.warn(error);
+    for (const tab of moving) tab.moving = false;
+    return false;
+  }
+  for (const tab of moving) detachTab(tab.id);
+  if (tabs.count > 0) reportTabs();
+  return true;
+}
+
+/** Closes what is open over a tab, and leaves copy mode, before it goes. */
+function prepareMove(tab) {
+  leaveCopyMode(tab);
+  if (tab === tabs.active && tab.session) {
+    if (findBar.isOpen) invoke("session_find_close", { id: tab.session }).catch(() => {});
+    if (windowFocused) reportFocus(tab, false);
+  }
+  closeCompletion(tab);
+  closeSearch(tab);
+  closeInfo(tab);
+  tab.walk = null;
+}
+
+/** Takes a tab that has gone to another window out of this one; its session goes on there. */
+function detachTab(id) {
+  const wasActive = tabs.activeId === id;
+  const previous = tabs.active;
+  const tab = tabs.close(id);
+  if (!tab) return;
+  // What its session still sends here no longer counts.
+  tab.attempt++;
+  tab.reader.stop();
+  tab.view.destroy();
+  if (tabs.count === 0) {
+    // The last tab left: the window goes, with nothing to ask (TERM-13).
+    appWindow.destroy();
+    return;
+  }
+  showActive(wasActive ? null : previous);
+}
+
+/**
+ * Takes up tabs moved here, `moved` as `{session, state}`, at `x` in the tab bar or at its end.
+ * With `activate`, the last of them becomes the active tab. Each attaches to its session once
+ * the window is laid out for it, so the session is sized once.
+ */
+function adoptTabs(moved, { x = null, activate: activateMoved = false } = {}) {
+  const previous = tabs.active;
+  let index = insertionIndex(x, tabBar.rects());
+  const adopted = [];
+  for (const { session, state } of moved) {
+    const fields = adoptFields(state);
+    const { vimMode, ...rest } = fields;
+    const tab = tabs.insert({ ...tabFields({ ...fields.where, private: fields.private }), ...rest }, index++);
+    tab.indicators.private = tab.private;
+    syncVim(tab);
+    if (tab.vim && vimMode) tab.vim.reset(tab.commandLine, vimMode);
+    if (tab.failure) {
+      tab.failed = true;
+      showFailure(tab);
+    } else if (!tab.ready) {
+      tab.view.showStarting();
+    }
+    adopted.push({ tab, session });
+  }
+  if (activateMoved && adopted.length) tabs.activate(adopted.at(-1).tab.id);
+  for (const { tab } of adopted) if (tab !== tabs.active) tab.view.hide();
+  showActive(previous);
+  refit();
+  for (const { tab, session } of adopted) {
+    lineChanged(tab);
+    if (session) attachSession(tab, session);
+  }
+  reportTabs();
+}
+
+/** Has `tab` take up `session`, moved here with it; its events count from now on. */
+async function attachSession(tab, session) {
+  const attempt = ++tab.attempt;
+  const current = () => tabs.get(tab.id) === tab && tab.attempt === attempt;
+  const channel = new Channel();
+  channel.onmessage = (event) => {
+    if (current() && !tab.failed) onSessionEvent(tab, event);
+  };
+  const asked = grid;
+  tab.drawing = tab === tabs.active && !document.hidden;
+  try {
+    await invoke("session_attach", {
+      onEvent: channel,
+      id: session,
+      cols: grid.cols,
+      rows: grid.rows,
+      cellWidth: cell.width,
+      cellHeight: cell.height,
+      visible: tab.drawing,
+    });
+  } catch (error) {
+    console.warn(error);
+    invoke("session_close", { id: session }).catch(() => {});
+    if (current()) fail(tab, { failed: true });
+    return;
+  }
+  if (!current()) {
+    invoke("session_close", { id: session }).catch(() => {});
+    return;
+  }
+  tab.session = session;
+  syncDrawing(tab);
+  if (tab.frameOwed) acknowledgeFrame(tab);
+  if (tabs.activeId === tab.id) reportFocus(tab, windowFocused);
+  if (grid !== asked) resizeSession(tab);
+  sendPending(tab);
+  reportTabs();
+}
+
+// Another window's tab, dragged over this one's tab bar, and where it would go.
+listenHere("tab-drag-over", (event) => tabBar.showDrop(event.payload.x));
+listenHere("tab-drag-leave", () => tabBar.hideDrop());
+
+listenHere("tabs-adopt", (event) => {
+  const { tabs: moved, x } = event.payload;
+  adoptTabs(moved, { x, activate: x !== null });
+});
+// Window ▸ Merge All Windows: every tab that can goes to the window named.
+listenHere("merge-into", (event) => moveTabs([...tabs.tabs], { kind: "window", label: event.payload, x: null }));
+
 function closeTab(id) {
   const wasActive = tabs.activeId === id;
   const previous = tabs.active;
@@ -588,6 +797,7 @@ function closeTab(id) {
   }
   const tab = tabs.close(id);
   if (!tab) return;
+  tab.reader.stop();
   tab.view.destroy();
   if (tab.session) invoke("session_close", { id: tab.session });
   if (tabs.count === 0) {
@@ -751,7 +961,15 @@ async function checkBoldFace(sequence = fontSequence) {
 // Scrollback (TERM-07): a view scrolled back stays put while output arrives, and says so.
 
 function showNewOutput() {
-  newOutputButton.hidden = !tabs.active?.view.newOutput;
+  const tab = tabs.active;
+  const shown = Boolean(tab?.view.newOutput);
+  newOutputButton.hidden = !shown;
+  if (!tab) return;
+  // Said once as it comes, while the view is scrolled back (USA-05).
+  if (shown && !tab.toldNewOutput && settings.announceOutput && windowFocused) {
+    afterPaint(() => announcer.say("New output."));
+  }
+  tab.toldNewOutput = shown;
 }
 
 newOutputButton.addEventListener("click", () => {
@@ -808,6 +1026,8 @@ function sendTo(tab, data) {
   // Typing returns the view to the bottom, on a whole line.
   if (tab === tabs.active && scroll.active) resetScroll();
   tab.sends++;
+  // Its echo isn't read back (USA-05).
+  tab.reader.echo.add(data);
   if (tab.ready && tab.session) invoke("session_input", { id: tab.session, data });
   else holdInput(tab.pending, { text: data });
 }
@@ -817,6 +1037,16 @@ const optionDown = { AltLeft: false, AltRight: false };
 let metaDown = false;
 
 input.addEventListener("keydown", onKeydown);
+
+// A menu item's ⌃ or ⌥ shortcut does what the item does, from the terminal or the find bar,
+// since the menu itself never hears it (USA-02). Not while a dialog asks something.
+addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+  const id = menuKey(event, keymap);
+  if (!id) return;
+  event.preventDefault();
+  invoke("menu_key", { id }).catch((error) => console.warn(error));
+});
 
 /** Sends special keys to the session. Text arrives through the input element instead. */
 function onKeydown(event) {
@@ -830,6 +1060,8 @@ function onKeydown(event) {
     if (!deadKeyAsMeta) return;
     cancelComposition();
   }
+  // A menu item's ⌃ or ⌥ shortcut, such as ⌃⇥, is the menu's, not the program's (USA-02).
+  if (menuKey(event, keymap)) return;
   const tab = tabs.active;
   perf.keyDown(event, destination(tab) === "commandLine" ? "commandLine" : "program");
   const mode = { ...programKeys(tab), optionAsMeta, layout: keyboardLayout };
@@ -968,10 +1200,18 @@ input.addEventListener("keyup", (event) => {
 // (PERF-08). Typing replaces the character, so the input still takes every kind of typing:
 // input methods, dead keys, the character viewer and dictation. A private-use character, which
 // no keyboard types.
+//
+// While VoiceOver runs, the input rests empty instead: VoiceOver would read the selected
+// character to the user after every key (USA-05).
 const RESTING = "\uE000";
+let screenReader = document.documentElement.dataset.screenReader === "on";
 
-/** Empties the input, leaving the resting character selected. */
+/** Empties the input, leaving the resting character selected, or nothing for a screen reader. */
 function rest() {
+  if (screenReader) {
+    input.value = "";
+    return;
+  }
   input.value = RESTING;
   input.setSelectionRange(0, RESTING.length);
 }
@@ -1017,7 +1257,7 @@ function flushInput() {
 function typeText(tab, text) {
   if (!tab || !text) return;
   const to = destination(tab);
-  if (to === "copy") copyKeys(tab, tab.copy.keys.type(text));
+  if (to === "copy") copyKeys(tab, tab.copy.keys.type(text), text.at(-1));
   else if (to === "held") holdInput(tab.entering.held, { text });
   else if (to === "commandLine") {
     // Should the line fail, the text goes to the shell after it (REL-04).
@@ -1067,6 +1307,7 @@ function pasteText(tab, text) {
 
 function pasteToShell(tab, text) {
   tab.sends++;
+  tab.reader.echo.add(text);
   if (tab.ready && tab.session) invoke("session_paste", { id: tab.session, text });
   else holdInput(tab.pending, { paste: text });
 }
@@ -1107,9 +1348,14 @@ function showCommandLine(tab) {
   if (!lineGuard.running) return guardLine(tab, () => showCommandLine(tab));
   const editing = editsCommandLine(tab);
   tab.view.setCommandLine(editing ? tab.commandLine : null, { shape: editing ? tab.vim?.shape : null });
+  tab.reader.changed();
   if (editing && tab === tabs.active) perf.drawn();
   const vimMode = editing && tab.vim ? tab.vim.indicator : null;
   if (tab.indicators.vimMode !== vimMode) {
+    // Said as the mode changes, as its indicator shows it, but not as editing starts (USA-05).
+    if (tab === tabs.active && tab.indicators.vimMode && vimMode) {
+      afterPaint(() => announcer.say(`${vimMode[0].toUpperCase()}${vimMode.slice(1)} mode`));
+    }
     tab.indicators.vimMode = vimMode;
     if (tab === tabs.active) indicators.render(tab.indicators);
   }
@@ -1313,6 +1559,22 @@ function acceptCompletion(tab) {
 }
 
 /** Closes the tab's menu, if open; the suggestion may show again. */
+/**
+ * Points screen readers from the input to the list open below the command line, and to its
+ * selected option, or to none (USA-05).
+ */
+function pointInput(list = null, selectedId = null) {
+  if (list) {
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-controls", list.id);
+  } else {
+    input.removeAttribute("aria-autocomplete");
+    input.removeAttribute("aria-controls");
+  }
+  if (selectedId) input.setAttribute("aria-activedescendant", selectedId);
+  else input.removeAttribute("aria-activedescendant");
+}
+
 function closeCompletion(tab) {
   if (!tab.completion) return;
   tab.completion = null;
@@ -1320,6 +1582,7 @@ function closeCompletion(tab) {
   if (completionView.owner === tab) {
     completionView.owner = null;
     overlays.hide("completion");
+    pointInput();
   }
   if (editsCommandLine(tab)) requestSuggestion(tab);
 }
@@ -1334,7 +1597,7 @@ function showCompletion(tab) {
   const layout = menuLayout(tab.completion);
   tab.completion.top = layout.top;
   completionView.owner = tab;
-  completionView.render(tab.completion, layout);
+  pointInput(completionView.element, completionView.render(tab.completion, layout));
   // One extra row covers the menu's padding and border.
   overlays.show("completion", completionView.element, { anchor: "below", height: layout.height + 1 });
 }
@@ -1611,6 +1874,7 @@ function closeSearch(tab) {
   if (historyView.owner === tab) {
     historyView.owner = null;
     overlays.hide("history");
+    pointInput();
   }
   // Opened with `/` from Vim's Normal mode, it goes back there.
   if (tab.vim?.leaveSearch(tab.commandLine) && editsCommandLine(tab)) showCommandLine(tab);
@@ -1628,7 +1892,7 @@ function showSearch(tab) {
   const layout = searchLayout(tab.search);
   tab.search.top = layout.top;
   historyView.owner = tab;
-  historyView.render(tab.search, layout);
+  pointInput(historyView.element, historyView.render(tab.search, layout));
   // One extra row covers the list's padding and border.
   overlays.show("history", historyView.element, { anchor: "below", height: layout.height + 1 });
 }
@@ -1713,6 +1977,8 @@ function runCommandLine(tab, { expand = true } = {}) {
   tab.entering = entering;
   if (scroll.active) resetScroll();
   tab.sends++;
+  // The shell echoes the command it runs, which isn't read back (USA-05).
+  tab.reader.echo.add(text);
   // Without an answer in time, the shell's own line editor takes the line and runs it. Should the
   // answer come after all, the backend has run the command at most once, as this prompt's.
   const late = setTimeout(() => {
@@ -1858,6 +2124,7 @@ function handOff(tab, key) {
 function sendLine(tab, action) {
   if (scroll.active) resetScroll();
   tab.sends++;
+  if (action.type === "handOff") tab.reader.echo.add(action.before + action.after);
   invoke("session_command_line", { id: tab.session, seq: tab.line.seq, action }).catch((error) => console.warn(error));
 }
 
@@ -2054,7 +2321,7 @@ function syncMenu() {
   const tab = tabs.active;
   if (!tab || !windowFocused) return;
   const available = !["unavailable", "off"].includes(tab.line.state);
-  invoke("menu_sync_tab", { available, on: !tab.commandLineOff }).catch(() => {});
+  invoke("menu_sync_tab", { available, on: !tab.commandLineOff, tabs: tabs.count }).catch(() => {});
 }
 
 // Copy mode (§4.7.2): ⌘⇧C, then Vim's keys move a cursor over the scrollback, search it, select
@@ -2086,6 +2353,7 @@ function leaveCopyMode(tab) {
   if (!tab?.copy) return;
   invoke("session_copy_mode", { id: tab.session, command: { type: "leave" } });
   endCopyMode(tab);
+  announcer.say("Copy mode off");
 }
 
 /** Copy mode is over here: keys go elsewhere from now on, before the session has said so. */
@@ -2105,17 +2373,23 @@ function endCopyMode(tab) {
 function copyKeyDown(tab, event, mode) {
   const taker = tab.copy.keys.takes(event, { optionAsMeta: mode.optionAsMeta });
   if (taker !== "copy") return false;
-  copyKeys(tab, tab.copy.keys.keydown(event));
+  copyKeys(tab, tab.copy.keys.keydown(event), event.key);
   return true;
 }
 
-/** Sends what copy mode's keys made of a key, text or a paste, in order. */
-function copyKeys(tab, { commands, leave }) {
+/**
+ * Sends what copy mode's keys made of a key, text or a paste, in order. `key` is the last key,
+ * for saying where the cursor went (USA-05).
+ */
+function copyKeys(tab, { commands, leave }, key = null) {
   for (const command of commands) {
     invoke("session_copy_mode", { id: tab.session, command }).catch((error) => console.warn(error));
   }
-  if (leave) endCopyMode(tab);
-  else showCopyState(tab);
+  if (commands.length) tab.copy.lastKey = key;
+  if (leave) {
+    endCopyMode(tab);
+    announcer.say(commands.some((command) => command.type === "yank") ? "Copied" : "Copy mode off");
+  } else showCopyState(tab);
 }
 
 /**
@@ -2127,13 +2401,36 @@ function copyFrame(tab, frame) {
   if (!copy) return null;
   const status = frame.copy;
   if (status?.seq === copy.seq) {
+    sayCopyMove(tab, copy.status, status, frame.offset !== tab.view.offset);
     copy.status = status;
     copy.confirmed = true;
     showCopyState(tab);
     return status;
   }
-  if (!status && copy.confirmed) endCopyMode(tab);
+  if (!status && copy.confirmed) {
+    endCopyMode(tab);
+    announcer.say("Copy mode off");
+  }
   return null;
+}
+
+/**
+ * Says where copy mode's cursor went, from `before` to `status`, once the frame showing it has
+ * painted (USA-05): copy mode is how the scrollback is read, a line, word or character at a time.
+ */
+function sayCopyMove(tab, before, status, scrolled) {
+  const key = tab.copy.lastKey;
+  tab.copy.lastKey = null;
+  const message = status.message && status.message !== before?.message ? status.message : null;
+  if (before && !key && !message) return;
+  afterPaint(() => {
+    const rows = tab.view.rowRuns;
+    let text = null;
+    if (!before) text = `Copy mode, ${rowText(rows[status.cursor[0]]) || "blank"}`;
+    else if (key) text = copyAnnouncement({ key, from: before.cursor, to: status.cursor, scrolled, rows });
+    text = [text, message].filter(Boolean).join(". ");
+    announcer.say(text);
+  });
 }
 
 /** Brings the indicator in line with copy mode (UI-05). */
@@ -2585,7 +2882,12 @@ const runAction = createActionRouter({
   "close-window": () => appWindow.close(),
   "prev-tab": () => cycleTab(-1),
   "next-tab": () => cycleTab(1),
-  selectTab: (index) => tabs.tabs[index] && activate(tabs.tabs[index].id),
+  "show-prev-tab": () => cycleTab(-1),
+  "show-next-tab": () => cycleTab(1),
+  "move-tab-to-new-window": () => {
+    if (tabs.count > 1) moveTabs([tabs.active], { kind: "newWindow", drop: null, grab: null });
+  },
+  selectTab: (index) => tabs.tabs.at(index) && activate(tabs.tabs.at(index).id),
   "move-tab-left": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) - 1),
   "move-tab-right": () => tabs.active && moveTab(tabs.activeId, tabs.indexOf(tabs.activeId) + 1),
   // In copy mode, keys don't edit the command line, and nothing is undone.
@@ -2603,6 +2905,13 @@ const runAction = createActionRouter({
   },
   "find-next": () => findBar.step(false),
   "find-previous": () => findBar.step(true),
+  // The scrollback from the keyboard (USA-01). Copy mode keeps its own view.
+  "scroll-to-top": () => scrollView({ to: "top" }),
+  "scroll-to-bottom": () => scrollView({ to: "bottom" }),
+  "page-up": () => scrollView({ to: "page-up" }),
+  "page-down": () => scrollView({ to: "page-down" }),
+  "line-up": () => scrollView({ delta: 1 }),
+  "line-down": () => scrollView({ delta: -1 }),
   "zoom-in": () => zoom("zoom-in"),
   "zoom-out": () => zoom("zoom-out"),
   "zoom-reset": () => zoom("zoom-reset"),
@@ -2616,7 +2925,13 @@ listenHere("menu-action", (event) => {
   splash?.dismiss();
   runAction(event.payload);
 });
-listenAll("appearance-changed", (event) => changeAppearance(document.documentElement, event.payload, document));
+listenAll("appearance-changed", (event) => {
+  changeAppearance(document.documentElement, event.payload, document);
+  const reading = event.payload?.screenReader === "on";
+  if (reading === screenReader) return;
+  screenReader = reading;
+  if (!composing && !typedText()) rest();
+});
 listenAll("keyboard-layout-changed", (event) => (keyboardLayout = event.payload));
 listenAll("keymap-changed", (event) => (keymap = event.payload));
 
@@ -2657,9 +2972,14 @@ listenAll("settings-changed", (event) => {
 // Start: the tabs of this window from the last quit (TERM-18), or one tab (TERM-01).
 
 const restore = init.restore ?? { tabs: [null], active: 0 };
-for (const cwd of restore.tabs) openTab({ cwd });
-const first = tabs.tabs[restore.active];
-if (first) activate(first.id);
+if (restore.adopt?.length) {
+  // A window opened for tabs moved from another (USA-02).
+  adoptTabs(restore.adopt, { activate: true });
+} else {
+  for (const cwd of restore.tabs) openTab({ cwd });
+  const first = tabs.tabs[restore.active];
+  if (first) activate(first.id);
+}
 
 if (splash) splashTab = tabs.active;
 

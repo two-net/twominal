@@ -102,8 +102,11 @@ const ACTIONS: &[Action] = &[
     custom("new-private-tab", "New Private Tab", TABS, Some("CmdOrCtrl+Shift+N")),
     custom("close-tab", "Close Tab", TABS, Some("CmdOrCtrl+W")),
     custom("close-window", "Close Window", TABS, Some("CmdOrCtrl+Shift+W")),
-    custom("prev-tab", "Previous Tab", TABS, Some("CmdOrCtrl+Shift+BracketLeft")),
-    custom("next-tab", "Next Tab", TABS, Some("CmdOrCtrl+Shift+BracketRight")),
+    custom("prev-tab", "Select Previous Tab", TABS, Some("CmdOrCtrl+Shift+BracketLeft")),
+    custom("next-tab", "Select Next Tab", TABS, Some("CmdOrCtrl+Shift+BracketRight")),
+    // macOS's own keys for a window's tabs (USA-02).
+    custom("show-prev-tab", "Show Previous Tab", TABS, Some("Ctrl+Shift+Tab")),
+    custom("show-next-tab", "Show Next Tab", TABS, Some("Ctrl+Tab")),
     custom("select-tab-1", "Go to Tab 1", TABS, Some("CmdOrCtrl+1")),
     custom("select-tab-2", "Go to Tab 2", TABS, Some("CmdOrCtrl+2")),
     custom("select-tab-3", "Go to Tab 3", TABS, Some("CmdOrCtrl+3")),
@@ -112,10 +115,14 @@ const ACTIONS: &[Action] = &[
     custom("select-tab-6", "Go to Tab 6", TABS, Some("CmdOrCtrl+6")),
     custom("select-tab-7", "Go to Tab 7", TABS, Some("CmdOrCtrl+7")),
     custom("select-tab-8", "Go to Tab 8", TABS, Some("CmdOrCtrl+8")),
-    custom("select-tab-9", "Go to Tab 9", TABS, Some("CmdOrCtrl+9")),
+    // As in Safari, ⌘9 goes to the last tab, however many there are.
+    custom("select-tab-9", "Go to Last Tab", TABS, Some("CmdOrCtrl+9")),
     custom("move-tab-left", "Move Tab Left", TABS, None),
     custom("move-tab-right", "Move Tab Right", TABS, None),
-    custom("always-show-tab-bar", "Always Show Tab Bar", TABS, None),
+    custom("move-tab-to-new-window", "Move Tab to New Window", TABS, None),
+    custom("merge-all-windows", "Merge All Windows", TABS, None),
+    // The Always Show Tab Bar setting (UI-02), as macOS's Show Tab Bar / Hide Tab Bar.
+    custom("always-show-tab-bar", "Show Tab Bar", TABS, Some("CmdOrCtrl+Shift+T")),
     custom("theme-system", "Theme: System", APP, None),
     custom("theme-dark", "Theme: Dark", APP, None),
     custom("theme-light", "Theme: Light", APP, None),
@@ -144,6 +151,15 @@ const ACTIONS: &[Action] = &[
     custom("zoom-reset", "Actual Size", TERMINAL, Some("CmdOrCtrl+0")),
     // Opens Settings ▸ Text.
     custom("font-settings", "Font…", TERMINAL, None),
+    // The scrollback from the keyboard (USA-01), with Terminal.app's keys.
+    custom("scroll-to-top", "Scroll to Top", TERMINAL, Some("CmdOrCtrl+Home")),
+    custom("scroll-to-bottom", "Scroll to Bottom", TERMINAL, Some("CmdOrCtrl+End")),
+    custom("page-up", "Page Up", TERMINAL, Some("CmdOrCtrl+PageUp")),
+    custom("page-down", "Page Down", TERMINAL, Some("CmdOrCtrl+PageDown")),
+    custom("line-up", "Line Up", TERMINAL, Some("CmdOrCtrl+Alt+PageUp")),
+    custom("line-down", "Line Down", TERMINAL, Some("CmdOrCtrl+Alt+PageDown")),
+    // The notice of invalid settings (SET-03), from the keyboard (USA-01).
+    custom("hide-settings-notice", "Hide Settings Notice", APP, None),
     key("accept-suggestion", "Accept Suggestion", "→, End or ⌃F", &["Right", "End", "Ctrl+F"]),
     key("accept-word", "Accept Next Word of Suggestion", "⌥→", &["Alt+Right"]),
     key("complete", "Complete / Next Candidate", "⇥", &["Tab"]),
@@ -655,6 +671,55 @@ mod tests {
                 panic!("{}: {accelerator:?} does not parse: {err}", binding.id)
             });
             assert!(seen.insert(parsed), "{} reuses {accelerator}", binding.id);
+        }
+    }
+
+    #[test]
+    fn default_shortcuts_are_the_ones_mac_apps_use() {
+        // USA-02: the standard keys, the ones Terminal.app and Safari use for windows and tabs,
+        // and Terminal.app's for scrolling.
+        let bindings = bindings(&BTreeMap::new());
+        for (id, keys) in [
+            ("settings", "⌘,"),
+            ("new-window", "⌘N"),
+            ("new-tab", "⌘T"),
+            ("close-tab", "⌘W"),
+            ("close-window", "⇧⌘W"),
+            ("minimize", "⌘M"),
+            ("fullscreen", "⌃⌘F"),
+            ("hide", "⌘H"),
+            ("quit", "⌘Q"),
+            ("copy", "⌘C"),
+            ("paste", "⌘V"),
+            ("select-all", "⌘A"),
+            ("undo", "⌘Z"),
+            ("redo", "⇧⌘Z"),
+            ("find", "⌘F"),
+            ("find-next", "⌘G"),
+            ("find-previous", "⇧⌘G"),
+            ("show-next-tab", "⌃⇥"),
+            ("show-prev-tab", "⌃⇧⇥"),
+            ("next-tab", "⇧⌘]"),
+            ("prev-tab", "⇧⌘["),
+            ("select-tab-1", "⌘1"),
+            ("select-tab-9", "⌘9"),
+            ("always-show-tab-bar", "⇧⌘T"),
+            ("zoom-reset", "⌘0"),
+            ("scroll-to-top", "⌘↖"),
+            ("scroll-to-bottom", "⌘↘"),
+            ("page-up", "⌘⇞"),
+            ("page-down", "⌘⇟"),
+        ] {
+            assert_eq!(find(&bindings, id).display.as_deref(), Some(keys), "{id}");
+        }
+        assert_eq!(find(&bindings, "select-tab-9").label, "Go to Last Tab");
+        assert_eq!(find(&bindings, "show-next-tab").label, "Show Next Tab");
+        for id in ["move-tab-to-new-window", "merge-all-windows"] {
+            assert_eq!(
+                find(&bindings, id).kind,
+                Kind::Custom,
+                "{id} can be given a key"
+            );
         }
     }
 

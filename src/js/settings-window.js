@@ -5,10 +5,12 @@
 // their sections come from the backend's field table, so the window, the file and the README list
 // the same ones. Edits made to the file elsewhere show here as they apply.
 
+import { tabIndexFor } from "./actions.js";
 import { changeAppearance } from "./appearance.js";
 import { confirmDialog } from "./dialogs.js";
 import { familyOptions, formatFeatures, isFeatureTag, parseFeatures } from "./fonts.js";
 import { currentWindow, invoke, listenAll, listenHere } from "./ipc.js";
+import { menuKey } from "./keys.js";
 import { AbbreviationsEditor, FontPreview, ShortcutsEditor } from "./settings-editors.js";
 import {
   abbreviationRows,
@@ -313,7 +315,7 @@ function shortcutsControl(field) {
   control.element.append(element("span", "label", field.label));
   const intro = element("p", "help");
   intro.innerHTML =
-    "Click a shortcut, then press the keys for its new one. <kbd>⎋</kbd> stops recording, and <kbd>⌫</kbd> removes the shortcut. " +
+    "Choose a shortcut, then press the keys for its new one. <kbd>⎋</kbd> stops recording, and <kbd>⌫</kbd> removes the shortcut. " +
     "The keys of macOS’s own menu items and of the command line can’t be changed here.";
   control.element.append(intro);
   shortcuts.editor = new ShortcutsEditor(control.element, {
@@ -600,12 +602,15 @@ const EDIT = {
   "close-window": () => currentWindow().close(),
   "prev-tab": () => stepSection(-1),
   "next-tab": () => stepSection(1),
+  "show-prev-tab": () => stepSection(-1),
+  "show-next-tab": () => stepSection(1),
 };
 
 function runAction(id) {
-  const section = /^select-tab-([1-9])$/.exec(id);
-  if (section) {
-    const target = state.sections[Number(section[1]) - 1];
+  // ⌘1 to ⌘8 pick a section, and ⌘9 the last, as for tabs.
+  const index = tabIndexFor(id);
+  if (index !== null) {
+    const target = state.sections.at(index);
     if (target) showSection(target.key, true);
     return;
   }
@@ -619,6 +624,15 @@ render();
 showSection(root.dataset.section ?? "general", true);
 
 listenHere("menu-action", (event) => runAction(event.payload));
+// A menu item's ⌃ or ⌥ shortcut, such as ⌃⇥ for the next section, which the menu itself never
+// hears (USA-02). Not while a shortcut is recorded, which takes every key first.
+addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+  const id = menuKey(event, state.bindings);
+  if (!id) return;
+  event.preventDefault();
+  invoke("menu_key", { id }).catch((error) => console.warn(error));
+});
 listenHere("settings-show-section", (event) => showSection(event.payload, true));
 listenHere("keymap-recorded", (event) => shortcuts.editor?.recorded(event.payload));
 listenAll("appearance-changed", (event) => changeAppearance(root, event.payload, document));

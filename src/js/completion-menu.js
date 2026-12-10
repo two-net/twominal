@@ -214,6 +214,7 @@ export class CompletionMenuView {
     this.owner = null;
     this.element = document.createElement("div");
     this.element.className = "completion-menu";
+    this.element.id = "completions";
     this.element.setAttribute("role", "listbox");
     this.element.setAttribute("aria-label", "Completions");
     this.element.addEventListener("mousedown", (event) => {
@@ -223,11 +224,15 @@ export class CompletionMenuView {
     });
   }
 
-  /** Draws `menu` as `layout` lays it out. */
+  /**
+   * Draws `menu` as `layout` lays it out. Returns the id of the selected option, for the input
+   * to point screen readers to (USA-05), or null.
+   */
   render(menu, layout) {
     const doc = this.document;
     const element = this.element;
     element.replaceChildren();
+    let selectedId = null;
     element.style.setProperty("--column", layout.width);
     element.style.setProperty("--name", layout.nameWidth);
     element.style.setProperty("--columns", layout.columns);
@@ -236,7 +241,7 @@ export class CompletionMenuView {
       empty.className = "completion-note";
       empty.textContent = "No matches";
       element.append(empty);
-      return;
+      return null;
     }
     for (const cells of layout.rows) {
       const row = doc.createElement("div");
@@ -246,9 +251,14 @@ export class CompletionMenuView {
         item.className = `completion-item kind-${menu.items[cell.index].kind}`;
         item.setAttribute("role", "option");
         item.dataset.index = cell.index;
+        // By its place in the list, so the id changes as the selection moves, and a screen
+        // reader says which of how many it is though only some show.
+        item.id = `completion-option-${cell.index}`;
+        item.setAttribute("aria-setsize", String(menu.total ?? menu.items.length));
+        item.setAttribute("aria-posinset", String(cell.index + 1));
         const selected = cell.index === menu.selected;
         item.setAttribute("aria-selected", String(selected));
-        if (selected) item.id = "completion-selected";
+        if (selected) selectedId = item.id;
         const name = doc.createElement("span");
         name.className = "completion-name";
         name.textContent = cell.name;
@@ -263,12 +273,12 @@ export class CompletionMenuView {
       }
       element.append(row);
     }
-    element.setAttribute("aria-activedescendant", "completion-selected");
     if (layout.more) {
       const more = doc.createElement("div");
       more.className = "completion-note";
       more.textContent = moreText(layout.more);
       element.append(more);
     }
+    return selectedId;
   }
 }

@@ -166,6 +166,16 @@ export function failureTitle(cause) {
   return cause.failed ? "This tab stopped" : "The shell didn’t start";
 }
 
+/**
+ * Where Tab (or ⇧Tab, `back`) moves focus among `count` controls from the one at `index`, going
+ * round at either end; from none, to the first or last. Null when there are none.
+ */
+export function nextFocus(index, count, back = false) {
+  if (count <= 0) return null;
+  if (index < 0) return back ? count - 1 : 0;
+  return (index + (back ? count - 1 : 1)) % count;
+}
+
 /** The text of a row of runs, with blank cells as spaces and trailing blanks trimmed. */
 export function rowText(runs) {
   let text = "";
@@ -289,6 +299,9 @@ export class TerminalView {
     this.shownSuggestion = null;
     this.suggestionSince = 0;
     this.grid.append(this.edges.above, this.edges.below, this.lineElement, this.marks, this.cursorElement);
+    // Screen readers read the screen's text instead, a line to a row (USA-05): what is drawn is
+    // hidden from them, so nothing is read twice, the cursor's character included.
+    for (const drawn of [this.lineElement, this.marks, this.cursorElement]) drawn.setAttribute("aria-hidden", "true");
     this.element.append(this.grid);
     parent.append(this.element);
 
@@ -310,6 +323,8 @@ export class TerminalView {
      */
     this.commandLine = null;
     this.lineLayout = null;
+    /** The rows the command line is drawn over: `row → {start, end, runs}`, the cells it covers. */
+    this.lineCovers = new Map();
     /** The shape the command line's cursor takes, such as Vim mode's (VIM-04), or null for the frame's. */
     this.lineShape = null;
     /** Copy mode's `{cursor: [row, col], …}` while it is on (VIM-10): its cursor is the one drawn. */
@@ -403,6 +418,7 @@ export class TerminalView {
   drawCommandLine() {
     const line = this.commandLine;
     const anchor = this.frameCursor;
+    this.lineCovers = new Map();
     if (!line || !anchor) {
       this.lineLayout = null;
       this.lineElement.replaceChildren();
@@ -422,6 +438,7 @@ export class TerminalView {
       const start = i === 0 ? col : 0;
       const textEnd = runs.length ? runs.at(-1)[0] + runCells(runs.at(-1)) : start;
       const end = i > 0 || textEnd >= rightPrompt - 1 ? this.cols : textEnd;
+      this.lineCovers.set(row + i, { start, end: Math.max(start, end), runs });
       const element = document.createElement("div");
       element.className = "row command-line-row";
       element.style.setProperty("--row", String(row + i));
@@ -568,6 +585,7 @@ export class TerminalView {
     while (this.rowElements.length < count) {
       const row = document.createElement("div");
       row.className = "row";
+      row.setAttribute("aria-hidden", "true");
       row.style.setProperty("--row", String(this.rowElements.length));
       this.grid.insertBefore(row, this.marks);
       this.rowElements.push(row);
@@ -755,6 +773,16 @@ export class TerminalView {
       buttons.append(button);
     });
     failure.append(buttons);
+    // Tab and ⇧Tab go round its buttons (USA-01), whether or not macOS's Keyboard navigation
+    // lets Tab reach buttons: the terminal behind it takes no keys.
+    failure.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab" || event.metaKey || event.ctrlKey || event.altKey) return;
+      const all = [...buttons.querySelectorAll("button")];
+      const next = nextFocus(all.indexOf(document.activeElement), all.length, event.shiftKey);
+      if (next === null) return;
+      event.preventDefault();
+      all[next].focus();
+    });
     this.grid.hidden = true;
     this.element.append(failure);
     this.failure = failure;
