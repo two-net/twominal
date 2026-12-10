@@ -97,7 +97,7 @@ Everything can be done from the keyboard (USA-01). Tab belongs to the terminal a
 | ⌘-clicking a link | `gx` in copy mode, twice |
 | The completion menu | ⇥, ⇧⇥, the arrow keys and ↩ |
 | The settings notice | ⌘, opens Settings where the first problem is; View ▸ Hide Settings Notice puts it away |
-| A failed tab's buttons | ⇥ and ⇧⇥ go between Restart, Show Report and Open Settings |
+| A failed tab's buttons | ⇥ and ⇧⇥ go between them: Retry, Choose Another Shell… and Open Settings when the shell didn't start; Restart and Show Report when it crashed |
 
 In the Settings window, ⇥ and ⇧⇥ move through the controls. While the Mac's Keyboard navigation setting (System Settings ▸ Keyboard) is off, macOS leaves some of them, such as buttons, to ⌥⇥. The arrow keys move through its sections, and ⌘1 – ⌘8 go straight to one.
 
