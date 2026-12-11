@@ -17,10 +17,19 @@ test("the bundle names the oldest macOS it opens on", () => {
   assert.match(String(minimum), /^\d+\.\d+$/, "bundle.macOS.minimumSystemVersion in tauri.conf.json");
 });
 
-test("the macOS release before this Mac's is supported (POR-01)", { skip: platform() !== "darwin" }, () => {
+// The current release is this Mac's or a newer one: CI's runners keep to the one before for
+// months. Apple names each September's release after the next year, as macOS 26 in 2025, so
+// from October on, the next year's is current.
+const currentRelease = (running) => {
+  const now = new Date();
+  return Math.max(major(running), now.getFullYear() - 2000 + (now.getMonth() >= 9 ? 1 : 0));
+};
+
+test("the macOS release before the current one is supported (POR-01)", { skip: platform() !== "darwin" }, () => {
   const running = execFileSync("/usr/bin/sw_vers", ["-productVersion"], { encoding: "utf8" }).trim();
-  const previous = major(running) - 1;
-  assert.ok(major(minimum) <= previous, `the minimum, macOS ${minimum}, leaves out macOS ${previous}, the release before ${running}`);
+  const current = currentRelease(running);
+  const previous = current - 1;
+  assert.ok(major(minimum) <= previous, `the minimum, macOS ${minimum}, leaves out macOS ${previous}, the release before macOS ${current}`);
 });
 
 test("the README names the oldest macOS supported", () => {
