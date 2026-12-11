@@ -7,7 +7,14 @@ A terminal for macOS, Linux and Windows, for the account's shell, usually zsh or
   <img src="tests/screenshots/light-sample@2x.png" width="800" alt="A Twominal window showing the 16 colours, the 256-colour cube, true colour, text attributes, underline styles, ligatures, and box drawing, above a highlighted zsh command line with a history suggestion in grey and an INSERT indicator for Vim mode">
 </picture>
 
-The screenshot is a screenshot test's reference, in the reader's theme, so `capture.mjs --update` keeps it current.
+At launch, the splash screen shows while the shell starts:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="tests/screenshots/dark-splash@2x.png">
+  <img src="tests/screenshots/light-splash@2x.png" width="800" alt="Twominal's splash screen: the logo, a prompt chevron and a cursor on a rounded tile, above the name twominal in monospace with a block cursor after it, and the version at the bottom">
+</picture>
+
+The screenshots are screenshot tests' references, in the reader's theme, so `capture.mjs --update` keeps them current.
 
 Tauri v2, with Rust in `src-tauri/` and plain HTML, CSS, and JavaScript in `src/`. Building needs no Node toolchain. Requirements and acceptance tests are in [SRS.md](SRS.md).
 

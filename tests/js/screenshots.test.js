@@ -161,7 +161,7 @@ test("images of different sizes don't match", () => {
 
 test("the command line: defaults, flags, options and cases", () => {
   const all = Object.keys(CASES);
-  assert.deepEqual(all, ["dark-sample", "light-sample", "dark-menu", "light-menu", "plain"]);
+  assert.deepEqual(all, ["dark-sample", "light-sample", "dark-menu", "light-menu", "plain", "dark-splash", "light-splash"]);
   assert.deepEqual(parseArgs([]), { build: true, binary: null, update: false, tolerance: 0.05, cases: all, help: false });
   assert.equal(parseArgs(["--no-build"]).build, false);
   assert.deepEqual(parseArgs(["--binary", "/tmp/old/twominal"]), {
@@ -213,10 +213,10 @@ test("the app's own themes have a background each, and they differ", () => {
   assert.notEqual(dark["term-bg"], light["term-bg"]);
 });
 
-test("each case's settings: no splash, no animation, and AT-18's features off in plain", () => {
+test("each case's settings: the splash only in the splash cases, no animation, and AT-18's features off in plain", () => {
   for (const [name, kase] of Object.entries(CASES)) {
     const text = settingsFor(kase);
-    assert.match(text, /show-splash = false/, name);
+    assert.match(text, new RegExp(`show-splash = ${name.endsWith("-splash")}`), name);
     assert.match(text, /always-show-tab-bar = true/, name);
     assert.match(text, /animations = "off"/, name);
     assert.match(text, new RegExp(`theme = "${kase.theme}"`), name);
@@ -227,6 +227,8 @@ test("each case's settings: no splash, no animation, and AT-18's features off in
   }
   assert.equal(CASES["dark-sample"].theme, "dark");
   assert.equal(CASES["light-menu"].theme, "light");
+  assert.equal(CASES["dark-splash"].theme, "dark");
+  assert.equal(CASES["light-splash"].theme, "light");
 });
 
 test("references are named by case and display scale", () => {

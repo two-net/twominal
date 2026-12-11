@@ -8,6 +8,8 @@
 //   dark-menu, light-menu       the completion menu, for `twdemo-` and Tab
 //   plain                       the splash, animation, smart command line and Vim mode all off:
 //                               a command's output, ⌃C stopping `sleep 30`, and the screen
+//   dark-splash, light-splash   the splash screen at launch, held by a shell slow to start; it
+//                               shows the version, so a new version needs --update
 //
 //   node tests/screenshots/capture.mjs [--no-build] [--binary PATH] [--update]
 //                                      [--tolerance PERCENT] [case ...]
@@ -55,6 +57,8 @@ import {
   waitFor,
   waitForWindow,
 } from "../harness.mjs";
+import { MOTION } from "../../src/js/motion.js";
+import { SPLASH } from "../../src/js/splash.js";
 import { compare, decode, encode, equal } from "./png.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -82,6 +86,8 @@ export const CASES = {
   "dark-menu": { theme: "dark", drive: openMenu },
   "light-menu": { theme: "light", drive: openMenu },
   plain: { theme: "dark", plain: true, drive: plainTerminal },
+  "dark-splash": { theme: "dark", splash: true },
+  "light-splash": { theme: "light", splash: true },
 };
 
 const USAGE = `usage: node tests/screenshots/capture.mjs [--no-build] [--binary PATH] [--update] [--tolerance PERCENT] [case ...]
@@ -161,9 +167,9 @@ export function themeSource() {
 export const referenceName = (name, scale) => `${name}@${scale}x.png`;
 
 /** settings.toml for a case. */
-export function settingsFor({ theme, plain = false }) {
+export function settingsFor({ theme, plain = false, splash = false }) {
   let text = `[general]
-show-splash = false
+show-splash = ${splash}
 always-show-tab-bar = true
 
 [appearance]
@@ -346,14 +352,24 @@ function increaseContrast() {
   }
 }
 
+/** Captures window `id` as it is, in the display's colours, to `raw`. */
+function captureRaw(id, raw) {
+  execFileSync("/usr/sbin/screencapture", ["-x", "-o", "-l", String(id), raw], { stdio: "ignore" });
+  if (!fs.existsSync(raw)) throw new Error("screencapture made no image: is Screen Recording allowed?");
+}
+
+/** The capture at `raw`, in sRGB. */
+function inSrgb(raw) {
+  const srgb = raw.replace(/raw-(\d+)\.png$/, "srgb-$1.png");
+  execFileSync("/usr/bin/sips", ["--matchTo", SRGB, raw, "--out", srgb], { stdio: "ignore" });
+  return decode(fs.readFileSync(srgb));
+}
+
 /** One capture of window `id`, in sRGB. */
 function captureOnce(id, dir, n) {
   const raw = path.join(dir, `raw-${n}.png`);
-  const srgb = path.join(dir, `srgb-${n}.png`);
-  execFileSync("/usr/sbin/screencapture", ["-x", "-o", "-l", String(id), raw], { stdio: "ignore" });
-  if (!fs.existsSync(raw)) throw new Error("screencapture made no image: is Screen Recording allowed?");
-  execFileSync("/usr/bin/sips", ["--matchTo", SRGB, raw, "--out", srgb], { stdio: "ignore" });
-  return decode(fs.readFileSync(srgb));
+  captureRaw(id, raw);
+  return inSrgb(raw);
 }
 
 /**
@@ -380,6 +396,62 @@ async function captureStable(pid, window, dir) {
   throw new Error(`the window didn't hold still for two captures in a row, in ${CAPTURES}${why}`);
 }
 
+/** How long after the page's first frame the window shows it, at most. */
+const SHOWN_WITHIN = 100;
+/**
+ * When the splash's entrance has ended, in ms from its first frame (SPL-01). With Animations off
+ * its delays still hold: the version and the cursor come in late.
+ */
+export const SPLASH_SETTLED = Math.max(
+  MOTION.SPLASH.LOGO_MS,
+  MOTION.SPLASH.TYPE_DELAY_MS + MOTION.SPLASH.TYPE_MS,
+  MOTION.SPLASH.VERSION_DELAY_MS + MOTION.SPLASH.VERSION_MS,
+  MOTION.SPLASH.CURSOR_DELAY_MS,
+);
+
+/**
+ * The splash cases: the splash at a cold start, which stays until the shell is ready but 2 s at
+ * most (SPL-03). The shell here takes longer, and with Animations off the splash stands still
+ * once its entrance has ended. The window is captured throughout, as fast as it can be, and the
+ * last two captures in a row the same are taken from those between that end and the splash's
+ * closing, by the times the page recorded.
+ */
+async function captureSplash(app, window, log, dir) {
+  const pid = app.child.pid;
+  if (!activate(pid)) throw new Error("Twominal couldn't be brought to the front to capture it");
+  const shots = [];
+  const until = Date.now() + SPLASH.MAX_MS + 1000;
+  for (let n = 0; Date.now() < until; n++) {
+    const raw = path.join(dir, `raw-${n}.png`);
+    const start = Date.now();
+    try {
+      captureRaw(window.id, raw);
+    } catch {
+      // The window may be still opening.
+      continue;
+    }
+    shots.push({ raw, start, end: Date.now() });
+  }
+  if (frontmost() !== pid) throw new Error("another app took the front while the splash was captured");
+  // The page writes what it recorded every 2 s. Its times count from the app's launch.
+  const firstFrame = await waitFor(log, mark("first-frame"), 5000, app);
+  const closed = await waitFor(log, mark("splash-closed"), 5000, app);
+  const from = app.launched + firstFrame.t + SPLASH_SETTLED + SHOWN_WITHIN;
+  const to = app.launched + closed.t;
+  const during = shots.filter((shot) => shot.start >= from && shot.end <= to);
+  let previous = null;
+  let found = null;
+  for (const shot of during) {
+    const image = decode(fs.readFileSync(shot.raw));
+    if (previous && equal(previous, image)) found = shot;
+    previous = image;
+  }
+  if (found) return { image: inSrgb(found.raw), captures: shots.length };
+  throw new Error(
+    `the splash didn't hold still for two captures in a row while it was up: ${during.length} of ${shots.length} captures came between the end of its entrance and its closing, ${closed.t - firstFrame.t} ms after its first frame`,
+  );
+}
+
 /** The pixel where the terminal's background shows, and how far it is from `expected`. */
 export function backgroundCheck(image, scale, expected) {
   const x = image.width - Math.round(BACKGROUND_AT.right * scale);
@@ -402,7 +474,9 @@ async function runCase(name, { binary, identifier }, dir, track) {
     parent: fs.realpathSync(os.tmpdir()),
     settings: settingsFor(kase),
     frame: FRAME,
-    zshrc: ZSHRC,
+    // The splash stays until the shell is ready, or its deadline: a program the startup files
+    // run holds the shell back, and it is a zsh, which the title names as it would the shell.
+    zshrc: kase.splash ? `zsh -fc 'sleep ${(SPLASH.MAX_MS + 3000) / 1000}; :'\n${ZSHRC}` : ZSHRC,
     files: {
       // No "Last login" line, whose time and terminal change.
       ".hushlogin": "",
@@ -413,6 +487,14 @@ async function runCase(name, { binary, identifier }, dir, track) {
   const app = launch(binary, home, { env: caseEnv(home) });
   track({ app, home });
   try {
+    if (kase.splash) {
+      const { image, captures } = await captureSplash(app, await waitForWindow(app), home.log, dir);
+      // Found as it came on screen, the window may have been still opening.
+      const window = appWindow(app.child.pid);
+      if (!window) throw new Error("the window went away after the splash");
+      const scale = Math.round((image.width / window.width) * 100) / 100;
+      return { image, captures, scale, hover: pointerOver(window), window: { width: window.width, height: window.height } };
+    }
     await waitFor(home.log, mark("ready"), 20_000, app);
     const window = await waitForWindow(app);
     // The prompt's names and the history load as it comes.

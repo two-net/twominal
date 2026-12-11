@@ -130,6 +130,7 @@ let splashTab = null;
 if (init.splash) {
   splashElement.querySelector(".splash-version").textContent = `Version ${init.version}`;
   splash = new Splash(splashElement);
+  splash.closed.then(() => perf.mark("splash-closed"));
 } else {
   splashElement.remove();
   delete document.documentElement.dataset.splash;

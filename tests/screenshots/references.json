@@ -15,6 +15,14 @@
       "height": 560
     }
   },
+  "dark-splash": {
+    "macOS": "27.2.1 (26B131)",
+    "scale": 2,
+    "window": {
+      "width": 800,
+      "height": 560
+    }
+  },
   "light-menu": {
     "macOS": "27.2.1 (26B131)",
     "scale": 2,
@@ -24,6 +32,14 @@
     }
   },
   "light-sample": {
+    "macOS": "27.2.1 (26B131)",
+    "scale": 2,
+    "window": {
+      "width": 800,
+      "height": 560
+    }
+  },
+  "light-splash": {
     "macOS": "27.2.1 (26B131)",
     "scale": 2,
     "window": {
