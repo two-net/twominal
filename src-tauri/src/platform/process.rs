@@ -59,17 +59,33 @@ pub fn run(
 mod tests {
     use super::*;
 
+    /// `script` for the system's own shell: `cmd.exe` on Windows, else `/bin/sh`.
+    fn shell(script: &str) -> Command {
+        let mut command;
+        if cfg!(windows) {
+            command = Command::new("cmd.exe");
+            command.arg("/c");
+        } else {
+            command = Command::new("/bin/sh");
+            command.arg("-c");
+        }
+        command.arg(script);
+        command
+    }
+
     #[test]
     fn output_comes_back_and_slow_commands_are_killed() {
-        let mut echo = Command::new("/bin/echo");
-        echo.arg("hi");
-        let out = output_with_timeout(echo, Duration::from_secs(10)).unwrap();
-        assert_eq!(out, b"hi\n");
-        let failing = Command::new("/usr/bin/false");
-        assert!(output_with_timeout(failing, Duration::from_secs(10)).is_err());
-        let mut sleep = Command::new("/bin/sleep");
-        sleep.arg("5");
-        let err = output_with_timeout(sleep, Duration::from_millis(50)).unwrap_err();
+        let out = output_with_timeout(shell("echo hi"), Duration::from_secs(10)).unwrap();
+        let hi: &[u8] = if cfg!(windows) { b"hi\r\n" } else { b"hi\n" };
+        assert_eq!(out, hi);
+        assert!(output_with_timeout(shell("exit 1"), Duration::from_secs(10)).is_err());
+        // Five seconds; `timeout` on Windows refuses to run without a console to read.
+        let slow = if cfg!(windows) {
+            "ping -n 6 127.0.0.1"
+        } else {
+            "sleep 5"
+        };
+        let err = output_with_timeout(shell(slow), Duration::from_millis(50)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

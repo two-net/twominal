@@ -510,10 +510,9 @@ mod tests {
         let text = fs::read_to_string(&report).unwrap();
         assert!(text.contains("Thread: session-7"), "{text}");
         assert!(text.contains("Message: a bug in session 7"), "{text}");
-        assert!(
-            text.contains("Location: src/platform/reports.rs:"),
-            "{text}"
-        );
+        // The location is written as the system writes paths, with backslashes on Windows.
+        let location = ["src", "platform", "reports.rs:"].join(std::path::MAIN_SEPARATOR_STR);
+        assert!(text.contains(&format!("Location: {location}")), "{text}");
         assert!(text.contains("Backtrace:"), "{text}");
         assert_eq!(reports(&dir).len(), 1);
     }

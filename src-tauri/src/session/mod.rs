@@ -3539,20 +3539,19 @@ mod tests {
     }
 
     /// Pastes into a program that reads the terminal raw, having asked for bracketed paste if
-    /// `bracketed`: the events that came of each paste, and what the program read, Returns as `R`
-    /// and ESC as `E`.
+    /// `bracketed`: the confirmations the pastes asked for, and what the program read, Returns
+    /// as `R` and ESC as `E`.
     fn pasted(bracketed: bool, pastes: &[(&str, bool)]) -> (Vec<SessionEvent>, String) {
         let sessions = Sessions::default();
         let mode = if bracketed { r"\033[?2004h" } else { "" };
+        // The program reads up to a line feed, which no paste sends: their line endings are
+        // Returns. So it reads all the pastes sent, however late they come.
         let rx = spawn(
             &sessions,
             "/bin/sh",
             &[
                 "-c",
-                &format!(
-                    "stty raw -echo min 0 time 10; printf '{mode}ready'; sleep 0.5; \
-                     dd bs=1000 count=1 2>/dev/null | tr '\\r\\033' 'RE'"
-                ),
+                &format!("stty raw -echo; printf '{mode}ready'; head -n 1 | tr '\\r\\033' 'RE'"),
             ],
         );
         let text = |frame: &Frame| -> String {
@@ -3563,7 +3562,6 @@ mod tests {
                 .collect()
         };
         frame_where(&rx, |frame| text(frame).contains("ready"));
-        let mut events = Vec::new();
         for &(paste, confirmed) in pastes {
             sessions
                 .send(
@@ -3574,14 +3572,16 @@ mod tests {
                     },
                 )
                 .unwrap();
-            // An event comes back at once, if any does.
-            while let Ok(event) = rx.recv_timeout(Duration::from_millis(100)) {
-                if matches!(event, SessionEvent::ConfirmPaste { .. }) {
-                    events.push(event);
-                }
-            }
         }
-        (events, collect_until_exit(&rx).0)
+        // Written after the pastes, as the worker takes its messages in order.
+        sessions.send(1, WorkerMsg::Input(b"\n".to_vec())).unwrap();
+        let mut asked = Vec::new();
+        let (read, _) = collect_until_exit_with(&rx, |event| {
+            if matches!(event, SessionEvent::ConfirmPaste { .. }) {
+                asked.push(event);
+            }
+        });
+        (asked, read)
     }
 
     #[test]

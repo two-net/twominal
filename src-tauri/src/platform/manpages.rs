@@ -3,7 +3,7 @@
 //! Every step has a time limit, since `man` may search slow file systems (SCL-09). `man -w`
 //! itself takes a tenth of a second on macOS, too slow to ask about every command in a
 //! completion menu, so callers can also find pages themselves: in the directories `manpath`
-//! names, by file name (`page_name`).
+//! names, by file name (`page_name`). Windows has no manual pages, so nothing is found there.
 
 use std::ffi::OsStr;
 use std::io;
@@ -35,7 +35,7 @@ pub fn locate(command: &str, path_env: Option<&OsStr>, timeout: Duration) -> Opt
         && command
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'));
-    if !plain {
+    if !plain || cfg!(windows) {
         return None;
     }
     let mut man = Command::new("/usr/bin/man");
@@ -56,6 +56,9 @@ pub fn locate(command: &str, path_env: Option<&OsStr>, timeout: Duration) -> Opt
 
 /// The directories `man` searches, in order, as `manpath` derives them from `path_env`.
 pub fn search_path(path_env: Option<&OsStr>, timeout: Duration) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
     let mut manpath = Command::new("/usr/bin/manpath");
     if let Some(path) = path_env {
         manpath.env("PATH", path);
@@ -170,6 +173,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn gzipped_pages_are_decompressed() {
         let dir = std::env::temp_dir().join(format!("twominal-man-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -198,7 +202,11 @@ mod tests {
     #[test]
     fn search_path_lists_directories() {
         let dirs = search_path(None, TIMEOUT);
-        assert!(!dirs.is_empty() && dirs.iter().all(|dir| dir.is_absolute()));
+        if cfg!(windows) {
+            assert_eq!(dirs, Vec::<PathBuf>::new());
+        } else {
+            assert!(!dirs.is_empty() && dirs.iter().all(|dir| dir.is_absolute()));
+        }
     }
 
     #[test]

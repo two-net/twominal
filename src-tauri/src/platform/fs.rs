@@ -935,28 +935,123 @@ pub fn watch_file(path: PathBuf, on_change: impl Fn() + Send + 'static) -> io::R
 }
 
 /// As the macOS `watch_file`, with `ReadDirectoryChangesW` on the file's folder, which reports
-/// writes, renames, creation and deletion by name.
+/// writes, renames, creation and deletion by name. Windows hears of changes only from the first
+/// read on, so that read starts before this returns, and the thread waits for it to end.
 #[cfg(windows)]
 pub fn watch_file(path: PathBuf, on_change: impl Fn() + Send + 'static) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NOTIFY_ENUM_DIR, HANDLE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-        FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
+    use windows::Win32::System::Threading::CreateEventW;
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-    /// The folder's handle, which the watching thread owns and closes when it ends.
-    struct Folder(HANDLE);
-    // SAFETY: a file handle may be used and closed on any thread.
-    unsafe impl Send for Folder {}
-    impl Drop for Folder {
+    /// The folder's handle and a read of its changes, which the watching thread owns and closes
+    /// when it ends. Windows writes into `overlapped` and `buf` while a read is under way, so they
+    /// stay where they are, in a box, until it has ended.
+    struct Watch {
+        folder: HANDLE,
+        overlapped: OVERLAPPED,
+        /// Whether a read has started and not yet ended.
+        reading: bool,
+        // Aligned for the records' headers.
+        buf: [u32; 4096],
+    }
+    // SAFETY: file and event handles may be used and closed on any thread.
+    unsafe impl Send for Watch {}
+    impl Drop for Watch {
         fn drop(&mut self) {
-            // SAFETY: opened below, closed once.
-            let _ = unsafe { CloseHandle(self.0) };
+            if self.reading {
+                // A read under way could still write into the box: it is ended first.
+                // SAFETY: `overlapped` is the read's, and is waited for before it goes.
+                unsafe {
+                    let _ = CancelIoEx(self.folder, Some(&self.overlapped));
+                }
+                let _ = self.wait();
+            }
+            // SAFETY: both were opened below and are closed once.
+            unsafe {
+                let _ = CloseHandle(self.overlapped.hEvent);
+                let _ = CloseHandle(self.folder);
+            }
+        }
+    }
+    impl Watch {
+        /// Starts a read of the next changes, which `wait` waits for.
+        fn start(&mut self) -> io::Result<()> {
+            self.overlapped = OVERLAPPED {
+                hEvent: self.overlapped.hEvent,
+                ..OVERLAPPED::default()
+            };
+            // SAFETY: `buf` and `overlapped` are in the box, which outlives the read, as
+            // `Drop` says; the read writes at most the buffer's size.
+            let started = unsafe {
+                ReadDirectoryChangesW(
+                    self.folder,
+                    self.buf.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&self.buf) as u32,
+                    false,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_SIZE
+                        | FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                    None,
+                    Some(&mut self.overlapped),
+                    None,
+                )
+            };
+            self.reading = started.is_ok();
+            started.map_err(io::Error::from)
+        }
+
+        /// Waits for the read `start` started to end; the length of what it wrote, 0 when
+        /// there were too many changes to list.
+        fn wait(&mut self) -> io::Result<u32> {
+            let mut len = 0u32;
+            // SAFETY: `overlapped` is the one the read was started with; `len` outlives the call.
+            let ended =
+                unsafe { GetOverlappedResult(self.folder, &self.overlapped, &mut len, true) };
+            self.reading = false;
+            match ended {
+                Ok(()) => Ok(len),
+                Err(err) if err.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() => Ok(0),
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        /// Whether the records of a read of `len` bytes name `name`, or may: when there were
+        /// too many changes to list, one of them may be the file's.
+        fn names(&self, len: u32, name: &str) -> bool {
+            if len == 0 {
+                return true;
+            }
+            let bytes = self.buf.as_ptr().cast::<u8>();
+            let mut at = 0usize;
+            while (at as u32) < len {
+                // SAFETY: Windows wrote a whole record at `at`, within `len`, aligned.
+                let record = unsafe { &*bytes.add(at).cast::<FILE_NOTIFY_INFORMATION>() };
+                // SAFETY: the name follows within the record, its length in bytes.
+                let units = unsafe {
+                    std::slice::from_raw_parts(
+                        record.FileName.as_ptr(),
+                        record.FileNameLength as usize / 2,
+                    )
+                };
+                if String::from_utf16_lossy(units).to_lowercase() == name {
+                    return true;
+                }
+                if record.NextEntryOffset == 0 {
+                    break;
+                }
+                at += record.NextEntryOffset as usize;
+            }
+            false
         }
     }
 
@@ -970,72 +1065,54 @@ pub fn watch_file(path: PathBuf, on_change: impl Fn() + Send + 'static) -> io::R
         .to_string_lossy()
         .to_lowercase();
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: the path is NUL-terminated and outlives the call; the handle is closed by `Folder`.
-    let handle = unsafe {
+    // SAFETY: the path is NUL-terminated and outlives the call; the handle is closed by `Watch`,
+    // or below if making the event fails.
+    let folder = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
             FILE_LIST_DIRECTORY.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
             None,
         )
     }
     .map_err(io::Error::from)?;
-    let folder = Folder(handle);
+    // Set by Windows when a read ends; reset by the next as it starts.
+    // SAFETY: no attributes and no name; the handle is closed by `Watch`.
+    let event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+        Ok(event) => event,
+        Err(err) => {
+            // SAFETY: opened above, closed once.
+            let _ = unsafe { CloseHandle(folder) };
+            return Err(err.into());
+        }
+    };
+    let mut watch = Box::new(Watch {
+        folder,
+        overlapped: OVERLAPPED {
+            hEvent: event,
+            ..OVERLAPPED::default()
+        },
+        reading: false,
+        buf: [0; 4096],
+    });
+    // Watched before returning, so no change made after it is missed.
+    watch.start()?;
     std::thread::Builder::new()
         .name("settings-watch".into())
         .spawn(move || {
-            let folder = folder;
-            // Aligned for the records' headers.
-            let mut buf = [0u32; 4096];
-            loop {
-                let mut len = 0u32;
-                // SAFETY: the buffer and `len` outlive the call, which waits for changes and
-                // writes at most the buffer's size.
-                let read = unsafe {
-                    ReadDirectoryChangesW(
-                        folder.0,
-                        buf.as_mut_ptr().cast(),
-                        std::mem::size_of_val(&buf) as u32,
-                        false,
-                        FILE_NOTIFY_CHANGE_FILE_NAME
-                            | FILE_NOTIFY_CHANGE_LAST_WRITE
-                            | FILE_NOTIFY_CHANGE_SIZE
-                            | FILE_NOTIFY_CHANGE_ATTRIBUTES,
-                        Some(&mut len),
-                        None,
-                        None,
-                    )
-                };
-                if read.is_err() {
-                    break;
-                }
-                // Too many changes to list: one of them may be the file's.
-                let mut about = len == 0;
-                let bytes = buf.as_ptr().cast::<u8>();
-                let mut at = 0usize;
-                while (at as u32) < len {
-                    // SAFETY: Windows wrote a whole record at `at`, within `len`, aligned.
-                    let record = unsafe { &*bytes.add(at).cast::<FILE_NOTIFY_INFORMATION>() };
-                    // SAFETY: the name follows within the record, its length in bytes.
-                    let units = unsafe {
-                        std::slice::from_raw_parts(
-                            record.FileName.as_ptr(),
-                            record.FileNameLength as usize / 2,
-                        )
-                    };
-                    about |= String::from_utf16_lossy(units).to_lowercase() == name;
-                    if record.NextEntryOffset == 0 {
-                        break;
-                    }
-                    at += record.NextEntryOffset as usize;
-                }
-                if about {
+            let mut watch = watch;
+            while let Ok(len) = watch.wait() {
+                if watch.names(len, &name) {
                     // An editor saving makes several changes at once: they come as one.
                     std::thread::sleep(Duration::from_millis(50));
                     on_change();
+                }
+                // Changes made since the last read ended wait for this one.
+                if watch.start().is_err() {
+                    break;
                 }
             }
         })?;
@@ -1198,15 +1275,18 @@ mod tests {
         gone.wait().unwrap();
         let stale = dir.join(format!("history.{gone_pid}.3.tmp"));
         fs::write(&stale, b"stale").unwrap();
-        // One of a process that runs, which may yet rename it, stays.
-        let running = dir.join("history.1.0.tmp");
+        // One of a process that runs, which may yet rename it, stays: init or launchd, or on
+        // Windows the System process.
+        let running_pid = if cfg!(windows) { 4 } else { 1 };
+        let running_name = format!("history.{running_pid}.0.tmp");
+        let running = dir.join(&running_name);
         fs::write(&running, b"busy").unwrap();
         write_private_atomic(&path, b"fresh").unwrap();
         #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         assert!(!stale.exists());
         assert!(running.exists());
-        assert_eq!(names(&dir), ["history", "history.1.0.tmp"]);
+        assert_eq!(names(&dir), ["history", running_name.as_str()]);
     }
 
     #[test]

@@ -76,6 +76,14 @@ pub fn spawn(sessions: &Sessions, program_name: &str, args: &[&str]) -> Receiver
 }
 
 pub fn collect_until_exit(rx: &Receiver<SessionEvent>) -> (String, Option<i32>) {
+    collect_until_exit_with(rx, |_| {})
+}
+
+/// As `collect_until_exit`, handing `other` every event but the frames and the end.
+pub fn collect_until_exit_with(
+    rx: &Receiver<SessionEvent>,
+    mut other: impl FnMut(SessionEvent),
+) -> (String, Option<i32>) {
     let mut text = String::new();
     loop {
         match rx
@@ -90,11 +98,11 @@ pub fn collect_until_exit(rx: &Receiver<SessionEvent>) -> (String, Option<i32>) 
             }
             SessionEvent::Exited { code } => return (text, code),
             SessionEvent::Failed => panic!("the session failed"),
-            SessionEvent::Title(_)
+            event @ (SessionEvent::Title(_)
             | SessionEvent::Bell
             | SessionEvent::Ready
             | SessionEvent::CommandLine { .. }
-            | SessionEvent::ConfirmPaste { .. } => {}
+            | SessionEvent::ConfirmPaste { .. }) => other(event),
         }
     }
 }
