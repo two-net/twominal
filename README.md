@@ -67,6 +67,10 @@ git tag v0.1.0 && git push origin v0.1.0
 
 Windows runs only the platform layer's tests, since the others start Unix shells; all of them are compiled there. The page's tests run on macOS.
 
+## Website
+
+`site/index.html` is the landing page at [two-net.github.io/twominal](https://two-net.github.io/twominal/). `.github/workflows/pages.yml` publishes it when it changes on main, or when the screenshots, the font or the icon it borrows from the app do.
+
 ## Test
 
 ```sh

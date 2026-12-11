@@ -1,0 +1,72 @@
+# Publishes the landing page in site/ to GitHub Pages, at https://two-net.github.io/twominal/,
+# when it or what it shows changes on main. Run by hand (Actions ▸ Pages ▸ Run workflow) to
+# publish it again.
+#
+# The page's screenshots, font and icon are the app's own, copied in here rather than kept twice:
+#
+#   screenshots/   the screenshot tests' references (tests/screenshots/), in both themes
+#   fonts/         Cascadia Code and its licence (src/fonts/)
+#   icon.svg       the app icon (src-tauri/icons/app-icon.svg), with a PNG for iOS
+#
+# Pages must be set to deploy from GitHub Actions (Settings ▸ Pages ▸ Source).
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "tests/screenshots/*.png"
+      - "src/fonts/**"
+      - "src-tauri/icons/app-icon.svg"
+      - "src-tauri/icons/128x128@2x.png"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+# One deployment at a time, and the newest wins without cutting one off halfway.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Assemble the site
+        run: |
+          mkdir -p _site/screenshots _site/fonts
+          cp -R site/. _site/
+          for theme in dark light; do
+            cp "tests/screenshots/$theme-sample@2x.png" _site/screenshots/
+          done
+          cp src/fonts/CascadiaCode.woff2 src/fonts/CascadiaCode-LICENSE.txt _site/fonts/
+          cp src-tauri/icons/app-icon.svg _site/icon.svg
+          cp src-tauri/icons/128x128@2x.png _site/apple-touch-icon.png
+          find _site -type f | sort
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
