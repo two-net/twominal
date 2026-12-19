@@ -26,12 +26,12 @@ pub struct AppState {
     pub windows: Vec<SavedWindow>,
 }
 
-/// A window to reopen: its tabs' working directories and where it was.
+/// A window to reopen: how many tabs it had and where it was. Not the tabs' directories, as
+/// each starts in the home directory again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SavedWindow {
-    /// Each tab's working directory, in tab order.
-    pub tabs: Vec<PathBuf>,
+    pub tab_count: usize,
     /// The index of the active tab.
     pub active: usize,
     pub frame: Option<WindowFrame>,
@@ -171,7 +171,7 @@ mod tests {
     fn saved_windows_survive_a_relaunch() {
         let path = temp_path("windows");
         let windows = vec![SavedWindow {
-            tabs: vec!["/tmp".into(), "/Users/me/src".into()],
+            tab_count: 2,
             active: 1,
             frame: Some(WindowFrame {
                 x: 10.0,
@@ -197,6 +197,24 @@ mod tests {
         assert!(store.saved_windows().is_empty());
         assert!(!store.take_tour_pending());
         assert!(store.take_import_offer(), "never offered before");
+    }
+
+    #[test]
+    fn directories_saved_by_an_earlier_version_are_not_reopened() {
+        let path = temp_path("directories");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            br#"{"tourVersionSeen": 1, "windows": [{"tabs": ["/tmp", "/usr"], "active": 1,
+                "frame": {"x": 10, "y": 20, "width": 800, "height": 600}}]}"#,
+        )
+        .unwrap();
+        let store = StateStore::load(path);
+        let windows = store.saved_windows();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].tab_count, 0, "one tab, in the home directory");
+        assert!(windows[0].frame.is_some(), "where it was is kept");
+        assert!(!store.take_tour_pending(), "other state is kept");
     }
 
     #[test]

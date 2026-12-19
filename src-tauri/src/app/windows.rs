@@ -194,12 +194,12 @@ pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindo
     open_with(app, restore, None, false)
 }
 
-/// Reopens a window saved at the last quit.
+/// Reopens a window saved at the last quit, each of its tabs in the home directory.
 fn reopen(app: &AppHandle, saved: SavedWindow, splash: bool) -> tauri::Result<WebviewWindow> {
     let frame = saved.frame.filter(|frame| on_screen(app, frame));
-    let restore = (!saved.tabs.is_empty()).then(|| Restore {
-        active: saved.active.min(saved.tabs.len() - 1),
-        tabs: saved.tabs,
+    let restore = (saved.tab_count > 0).then(|| Restore {
+        active: saved.active.min(saved.tab_count - 1),
+        tabs: vec![crate::platform::home_dir(); saved.tab_count],
         adopt: Vec::new(),
     });
     open_with(app, restore, frame, splash)
@@ -383,31 +383,20 @@ pub fn menu_target(app: &AppHandle) -> Option<String> {
         })
 }
 
-/// Saves the open windows, their tabs' directories and their frames for the next launch
+/// Saves the open windows, how many tabs each has and their frames for the next launch
 /// (TERM-18). Windows closed before quitting are not reopened. Runs once per quit.
 pub fn save_for_relaunch(app: &AppHandle) {
     let windows = app.state::<Windows>();
     if windows.saved.swap(true, Ordering::SeqCst) {
         return;
     }
-    let sessions = app.state::<Sessions>();
     let focused = windows.focused();
     let mut saved: Vec<(bool, u32, SavedWindow)> = Vec::new();
     for (label, (ids, active)) in windows.tabs.lock().unwrap().iter() {
         let Some(window) = app.get_webview_window(label) else {
             continue;
         };
-        let mut tabs = Vec::new();
-        let mut active_tab = 0;
-        for (index, &id) in ids.iter().enumerate() {
-            if let Some(cwd) = sessions.cwd(id) {
-                if index == *active {
-                    active_tab = tabs.len();
-                }
-                tabs.push(cwd);
-            }
-        }
-        if tabs.is_empty() {
+        if ids.is_empty() {
             continue;
         }
         let number = label
@@ -419,8 +408,8 @@ pub fn save_for_relaunch(app: &AppHandle) {
             frontmost,
             number,
             SavedWindow {
-                tabs,
-                active: active_tab,
+                tab_count: ids.len(),
+                active: *active,
                 frame: window_frame(&window),
             },
         ));

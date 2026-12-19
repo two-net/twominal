@@ -225,7 +225,7 @@ Before anything else, Twominal must be a dependable everyday terminal.
 | TERM-15 | Font size shall zoom per window with ⌘+, ⌘-, and ⌘0. | Should |
 | TERM-16 | The bell shall be visual by default (a brief flash, see §4.4), with an optional sound. | Should |
 | TERM-17 | ⌘↑ and ⌘↓ shall jump to the previous and next prompt in the scrollback, and one action shall select a command's whole output. Requires prompt detection. | Should |
-| TERM-18 | Windows, tabs, and their working directories shall be restored after relaunch. | Could |
+| TERM-18 | Windows and their tabs shall be restored after relaunch, each tab starting in the home directory. A window opened when none is open starts there too. | Could |
 
 ### 4.2 Splash screen (SPL)
 

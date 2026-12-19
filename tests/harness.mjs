@@ -59,7 +59,7 @@ export function freshHome({
   );
   const data = path.join(home, "Library/Application Support", identifier);
   fs.mkdirSync(data, { recursive: true });
-  const window = { tabs: Array(tabs).fill(home), active: 0, ...(frame && { frame }) };
+  const window = { tabCount: tabs, active: 0, ...(frame && { frame }) };
   const windows = tabs > 1 || frame ? [window] : [];
   fs.writeFileSync(
     path.join(data, "state.json"),

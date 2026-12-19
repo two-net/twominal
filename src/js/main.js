@@ -887,8 +887,8 @@ listenHere("confirm-quit", async (event) => {
 });
 
 /**
- * Tells the backend this window's tabs, so they reopen after a relaunch (TERM-18). Private tabs
- * leave no trace, not even their directory (SCL-45).
+ * Tells the backend this window's tabs, so as many reopen after a relaunch (TERM-18). Private
+ * tabs leave no trace, and don't (SCL-45).
  */
 function reportTabs() {
   const live = tabs.tabs.filter((tab) => tab.session && !tab.private);
@@ -3143,7 +3143,7 @@ listenAll("history-changed", () => {
 // The window is set up: from here on, keys go where input.js says.
 started = true;
 
-// Start: the tabs of this window from the last quit (TERM-18), or one tab (TERM-01).
+// Start: as many tabs as this window had at the last quit (TERM-18), or one tab (TERM-01).
 
 const restore = init.restore ?? { tabs: [null], active: 0 };
 if (restore.adopt?.length) {
