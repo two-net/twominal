@@ -108,7 +108,7 @@ pub fn run() {
             app.manage(history.clone());
             let recorder = history.clone();
             app.manage(session::CommandLog(std::sync::Arc::new(
-                move |text, cwd| recorder.record(text, cwd),
+                move |session, text, cwd| recorder.record(session, text, cwd),
             )));
             app.manage(command_line::Abbreviations::default());
 

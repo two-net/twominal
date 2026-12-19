@@ -213,7 +213,7 @@ impl ShellSession {
         options.integration =
             integrated.then(|| Arc::new(Scripts::install(base.join("scripts")).unwrap()));
         let (ran_tx, ran) = mpsc::channel();
-        options.on_command = Some(Arc::new(move |text, cwd| {
+        options.on_command = Some(Arc::new(move |_, text, cwd| {
             let _ = ran_tx.send((text.to_owned(), cwd));
         }));
         options.private = private;

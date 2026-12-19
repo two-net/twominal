@@ -1887,9 +1887,9 @@ function putText(tab, options) {
 }
 
 // History (SCL-40 – SCL-47). ↑ and ↓ move between the lines of a command of several, then walk
-// through the commands holding the text typed, one more from the backend at a time. ⌃R opens
-// history search below the command line, where the completion menu goes too, so only one of
-// them is open at a time.
+// through the commands holding the text typed, the tab's own before the others, one more from the
+// backend at a time. ⌃R opens history search below the command line, where the completion menu
+// goes too, so only one of them is open at a time.
 
 /** Whether ↑ and ↓ are walking through the history: the line still shows what the walk found. */
 function walking(tab) {
@@ -1928,7 +1928,7 @@ function stepHistory(tab, delta, { lines = true } = {}) {
   else {
     walk.pending = true;
     const { seq } = tab.line;
-    invoke("command_line_history_step", { query: walk.query, before: next.fetch })
+    invoke("command_line_history_step", { session: tab.session, query: walk.query, before: next.fetch })
       .then((step) => {
         walk.pending = false;
         if (tab.walk !== walk || tab.line.seq !== seq || !walking(tab) || !editsCommandLine(tab)) return;
@@ -2322,7 +2322,7 @@ function toggleSudo(tab) {
     return;
   }
   const current = asking(tab);
-  invoke("command_line_history_step", { query: "", before: null })
+  invoke("command_line_history_step", { session: tab.session, query: "", before: null })
     .then((step) => {
       if (!current() || !tab.commandLine.empty) return;
       if (step) editCommandLine(tab, (line) => line.toggleSudo(step.cmd));

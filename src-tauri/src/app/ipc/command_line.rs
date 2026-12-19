@@ -10,7 +10,7 @@ use super::blocking;
 use crate::app::state::StateStore;
 use crate::command_line::completion::{Commands, Completion, ManPages};
 use crate::command_line::highlight::{self, Highlight};
-use crate::command_line::history::{History, Step};
+use crate::command_line::history::{History, Place, Step};
 use crate::command_line::shortcuts::{self, Description, DirectoryListing, Manual};
 use crate::command_line::{
     self, Abbreviations, Entered, Expansion, HistoryFile, HistorySearch, ShellContext,
@@ -110,15 +110,17 @@ pub async fn command_line_run(
     Ok(Entered::Ran)
 }
 
-/// The next command back from ↑ with `query` typed (SCL-41): the newest one before `before`, the
-/// place the last step returned, that contains it. `None` when there are no more.
+/// The next command back from ↑ with `query` typed at the session's prompt (SCL-41): the next one
+/// past `before`, the place the last step returned, that contains it, the session's own commands
+/// before the others. `None` when there are no more.
 #[tauri::command]
 pub async fn command_line_history_step(
     app: AppHandle,
+    session: u64,
     query: String,
-    before: Option<u64>,
+    before: Option<Place>,
 ) -> Result<Option<Step>, String> {
-    blocking(move || app.state::<History>().step(&query, before)).await
+    blocking(move || app.state::<History>().step(session, &query, before)).await
 }
 
 /// The commands that match `query` for interactive history search (SCL-42).

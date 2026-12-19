@@ -23,14 +23,15 @@ const key = (name, mods = {}) => ({
 
 test("↑ walks back one command at a time, and ↓ forward to the line as typed (SCL-41)", () => {
   const walk = new HistoryWalk("main", 4);
+  const [own, other] = [{ own: true, seq: 4 }, { own: false, seq: 9 }];
   // Nothing found yet: the backend looks for the newest.
   assert.deepEqual(walk.older(), { fetch: null });
   // AT-08: `git checkout main`, with `main` marked.
-  assert.equal(walk.add({ cmd: "git checkout main", seq: 9 }), "git checkout main");
+  assert.equal(walk.add({ cmd: "git checkout main", place: own }), "git checkout main");
   assert.deepEqual(walk.matchRange("git checkout main"), [13, 17]);
-  assert.deepEqual(walk.older(), { fetch: 9 }, "older than the last one found");
-  assert.equal(walk.add({ cmd: "vim main.rs", seq: 4 }), "vim main.rs");
-  assert.deepEqual(walk.older(), { fetch: 4 });
+  assert.deepEqual(walk.older(), { fetch: own }, "past the last one found");
+  assert.equal(walk.add({ cmd: "vim main.rs", place: other }), "vim main.rs");
+  assert.deepEqual(walk.older(), { fetch: other });
   assert.equal(walk.add(null), null, "no more");
   assert.equal(walk.older(), null, "and none asked for again");
 

@@ -1,7 +1,8 @@
 //! Command history (SCL-40 – SCL-47): each command run from the smart command line, with where
 //! and when it ran. It is shared live by every tab and window, since they all run in this one
 //! process. Autosuggestions draw on it (SCL-10, SCL-13), ↑ and ↓ step through the commands that
-//! hold the typed text (SCL-41), and ⌃R searches it (SCL-42).
+//! hold the typed text, those of the tab's own session first (SCL-41), and ⌃R searches it
+//! (SCL-42).
 //!
 //! The history is kept in memory and saved to a file only the user can read (SEC-02), replaced
 //! whole and atomically, so a crash or a second tab never leaves it corrupt or cut short
@@ -14,7 +15,7 @@
 //! file as the other left it. A line that can't be read costs only itself, and a file that can't
 //! be read at all is never written over.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
@@ -58,13 +59,26 @@ pub struct Entry {
     /// the app runs, so it keeps a place in the history while other tabs add to it.
     #[serde(skip)]
     pub seq: u64,
+    /// The sessions of this launch that ran it, each with the number its latest use there was
+    /// given: ↑ goes through a session's own commands in the order it ran them, whatever the
+    /// other tabs ran since (SCL-41).
+    #[serde(skip)]
+    pub uses: BTreeMap<u64, u64>,
+}
+
+/// A place in a session's walk back through the history (SCL-41): among the commands it ran
+/// itself, which come first, or among the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    own: bool,
+    seq: u64,
 }
 
 /// A step back through the history (SCL-41): a command, and its place for the next step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Step {
     pub cmd: String,
-    pub seq: u64,
+    pub place: Place,
 }
 
 /// A command `History::search` found, with the byte ranges of it that matched.
@@ -81,6 +95,7 @@ pub type OnChange = Box<dyn Fn() + Send>;
 /// that made again over another process's save, they spare what it ran since.
 enum Job {
     Record {
+        session: u64,
         cmd: String,
         cwd: Option<PathBuf>,
         time: u64,
@@ -102,8 +117,8 @@ enum Job {
 /// again over what another process saved meanwhile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Change {
-    /// A command run, with the paths it named as they were then.
-    Add(Entry),
+    /// A command `session` ran, with the paths it named as they were then.
+    Add { entry: Entry, session: u64 },
     /// Every use of `cmd` up to `at`.
     Delete { cmd: String, at: u64 },
     /// Every command up to `at`.
@@ -125,6 +140,21 @@ impl Entries {
         self.last += 1;
         entry.seq = self.last;
         self.list.push(entry);
+    }
+
+    /// Puts `list` in place of the entries, numbered anew, higher than before, so a place kept
+    /// from before goes nowhere wrong. Commands still there keep the sessions that ran them.
+    fn replace(&mut self, list: Vec<Entry>) {
+        let mut uses: HashMap<String, BTreeMap<u64, u64>> = self
+            .list
+            .drain(..)
+            .filter(|entry| !entry.uses.is_empty())
+            .map(|entry| (entry.cmd, entry.uses))
+            .collect();
+        for mut entry in list {
+            entry.uses = uses.remove(&entry.cmd).unwrap_or_default();
+            self.push(entry);
+        }
     }
 }
 
@@ -152,14 +182,15 @@ impl History {
         Self { entries, jobs }
     }
 
-    /// Adds `cmd`, run in `cwd`, as the newest command. Blank commands and those starting with a
-    /// space are never stored (SCL-45). A command already in the history moves to the end, so
-    /// it is stored once with its latest use (SCL-43).
-    pub fn record(&self, cmd: &str, cwd: Option<PathBuf>) {
+    /// Adds `cmd`, which `session` ran in `cwd`, as the newest command. Blank commands and those
+    /// starting with a space are never stored (SCL-45). A command already in the history moves
+    /// to the end, so it is stored once with its latest use (SCL-43).
+    pub fn record(&self, session: u64, cmd: &str, cwd: Option<PathBuf>) {
         if !kept(cmd) {
             return;
         }
         let _ = self.jobs.send(Job::Record {
+            session,
             cmd: cmd.to_owned(),
             cwd,
             time: now(),
@@ -219,22 +250,41 @@ impl History {
         here
     }
 
-    /// The next command back from ↑ (SCL-41): the newest one older than `before`, or of all when
-    /// `None`, that contains `query`. Every command contains an empty query. A command that is
-    /// just the query is passed over, since showing it would change nothing.
-    pub fn step(&self, query: &str, before: Option<u64>) -> Option<Step> {
+    /// The next command back from ↑ in `session` (SCL-41): the one after `before`, or the first
+    /// when `None`, that contains `query`. The commands the session ran itself come first, then
+    /// the others, each newest first, so what other tabs run never comes between a tab and its
+    /// own last command. Every command contains an empty query. A command that is just the query
+    /// is passed over, since showing it would change nothing.
+    pub fn step(&self, session: u64, query: &str, before: Option<Place>) -> Option<Step> {
         let entries = read(&self.entries);
-        let end = before.map_or(entries.list.len(), |before| {
-            entries.list.partition_point(|entry| entry.seq < before)
-        });
+        let matches = |entry: &Entry| entry.cmd != query && entry.cmd.contains(query);
+        let found = |entry: &Entry, own, seq| Step {
+            cmd: entry.cmd.clone(),
+            place: Place { own, seq },
+        };
+        if before.is_none_or(|place| place.own) {
+            let own = entries
+                .list
+                .iter()
+                .filter_map(|entry| Some((entry, *entry.uses.get(&session)?)))
+                .filter(|(_, seq)| before.is_none_or(|place| *seq < place.seq))
+                .filter(|(entry, _)| matches(entry))
+                .max_by_key(|(_, seq)| *seq);
+            if let Some((entry, seq)) = own {
+                return Some(found(entry, true, seq));
+            }
+        }
+        let end = match before {
+            Some(Place { own: false, seq }) => {
+                entries.list.partition_point(|entry| entry.seq < seq)
+            }
+            _ => entries.list.len(),
+        };
         entries.list[..end]
             .iter()
             .rev()
-            .find(|entry| entry.cmd != query && entry.cmd.contains(query))
-            .map(|entry| Step {
-                cmd: entry.cmd.clone(),
-                seq: entry.seq,
-            })
+            .find(|entry| !entry.uses.contains_key(&session) && matches(entry))
+            .map(|entry| found(entry, false, entry.seq))
     }
 
     /// Up to `limit` commands that match `query` as completion candidates do (SCL-34), and how
@@ -384,18 +434,25 @@ fn apply(
     home: &Path,
 ) -> bool {
     let change = match job {
-        Job::Record { cmd, cwd, time } => {
+        Job::Record {
+            session,
+            cmd,
+            cwd,
+            time,
+        } => {
             let paths = cwd
                 .clone()
                 .map(|cwd| existing_paths(&cmd, cwd, home.to_owned()))
                 .unwrap_or_default();
-            Change::Add(Entry {
+            let entry = Entry {
                 cmd,
                 cwd: cwd.and_then(|cwd| cwd.to_str().map(str::to_owned)),
                 time,
                 paths,
                 seq: 0,
-            })
+                uses: BTreeMap::new(),
+            };
+            Change::Add { entry, session }
         }
         Job::Delete { cmd, at } => Change::Delete { cmd, at },
         Job::Clear { at } => Change::Clear { at },
@@ -418,8 +475,8 @@ fn apply(
 fn make(entries: &mut Entries, change: &Change, capacity: usize) -> bool {
     let before = entries.list.len();
     match change {
-        Change::Add(entry) => {
-            insert(entries, entry.clone(), capacity);
+        Change::Add { entry, session } => {
+            insert(entries, entry.clone(), *session, capacity);
             return true;
         }
         Change::Delete { cmd, .. } => entries.list.retain(|entry| entry.cmd != *cmd),
@@ -438,7 +495,7 @@ fn replay(saved: Vec<Entry>, changes: &[Change], capacity: usize) -> Vec<Entry> 
     let mut list = saved;
     for change in changes {
         match change {
-            Change::Add(entry) => list.push(entry.clone()),
+            Change::Add { entry, .. } => list.push(entry.clone()),
             Change::Delete { cmd, at } => {
                 list.retain(|entry| entry.cmd != *cmd || entry.time > *at)
             }
@@ -521,12 +578,7 @@ impl Store {
             };
             self.unreadable = false;
             let merged = replay(saved, &self.unsaved, capacity);
-            let mut entries = write(entries);
-            entries.list.clear();
-            // Numbered anew, higher than before, so a place kept from before goes nowhere wrong.
-            for entry in merged {
-                entries.push(entry);
-            }
+            write(entries).replace(merged);
         }
         let text = to_jsonl(&read(entries).list)?;
         platform::fs::write_private_atomic(&self.path, text.as_bytes())?;
@@ -536,12 +588,13 @@ impl Store {
     }
 }
 
-/// Adds `entry` as the newest, dropping an older copy of its command and the oldest entries
-/// beyond `capacity`.
-fn insert(entries: &mut Entries, entry: Entry, capacity: usize) {
+/// Adds `entry`, which `session` ran, as the newest, dropping an older copy of its command, whose
+/// sessions it keeps, and the oldest entries beyond `capacity`.
+fn insert(entries: &mut Entries, mut entry: Entry, session: u64, capacity: usize) {
     if let Some(older) = entries.list.iter().rposition(|old| old.cmd == entry.cmd) {
-        entries.list.remove(older);
+        entry.uses = entries.list.remove(older).uses;
     }
+    entry.uses.insert(session, entries.last + 1);
     entries.push(entry);
     trim(&mut entries.list, capacity);
 }
@@ -568,18 +621,18 @@ fn imported(commands: Vec<(String, u64)>) -> Vec<Entry> {
             time,
             paths: Vec::new(),
             seq: 0,
+            uses: BTreeMap::new(),
         })
         .collect()
 }
 
 /// Merges `imported` into the entries. Every entry is numbered anew, newer ones higher.
 fn import(entries: &mut Entries, imported: Vec<Entry>, capacity: usize) {
-    let mut all: Vec<Entry> = imported.into_iter().chain(entries.list.drain(..)).collect();
+    let ours = entries.list.iter().cloned();
+    let mut all: Vec<Entry> = imported.into_iter().chain(ours).collect();
     // A stable sort: imported commands stay in their order, and before ours run the same second.
     all.sort_by_key(|entry| entry.time);
-    for entry in newest_once(all, capacity) {
-        entries.push(entry);
-    }
+    entries.replace(newest_once(all, capacity));
 }
 
 /// The newest `capacity` of `entries`, oldest first, each command once with its latest use.
@@ -685,7 +738,7 @@ mod tests {
             "git status",
             "cd /",
         ] {
-            history.record(cmd, Some(dir.clone()));
+            history.record(1, cmd, Some(dir.clone()));
         }
         assert!(history.flush(WAIT));
         // A space in front keeps a command out (SCL-45); a repeat moves to the end (SCL-43);
@@ -719,10 +772,10 @@ mod tests {
         let dir = temp_dir("rank");
         let history = open(dir.join("history.jsonl"), 100);
         let (here, there) = (PathBuf::from("/here"), PathBuf::from("/there"));
-        history.record("git checkout old", Some(here.clone()));
-        history.record("git checkout main", Some(there.clone()));
-        history.record("git commit", Some(there));
-        history.record("git checkout", None);
+        history.record(1, "git checkout old", Some(here.clone()));
+        history.record(1, "git checkout main", Some(there.clone()));
+        history.record(1, "git commit", Some(there));
+        history.record(1, "git checkout", None);
         assert!(history.flush(WAIT));
         let found = |prefix: &str, cwd: Option<&str>| -> Vec<String> {
             history
@@ -751,10 +804,11 @@ mod tests {
         fs::write(dir.join("notes.txt"), b"").unwrap();
         let history = open(dir.join("history.jsonl"), 100);
         history.record(
+            1,
             "vim -O notes.txt 'src' missing $HOME *.txt | wc -l > notes.txt",
             Some(dir.clone()),
         );
-        history.record("cat notes.txt", None);
+        history.record(1, "cat notes.txt", None);
         assert!(history.flush(WAIT));
         let entries = history.entries.read().unwrap();
         assert_eq!(entries.list[0].paths, ["notes.txt", "src", "notes.txt"]);
@@ -770,14 +824,14 @@ mod tests {
         let dir = temp_dir("step");
         let history = open(dir.join("history.jsonl"), 100);
         for cmd in ["git checkout main", "make", "main", "vim main.rs", "ls"] {
-            history.record(cmd, None);
+            history.record(1, cmd, None);
         }
         assert!(history.flush(WAIT));
         let walk = |query: &str| -> Vec<String> {
             let mut found = Vec::new();
             let mut before = None;
-            while let Some(step) = history.step(query, before) {
-                before = Some(step.seq);
+            while let Some(step) = history.step(1, query, before) {
+                before = Some(step.place);
                 found.push(step.cmd);
             }
             found
@@ -792,13 +846,87 @@ mod tests {
         assert_eq!(walk("MAIN"), Vec::<String>::new());
 
         // A place stays put while other tabs add commands, or run an older one again.
-        let first = history.step("main", None).unwrap();
-        history.record("echo main", None);
-        history.record("git checkout main", None);
+        let first = history.step(1, "main", None).unwrap();
+        history.record(2, "echo main", None);
+        history.record(2, "git checkout main", None);
         assert!(history.flush(WAIT));
-        let next = history.step("main", Some(first.seq));
+        let next = history.step(1, "main", Some(first.place)).unwrap();
+        assert_eq!(next.cmd, "git checkout main");
+        // In a tab that ran none of them, one run again since has moved past the place.
+        let first = history.step(3, "main", None).unwrap();
+        assert_eq!(first.cmd, "git checkout main");
+        let next = history.step(3, "main", Some(first.place)).unwrap();
+        assert_eq!(next.cmd, "echo main");
+        history.record(2, "vim main.rs", None);
+        assert!(history.flush(WAIT));
+        let next = history.step(3, "main", Some(next.place));
         assert_eq!(next.map(|step| step.cmd), None, "moved past the place");
-        assert_eq!(history.step("main", None).unwrap().cmd, "git checkout main");
+    }
+
+    /// Every command ↑ shows in `session` on an empty line, in order.
+    fn ups(history: &History, session: u64) -> Vec<String> {
+        let first = history.step(session, "", None);
+        std::iter::successors(first, |step| history.step(session, "", Some(step.place)))
+            .map(|step| step.cmd)
+            .collect()
+    }
+
+    #[test]
+    fn up_goes_through_the_tabs_own_commands_before_the_others() {
+        let dir = temp_dir("own");
+        let file = dir.join("history.jsonl");
+        open(file.clone(), 100).tap_record(9, &["before"]);
+        let history = open(file.clone(), 100);
+        history.tap_record(1, &["a"]);
+        history.tap_record(2, &["b"]);
+        assert_eq!(ups(&history, 1), ["a", "b", "before"]);
+        assert_eq!(ups(&history, 2), ["b", "a", "before"]);
+        assert_eq!(
+            ups(&history, 3),
+            ["b", "a", "before"],
+            "a new tab has them all"
+        );
+
+        // The page hands a place back as it got it.
+        let step = serde_json::to_value(history.step(1, "", None)).unwrap();
+        assert_eq!(step["cmd"], "a");
+        let place = serde_json::from_value(step["place"].clone()).unwrap();
+        assert_eq!(history.step(1, "", place).unwrap().cmd, "b");
+
+        // Each tab keeps its own order when another runs the same command, stored once (SCL-43).
+        history.tap_record(1, &["c"]);
+        history.tap_record(2, &["a"]);
+        assert_eq!(ups(&history, 1), ["c", "a", "b", "before"]);
+        assert_eq!(ups(&history, 2), ["a", "b", "c", "before"]);
+        assert_eq!(commands(&history), ["before", "b", "c", "a"]);
+
+        // So it does when another Twominal saved meanwhile, and when commands are imported, even
+        // a later use of the tab's own.
+        open(file.clone(), 100).tap_record(1, &["theirs"]);
+        history.tap_record(2, &["d"]);
+        assert_eq!(ups(&history, 1), ["c", "a", "d", "theirs", "b", "before"]);
+        history.import(vec![("old".into(), 1), ("a".into(), now() + 10)]);
+        assert!(history.flush(WAIT));
+        assert_eq!(
+            ups(&history, 1),
+            ["c", "a", "d", "theirs", "b", "before", "old"]
+        );
+        assert_eq!(
+            ups(&history, 2),
+            ["d", "a", "b", "theirs", "c", "before", "old"]
+        );
+
+        // Deleted or cleared, a command is gone from its own tab too (SCL-44).
+        history.delete("c");
+        assert!(history.flush(WAIT));
+        assert_eq!(ups(&history, 1)[0], "a");
+        history.clear();
+        assert!(history.flush(WAIT));
+        assert_eq!(ups(&history, 1), Vec::<String>::new());
+
+        // Which tab ran what is this launch's alone: the file doesn't tell.
+        history.tap_record(1, &["e"]);
+        assert!(!fs::read_to_string(&file).unwrap().contains("uses"));
     }
 
     #[test]
@@ -813,7 +941,7 @@ mod tests {
             "git checkout main",
             "ls",
         ] {
-            history.record(cmd, Some(PathBuf::from("/src")));
+            history.record(1, cmd, Some(PathBuf::from("/src")));
         }
         assert!(history.flush(WAIT));
         type Matches = Vec<(String, Vec<Range<usize>>)>;
@@ -873,7 +1001,7 @@ mod tests {
             }),
         );
         for cmd in ["one", "two", "three", "four"] {
-            history.record(cmd, None);
+            history.record(1, cmd, None);
         }
         assert!(history.flush(WAIT));
         let heard = changes.load(Ordering::SeqCst);
@@ -892,7 +1020,7 @@ mod tests {
         history.resize(2);
         assert!(history.flush(WAIT));
         assert_eq!(commands(&history), ["three", "four"]);
-        history.record("five", None);
+        history.record(1, "five", None);
         assert!(history.flush(WAIT));
         assert_eq!(commands(&history), ["four", "five"], "the new size holds");
 
@@ -906,8 +1034,8 @@ mod tests {
     fn imported_commands_take_their_places_by_time() {
         let dir = temp_dir("import");
         let history = open(dir.join("history.jsonl"), 5);
-        history.record("ours", None);
-        history.record("shared", None);
+        history.record(1, "ours", None);
+        history.record(1, "shared", None);
         assert!(history.flush(WAIT));
         let now = history.entries.read().unwrap().list[0].time;
         history.import(vec![
@@ -932,6 +1060,14 @@ mod tests {
     }
 
     impl History {
+        /// Records `cmds` as `session`'s, and waits until they are saved.
+        fn tap_record(&self, session: u64, cmds: &[&str]) {
+            for cmd in cmds {
+                self.record(session, cmd, None);
+            }
+            assert!(self.flush(WAIT));
+        }
+
         /// The commands once everything asked is done.
         fn tap_flush(&self) -> Vec<String> {
             assert!(self.flush(WAIT));
@@ -952,19 +1088,19 @@ mod tests {
         let dir = temp_dir("shared");
         let file = dir.join("history.jsonl");
         let one = open(file.clone(), 100);
-        one.record("make", None);
+        one.record(1, "make", None);
         assert!(one.flush(WAIT));
         let two = open(file.clone(), 100);
         assert_eq!(two.tap_flush(), ["make"]);
 
-        one.record("git status", None);
+        one.record(1, "git status", None);
         assert!(one.flush(WAIT));
-        two.record("cargo test", None);
+        two.record(1, "cargo test", None);
         assert!(two.flush(WAIT));
         assert_eq!(saved(&file), ["make", "git status", "cargo test"]);
         assert_eq!(commands(&two), ["make", "git status", "cargo test"]);
 
-        one.record("ls", None);
+        one.record(1, "ls", None);
         one.delete("make");
         assert!(one.flush(WAIT));
         assert_eq!(saved(&file), ["git status", "cargo test", "ls"]);
@@ -974,7 +1110,7 @@ mod tests {
         let record = |history: History, name: &'static str| {
             std::thread::spawn(move || {
                 for n in 0..40 {
-                    history.record(&format!("{name} {n}"), None);
+                    history.record(1, &format!("{name} {n}"), None);
                     if n % 7 == 0 {
                         assert!(history.flush(WAIT));
                     }
@@ -1012,6 +1148,11 @@ mod tests {
             time,
             paths: Vec::new(),
             seq: 0,
+            uses: BTreeMap::new(),
+        };
+        let add = |cmd: &str, time| Change::Add {
+            entry: entry(cmd, time),
+            session: 1,
         };
         // The other process saved this after our changes were made, at 50: `make` again at 60,
         // and `vim` at 70.
@@ -1030,14 +1171,14 @@ mod tests {
                 cmd: "cd /".into(),
                 at: 50,
             },
-            Change::Add(entry("git log", 50)),
+            add("git log", 50),
         ];
         let cmds = |list: Vec<Entry>| -> Vec<String> { list.into_iter().map(|e| e.cmd).collect() };
         assert_eq!(
             cmds(replay(theirs.clone(), &ours, 100)),
             ["ls", "git log", "make", "vim"]
         );
-        let cleared = [Change::Clear { at: 50 }, Change::Add(entry("pwd", 55))];
+        let cleared = [Change::Clear { at: 50 }, add("pwd", 55)];
         assert_eq!(
             cmds(replay(theirs.clone(), &cleared, 100)),
             ["pwd", "make", "vim"]
@@ -1062,7 +1203,7 @@ mod tests {
         fs::write(&file, &bytes).unwrap();
         let history = open(file.clone(), 100);
         assert_eq!(history.tap_flush(), ["ls", "make"]);
-        history.record("pwd", None);
+        history.record(1, "pwd", None);
         assert!(history.flush(WAIT));
         assert_eq!(saved(&file), ["ls", "make", "pwd"]);
     }
@@ -1078,14 +1219,14 @@ mod tests {
             return; // Run as root, which reads it all the same.
         }
         let history = open(file.clone(), 100);
-        history.record("ls", None);
+        history.record(1, "ls", None);
         assert!(history.flush(WAIT));
         assert_eq!(commands(&history), ["ls"], "kept in memory meanwhile");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(saved(&file), ["precious"], "left alone");
 
         // Readable again, the next change takes it in.
-        history.record("make", None);
+        history.record(1, "make", None);
         assert!(history.flush(WAIT));
         assert_eq!(saved(&file), ["precious", "ls", "make"]);
         assert_eq!(commands(&history), ["precious", "ls", "make"]);
@@ -1101,7 +1242,7 @@ mod tests {
         let history = open(PathBuf::from(file), 1_000_000);
         let mut n = history.tap_flush().len();
         loop {
-            history.record(&format!("cmd {n}"), None);
+            history.record(1, &format!("cmd {n}"), None);
             history.flush(WAIT);
             n += 1;
         }
@@ -1158,7 +1299,7 @@ mod tests {
         let file = dir.join("history.jsonl");
         let history = open(file.clone(), 100);
         for n in 0..50 {
-            history.record(&format!("cmd {n}"), None);
+            history.record(1, &format!("cmd {n}"), None);
         }
         assert!(history.flush(Duration::from_secs(5)));
         assert_eq!(saved(&file).len(), 50);

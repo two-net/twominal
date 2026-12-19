@@ -303,8 +303,9 @@ impl Outlet {
 }
 /// Receives text that a program put on the clipboard (OSC 52).
 type ClipboardSink = Box<dyn Fn(String) + Send>;
-/// Told of each command the smart command line runs, with the shell's directory.
-pub type CommandSink = Arc<dyn Fn(&str, Option<PathBuf>) + Send + Sync>;
+/// Told of each command the smart command line runs: the session, the command and the shell's
+/// directory.
+pub type CommandSink = Arc<dyn Fn(u64, &str, Option<PathBuf>) + Send + Sync>;
 
 /// Where every session tells of the commands the smart command line runs: the history, as the
 /// app wires it up, so sessions need not know of it.
@@ -1014,6 +1015,7 @@ impl Sessions {
             reported: Arc::default(),
         };
         let worker = Worker {
+            id,
             rx,
             term: Terminal {
                 term,
@@ -1627,6 +1629,7 @@ impl Drop for Worker {
 }
 
 struct Worker {
+    id: u64,
     rx: Receiver<WorkerMsg>,
     term: Terminal,
     /// How many reads of output had been counted when combining marks were last trimmed.
@@ -2311,7 +2314,7 @@ impl Worker {
                     let cwd = self.shell_group().and_then(platform::process_cwd);
                     let cwd = cwd.or_else(|| lock(&self.cwd).clone());
                     if let Some(on_command) = &self.on_command {
-                        on_command(&text, cwd);
+                        on_command(self.id, &text, cwd);
                     }
                 }
             }

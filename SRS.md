@@ -344,7 +344,7 @@ These requirements reproduce the interactive conveniences fish is known for, imp
 | ID | Requirement | Priority |
 |---|---|---|
 | SCL-40 | Twominal shall keep a local command history, shared live across all tabs and windows. | Must |
-| SCL-41 | ↑ and ↓ shall step through history entries containing the text typed so far (every entry if the line is empty), highlighting the match. In a multi-line command they first move between lines. | Must |
+| SCL-41 | ↑ and ↓ shall step through history entries containing the text typed so far (every entry if the line is empty), highlighting the match. Commands run in the same tab come first, newest first, then all others, newest first, so ↑ on an empty line gives the tab's own last command whatever other tabs ran since. In a multi-line command they first move between lines. | Must |
 | SCL-42 | ⌃R shall open interactive history search: a fuzzy-filtered list, newest first, showing when and in which directory each command ran. In Vim mode it opens with ⌃R from Insert mode or `/` from Normal mode, where ⌃R means redo. | Must |
 | SCL-43 | A repeated command shall be stored once, keeping its latest use. | Must |
 | SCL-44 | Users shall be able to delete single entries from the history search list and clear all history in Settings. | Must |

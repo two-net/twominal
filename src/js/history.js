@@ -1,13 +1,13 @@
 // The command history at the prompt (SCL-40 – SCL-47). The history itself is the backend's, one
 // for every tab and window (SCL-40).
 //
-// ↑ and ↓ walk through the commands that hold the text typed so far, newest first, each shown in
-// the line with the typed text marked (SCL-41); Esc puts the line back as it was typed. ⌃R opens
-// history search: a list below the command line, newest first, telling where and when each
-// command ran (SCL-42). What is typed in the line filters it; ↑ and ↓ move through it, ↩ takes
-// the selected command into the line without running it, and ⇧⌦ or ⌘⌫ deletes it from the
-// history (SCL-44). It shows as an overlay below the command line (UI-04), in cells of the
-// terminal's font.
+// ↑ and ↓ walk through the commands that hold the text typed so far, those run in the tab first,
+// then the others, each newest first and shown in the line with the typed text marked (SCL-41);
+// Esc puts the line back as it was typed. ⌃R opens history search: a list below the command line,
+// newest first, telling where and when each command ran (SCL-42). What is typed in the line
+// filters it; ↑ and ↓ move through it, ↩ takes the selected command into the line without running
+// it, and ⇧⌦ or ⌘⌫ deletes it from the history (SCL-44). It shows as an overlay below the command
+// line (UI-04), in cells of the terminal's font.
 //
 // The state, the keys and the layout are plain data and pure functions, tested without a window.
 
@@ -29,8 +29,9 @@ const MIN_COMMAND = 16;
 
 /**
  * A walk back through the history with ↑, and forward again with ↓ (SCL-41): the line as typed,
- * the commands found so far, newest first, and which of them shows. The backend finds one more
- * at a time, each older than the last.
+ * the commands found so far, in the order ↑ shows them, and which of them shows. The backend finds
+ * one more at a time, each past the place of the last: the tab's own commands, newest first, then
+ * the others.
  */
 export class HistoryWalk {
   constructor(text, cursor) {
@@ -38,7 +39,7 @@ export class HistoryWalk {
     this.query = text;
     /** The line as typed, to put back. */
     this.original = { text, cursor };
-    /** The commands found, newest first, as `{cmd, seq}`. */
+    /** The commands found, as `{cmd, place}`; only the backend reads a place. */
     this.found = [];
     /** Which of them shows; -1 while the line shows as typed. */
     this.index = -1;
@@ -52,7 +53,7 @@ export class HistoryWalk {
 
   /**
    * ↑: `{cmd}`, the next older command, when it was found before; `{fetch}` when the backend must
-   * look for it, older than the place `fetch` (null for the newest); null when there is none.
+   * look for it, past the place `fetch` (null for the first); null when there is none.
    */
   older() {
     if (this.index + 1 < this.found.length) {
@@ -60,7 +61,7 @@ export class HistoryWalk {
       return { cmd: this.found[this.index].cmd };
     }
     if (this.exhausted) return null;
-    return { fetch: this.found.at(-1)?.seq ?? null };
+    return { fetch: this.found.at(-1)?.place ?? null };
   }
 
   /** Takes what the backend found for `fetch`: the command to show, or null when there are none. */

@@ -471,10 +471,10 @@ mod tests {
         };
         let suggest = |text: &str| suggest(&history, &commands, text, &shell);
 
-        history.record("git checkout main", None);
-        history.record("cat kept.txt", Some(dir.clone()));
-        history.record("cat gone", Some(dir.clone()));
-        history.record("for x in a b\ndo echo $x\ndone", Some(dir.clone()));
+        history.record(1, "git checkout main", None);
+        history.record(1, "cat kept.txt", Some(dir.clone()));
+        history.record(1, "cat gone", Some(dir.clone()));
+        history.record(1, "for x in a b\ndo echo $x\ndone", Some(dir.clone()));
         assert!(history.flush(std::time::Duration::from_secs(10)));
         fs::remove_dir(dir.join("gone")).unwrap();
 
@@ -501,9 +501,9 @@ mod tests {
     fn history_search_counts_in_utf16_and_shortens_home() {
         let dir = temp_dir("search");
         let history = History::open(dir.join("history.jsonl"), 100, Box::new(|| ()));
-        history.record("echo 😀 main", Some(dir.join("src")));
-        history.record("ls", Some(PathBuf::from("/tmp")));
-        history.record("make", None);
+        history.record(1, "echo 😀 main", Some(dir.join("src")));
+        history.record(1, "ls", Some(PathBuf::from("/tmp")));
+        history.record(1, "make", None);
         assert!(history.flush(std::time::Duration::from_secs(10)));
         let found = search_history(&history, "main", 10, &dir);
         assert_eq!(found.total, 1);
@@ -636,6 +636,7 @@ mod tests {
                 time: 1_700_000_000 + n as u64,
                 paths: Vec::new(),
                 seq: 0,
+                uses: Default::default(),
             };
             text.push_str(&serde_json::to_string(&entry).unwrap());
             text.push('\n');
