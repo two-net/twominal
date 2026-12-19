@@ -169,7 +169,7 @@ Because the fish-style features live in Twominal rather than in the shell, they 
 |---|---|---|
 | UI-01 | The product name shall appear as "Twominal" in the application menu, About window, splash screen, and Settings. | Must |
 | UI-02 | A window shall consist of the terminal area and a tab bar. The tab bar shall be hidden while the window has a single tab (configurable). | Must |
-| UI-03 | The default window title shall show the current directory (home shortened to `~`) and the foreground program. Programs may override it with standard title sequences. | Must |
+| UI-03 | The default window title shall show the current directory (home shortened to `~`), its git branch when it is in a repository, and the foreground program. Programs may override it with standard title sequences. | Must |
 | UI-04 | Overlays (completion menu, history search, find bar, copy-mode indicator) shall never hide the line being edited. The completion menu opens below the command line and scrolls content up when space is short. | Must |
 | UI-05 | Subtle, theme-aware indicators shall show the Vim mode (when enabled), private mode, and when the smart command line is off or unavailable. | Should |
 | UI-06 | A Keyboard Shortcuts sheet (⌘/) shall list all current bindings, including the user's changes. | Should |

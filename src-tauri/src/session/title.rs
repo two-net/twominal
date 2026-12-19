@@ -1,8 +1,9 @@
 //! Window and tab titles (UI-03).
 //!
-//! The default title shows the current directory (home shortened to `~`) and the foreground
-//! program. A program may override it with OSC 0/2; the override lasts until it is reset, or until
-//! the process group that set it leaves the foreground.
+//! The default title shows the current directory (home shortened to `~`), its git branch if it is
+//! in a repository, and the foreground program. A program may override it with OSC 0/2; the
+//! override lasts until it is reset, or until the process group that set it leaves the
+//! foreground.
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +27,8 @@ pub struct TitleState {
     pgid: Option<i32>,
     program: Option<String>,
     cwd: Option<PathBuf>,
+    /// The git branch `cwd` is on, once known.
+    branch: Option<String>,
 }
 
 impl TitleState {
@@ -57,8 +60,19 @@ impl TitleState {
         if program.is_some() {
             self.program = program;
         }
-        if cwd.is_some() {
+        if cwd.is_some() && cwd != self.cwd {
             self.cwd = cwd;
+            self.branch = None;
+        }
+    }
+
+    /// Records the git branch `cwd` is on, or that it is on none. One looked up for a directory
+    /// left since is dropped.
+    pub fn set_branch(&mut self, cwd: &Path, branch: Option<String>) {
+        if self.cwd.as_deref() == Some(cwd) {
+            self.branch = branch
+                .map(|branch| sanitize(&branch))
+                .filter(|branch| !branch.is_empty());
         }
     }
 
@@ -77,9 +91,13 @@ impl TitleState {
 
         let dir = self.cwd.as_deref().map(|cwd| shorten_home(cwd, home));
         let short_dir = dir.as_deref().map(last_component);
-        let join = |dir: Option<&str>| match (dir, self.program.as_deref()) {
+        let place = |dir: &str| match &self.branch {
+            Some(branch) => format!("{dir} ({branch})"),
+            None => dir.to_owned(),
+        };
+        let join = |dir: Option<&str>| match (dir.map(place), self.program.as_deref()) {
             (Some(dir), Some(program)) => format!("{dir} — {program}"),
-            (Some(dir), None) => dir.to_owned(),
+            (Some(dir), None) => dir,
             (None, Some(program)) => program.to_owned(),
             (None, None) => fallback.to_owned(),
         };
@@ -130,6 +148,45 @@ mod tests {
         let titles = compose(&state(10, "zsh", "/Users/me/repos/twominal"));
         assert_eq!(titles.window, "~/repos/twominal — zsh");
         assert_eq!(titles.tab, "twominal — zsh");
+    }
+
+    #[test]
+    fn a_repositorys_branch_follows_its_directory() {
+        let repo = Path::new("/Users/me/repos/twominal");
+        let mut state = state(10, "zsh", "/Users/me/repos/twominal");
+        state.set_branch(repo, Some("main".into()));
+        let titles = compose(&state);
+        assert_eq!(titles.window, "~/repos/twominal (main) — zsh");
+        assert_eq!(titles.tab, "twominal (main) — zsh");
+
+        // Kept while the directory is the same, or can't be read.
+        state.update_process(Some(20), Some("vim".into()), Some(repo.into()));
+        state.update_process(Some(30), Some("sudo".into()), None);
+        assert_eq!(compose(&state).tab, "twominal (main) — sudo");
+
+        state.set_branch(repo, None);
+        assert_eq!(compose(&state).tab, "twominal — sudo");
+    }
+
+    #[test]
+    fn a_branch_never_shows_beside_another_directory() {
+        let repo = Path::new("/Users/me/repos/twominal");
+        let mut state = state(10, "zsh", "/Users/me/repos/twominal");
+        state.set_branch(repo, Some("main".into()));
+        state.update_process(Some(10), Some("zsh".into()), Some("/tmp".into()));
+        assert_eq!(compose(&state).window, "/tmp — zsh");
+        // An answer that comes late.
+        state.set_branch(repo, Some("main".into()));
+        assert_eq!(compose(&state).window, "/tmp — zsh");
+    }
+
+    #[test]
+    fn branch_names_are_sanitized() {
+        let mut state = state(10, "zsh", "/tmp");
+        state.set_branch(Path::new("/tmp"), Some("a\u{1b}]2;b\u{7}".into()));
+        assert_eq!(compose(&state).window, "/tmp (a]2;b) — zsh");
+        state.set_branch(Path::new("/tmp"), Some("\u{7}".into()));
+        assert_eq!(compose(&state).window, "/tmp — zsh");
     }
 
     #[test]

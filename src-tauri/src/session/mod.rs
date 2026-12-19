@@ -18,8 +18,9 @@
 //! the screen; take the smart command line's `LineAction`s and run programs at the prompt; and
 //! close. What App and UI and the smart command line keep of a tab runs in the session's `hook`
 //! (§6 rule 6), reached through `Sessions::call`. Each shell is known through its adapter in
-//! `shell`, and `title` names the tab.
+//! `shell`, and `title` names the tab, with the git branch `branch` finds.
 
+mod branch;
 pub mod hook;
 pub mod shell;
 #[cfg(test)]
@@ -376,6 +377,11 @@ enum WorkerMsg {
     Query(Request, Option<Resume>),
     /// The shell marked a prompt or command (A-02).
     Marker(Marker),
+    /// The git branch `cwd` is on, if any, as looked up for the title (UI-03).
+    Branch {
+        cwd: PathBuf,
+        branch: Option<String>,
+    },
     /// The smart command line finished with its line. Only tests wait for the answer.
     CommandLine {
         /// The prompt the action is for: at any other, it does nothing.
@@ -1017,6 +1023,7 @@ impl Sessions {
         let worker = Worker {
             id,
             rx,
+            tx: tx.clone(),
             term: Terminal {
                 term,
                 output,
@@ -1048,6 +1055,7 @@ impl Sessions {
             frame_in_flight: None,
             next_poll: Instant::now() + ACTIVE_POLL,
             titles: TitleState::default(),
+            finding_branch: false,
             published: None,
             exit_code: None,
             exited: exited.clone(),
@@ -1631,6 +1639,8 @@ impl Drop for Worker {
 struct Worker {
     id: u64,
     rx: Receiver<WorkerMsg>,
+    /// For what is looked up on other threads to come back by.
+    tx: Sender<WorkerMsg>,
     term: Terminal,
     /// How many reads of output had been counted when combining marks were last trimmed.
     trimmed: u64,
@@ -1671,6 +1681,8 @@ struct Worker {
     frame_in_flight: Option<Instant>,
     next_poll: Instant,
     titles: TitleState,
+    /// The directory's git branch is being looked up.
+    finding_branch: bool,
     published: Option<Titles>,
     exit_code: Option<i32>,
     /// The shell has exited. The worker keeps serving the tab, which may stay open (TERM-14).
@@ -2098,6 +2110,11 @@ impl Worker {
                 self.program_finished();
                 self.hook(|hook, ctx| hook.shell(ctx, ShellEvent::Exited));
                 self.running = false;
+            }
+            WorkerMsg::Branch { cwd, branch } => {
+                self.finding_branch = false;
+                self.titles.set_branch(&cwd, branch);
+                self.publish_titles();
             }
             WorkerMsg::PtyFailed => self.fail(),
             WorkerMsg::Attached { size, visible } => self.attached(size, visible),
@@ -2648,6 +2665,24 @@ impl Worker {
             *lock(&self.cwd) = Some(cwd.to_owned());
         }
         self.publish_titles();
+        self.find_branch();
+    }
+
+    /// Looks up the directory's git branch for the title (UI-03), on a thread of its own, since
+    /// the file system may be slow. There is one lookup at a time, so a stuck one holds up no
+    /// more than the branch.
+    fn find_branch(&mut self) {
+        let Some(cwd) = self.titles.cwd().filter(|_| !self.finding_branch) else {
+            return;
+        };
+        let (cwd, tx) = (cwd.to_owned(), self.tx.clone());
+        self.finding_branch = std::thread::Builder::new()
+            .name("git-branch".into())
+            .spawn(move || {
+                let branch = branch::branch(&cwd);
+                let _ = tx.send(WorkerMsg::Branch { cwd, branch });
+            })
+            .is_ok();
     }
 
     /// Tells the tab of its titles, if they changed: now, or once a moment has passed since it
@@ -3046,6 +3081,45 @@ mod tests {
             Some("last"),
             "{titles:?}"
         );
+    }
+
+    #[test]
+    fn the_title_follows_the_git_branch() {
+        let repo =
+            std::env::temp_dir().join(format!("twominal-title-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let switch = |branch: &str| {
+            let head = format!("ref: refs/heads/{branch}\n");
+            std::fs::write(repo.join(".git/HEAD"), head).unwrap();
+        };
+        switch("main");
+        let sessions = Sessions::default();
+        let mut options = options(program("/bin/sh", &["-c", "sleep 30; :"]));
+        options.cwd = repo.clone();
+        let rx = spawn_with(&sessions, options);
+        let titled = |part: &str| loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("a title") {
+                SessionEvent::Title(titles) if titles.tab.contains(part) => {
+                    assert!(titles.window.contains(part), "{titles:?}");
+                    break;
+                }
+                SessionEvent::Exited { .. } | SessionEvent::Failed => panic!("ended first"),
+                _ => {}
+            }
+        };
+        titled(" (main) — ");
+        // Switched from elsewhere, with no output here.
+        switch("side");
+        titled(" (side) — ");
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("a title") {
+                SessionEvent::Title(titles) if !titles.tab.contains('(') => break,
+                _ => {}
+            }
+        }
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
