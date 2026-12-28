@@ -134,6 +134,11 @@ opt-level = 3
 panic = "unwind"
 strip = true
 
+# Macros and build scripts run only while building, so stripping them gains nothing. Rust 1.96
+# also misaligns the macro libraries it strips, and macOS 27 then refuses to load them.
+[profile.release.build-override]
+strip = false
+
 # The fuzz target is built with `--cfg fuzzing` (REL-01).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
