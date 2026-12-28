@@ -1,6 +1,6 @@
 //! App state that is not a setting: whether the welcome tour was shown (UI-07), whether
-//! importing the shell's history was offered (SCL-46), and the windows to reopen after a
-//! relaunch (TERM-18).
+//! importing the shell's history was offered (SCL-46), and where the next launch opens its
+//! window (TERM-18).
 
 use std::io;
 use std::path::PathBuf;
@@ -22,19 +22,8 @@ pub struct AppState {
     /// The user answered the offer to import their zsh and bash history, or there was nothing
     /// to import.
     pub history_import_offered: bool,
-    /// The windows open when the app last quit, frontmost last.
-    pub windows: Vec<SavedWindow>,
-}
-
-/// A window to reopen: how many tabs it had and where it was. Not the tabs' directories, as
-/// each starts in the home directory again.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SavedWindow {
-    pub tab_count: usize,
-    /// The index of the active tab.
-    pub active: usize,
-    pub frame: Option<WindowFrame>,
+    /// Where the front window was when the app last quit, if one was open.
+    pub window_frame: Option<WindowFrame>,
 }
 
 /// A window's position and inner size, in logical points.
@@ -102,15 +91,15 @@ impl StateStore {
         self.save(&state)
     }
 
-    /// The windows saved at the last quit.
-    pub fn saved_windows(&self) -> Vec<SavedWindow> {
-        self.state.lock().unwrap().windows.clone()
+    /// Where the front window was at the last quit.
+    pub fn window_frame(&self) -> Option<WindowFrame> {
+        self.state.lock().unwrap().window_frame
     }
 
-    /// Records the windows open as the app quits.
-    pub fn save_windows(&self, windows: Vec<SavedWindow>) -> io::Result<()> {
+    /// Records where the front window is as the app quits.
+    pub fn save_window_frame(&self, frame: Option<WindowFrame>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        state.windows = windows;
+        state.window_frame = frame;
         self.save(&state)
     }
 
@@ -168,53 +157,48 @@ mod tests {
     }
 
     #[test]
-    fn saved_windows_survive_a_relaunch() {
-        let path = temp_path("windows");
-        let windows = vec![SavedWindow {
-            tab_count: 2,
-            active: 1,
-            frame: Some(WindowFrame {
-                x: 10.0,
-                y: 20.0,
-                width: 800.0,
-                height: 600.0,
-            }),
-        }];
+    fn the_window_frame_survives_a_relaunch() {
+        let path = temp_path("frame");
+        let frame = WindowFrame {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 600.0,
+        };
         let store = StateStore::load(path.clone());
         store.mark_tour_seen().unwrap();
-        store.save_windows(windows.clone()).unwrap();
+        store.save_window_frame(Some(frame)).unwrap();
         let reloaded = StateStore::load(path);
-        assert_eq!(reloaded.saved_windows(), windows);
+        assert_eq!(reloaded.window_frame(), Some(frame));
         assert!(!reloaded.take_tour_pending(), "other state is kept");
     }
 
     #[test]
-    fn state_from_before_saved_windows_still_loads() {
+    fn state_from_before_the_window_frame_still_loads() {
         let path = temp_path("old");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, br#"{"tourVersionSeen": 1}"#).unwrap();
         let store = StateStore::load(path);
-        assert!(store.saved_windows().is_empty());
+        assert!(store.window_frame().is_none());
         assert!(!store.take_tour_pending());
         assert!(store.take_import_offer(), "never offered before");
     }
 
     #[test]
-    fn directories_saved_by_an_earlier_version_are_not_reopened() {
-        let path = temp_path("directories");
+    fn windows_saved_by_an_earlier_version_are_forgotten() {
+        let path = temp_path("windows");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            br#"{"tourVersionSeen": 1, "windows": [{"tabs": ["/tmp", "/usr"], "active": 1,
+            br#"{"tourVersionSeen": 1, "windows": [{"tabCount": 2, "active": 1,
                 "frame": {"x": 10, "y": 20, "width": 800, "height": 600}}]}"#,
         )
         .unwrap();
-        let store = StateStore::load(path);
-        let windows = store.saved_windows();
-        assert_eq!(windows.len(), 1);
-        assert_eq!(windows[0].tab_count, 0, "one tab, in the home directory");
-        assert!(windows[0].frame.is_some(), "where it was is kept");
+        let store = StateStore::load(path.clone());
         assert!(!store.take_tour_pending(), "other state is kept");
+        store.save_window_frame(None).unwrap();
+        let saved = fs::read_to_string(path).unwrap();
+        assert!(!saved.contains("tabCount"), "TERM-18: {saved}");
     }
 
     #[test]

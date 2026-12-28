@@ -1,6 +1,6 @@
-//! Windows: creation, focus tracking, per-window bootstrap data, and saving and restoring them
-//! across launches (TERM-18). Quitting asks first while programs run (TERM-13). The window in
-//! front at launch shows the splash screen; no later window does (SPL-01, SPL-08).
+//! Windows: creation, focus tracking, per-window bootstrap data, and opening one at launch where
+//! the last was (TERM-18). Quitting asks first while programs run (TERM-13). The window opened at
+//! launch shows the splash screen; no later window does (SPL-01, SPL-08).
 //!
 //! Each window is one webview with its own tab bar; native window tabbing stays off. Tabs are
 //! owned by the window's frontend, sessions by `Sessions`. A tab can move to another window, or
@@ -26,15 +26,13 @@ use crate::settings::keymap::{self, Binding};
 use crate::platform::keyboard::LayoutMap;
 use crate::session::Sessions;
 use crate::settings::{Appearance, Problems, Settings, SettingsStore, Theme};
-use crate::app::state::{SavedWindow, StateStore, WindowFrame};
+use crate::app::state::{StateStore, WindowFrame};
 
-/// The tabs a new window opens with.
+/// What a new window opens with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Restore {
-    /// Each tab's working directory, in order.
-    pub tabs: Vec<PathBuf>,
-    pub active: usize,
+pub struct Start {
+    /// The working directory of its tab, or `None` for the home directory.
+    pub cwd: Option<PathBuf>,
     /// Tabs moved here from another window, which open instead (USA-02).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub adopt: Vec<MovingTab>,
@@ -92,10 +90,8 @@ pub struct Windows {
     next: AtomicU32,
     /// The window focused last. Kept after it loses focus to a panel, like macOS's main window.
     focused: Mutex<Option<String>>,
-    /// The tabs each new window starts with, until its page asks for them.
-    restore: Mutex<HashMap<String, Restore>>,
-    /// Each window's tabs as its frontend last reported them: session ids and the active index.
-    tabs: Mutex<HashMap<String, (Vec<u64>, usize)>>,
+    /// What each new window starts with, until its page asks for it.
+    start: Mutex<HashMap<String, Start>>,
     /// The current keyboard layout, for Option-as-Meta (TERM-12).
     keyboard: Mutex<LayoutMap>,
     /// The window showing the splash screen, until its page asks (SPL-01).
@@ -104,24 +100,13 @@ pub struct Windows {
     drag_over: Mutex<Option<String>>,
     /// The user confirmed quitting with programs running.
     quit_confirmed: AtomicBool,
-    /// The windows were saved for this quit.
+    /// Where the front window is was saved for this quit.
     saved: AtomicBool,
 }
 
 impl Windows {
     fn next_label(&self) -> String {
         format!("win-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
-    }
-
-    /// Takes tabs `ids` out of window `label`'s, as they leave it.
-    fn tabs_left(&self, label: &str, ids: &[u64]) {
-        if let Some((tabs, active)) = self.tabs.lock().unwrap().get_mut(label) {
-            let active_id = tabs.get(*active).copied();
-            tabs.retain(|id| !ids.contains(id));
-            *active = active_id
-                .and_then(|id| tabs.iter().position(|&tab| tab == id))
-                .unwrap_or(0);
-        }
     }
 
     pub fn focused(&self) -> Option<String> {
@@ -140,8 +125,7 @@ impl Windows {
         if focused.as_deref() == Some(label) {
             *focused = None;
         }
-        self.restore.lock().unwrap().remove(label);
-        self.tabs.lock().unwrap().remove(label);
+        self.start.lock().unwrap().remove(label);
     }
 
     pub fn set_keyboard_layout(&self, layout: LayoutMap) {
@@ -160,19 +144,13 @@ impl Windows {
     }
 }
 
-/// Opens the windows of a cold start: those saved at the last quit (TERM-18), or one new window
-/// (TERM-01). The last one opened ends up in front and shows the splash screen, unless the user
-/// turned it off (SPL-01, SPL-07).
-pub fn open_at_launch(app: &AppHandle, saved: Vec<SavedWindow>) -> tauri::Result<()> {
+/// Opens the window of a cold start (TERM-01): one, with one tab in the home directory, however
+/// many were open at the last quit, at `frame`, where the front one was (TERM-18). It shows the
+/// splash screen, unless the user turned it off (SPL-01, SPL-07).
+pub fn open_at_launch(app: &AppHandle, frame: Option<WindowFrame>) -> tauri::Result<()> {
     let splash = app.state::<SettingsStore>().get().show_splash;
-    if saved.is_empty() {
-        open_with(app, None, None, splash)?;
-        return Ok(());
-    }
-    let last = saved.len() - 1;
-    for (index, window) in saved.into_iter().enumerate() {
-        reopen(app, window, splash && index == last)?;
-    }
+    let frame = frame.filter(|frame| on_screen(app, frame));
+    open_with(app, Start::default(), frame, splash)?;
     Ok(())
 }
 
@@ -184,52 +162,35 @@ const SPLASH_SCRIPT: &str = "document.documentElement.dataset.splash = \"\";";
 const FIRST_FRAME_SCRIPT: &str =
     "requestAnimationFrame((time) => { window.__twominalFirstFrame = time; });";
 
-/// Opens a window whose first tab starts in `cwd`, or in the home directory. Never with the
-/// splash screen (SPL-08).
+/// Opens a window whose tab starts in `cwd`, or in the home directory. Never with the splash
+/// screen (SPL-08).
 pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindow> {
-    let restore = cwd.map(|cwd| Restore {
-        tabs: vec![cwd],
-        ..Restore::default()
-    });
-    open_with(app, restore, None, false)
-}
-
-/// Reopens a window saved at the last quit, each of its tabs in the home directory.
-fn reopen(app: &AppHandle, saved: SavedWindow, splash: bool) -> tauri::Result<WebviewWindow> {
-    let frame = saved.frame.filter(|frame| on_screen(app, frame));
-    let restore = (saved.tab_count > 0).then(|| Restore {
-        active: saved.active.min(saved.tab_count - 1),
-        tabs: vec![crate::platform::home_dir(); saved.tab_count],
-        adopt: Vec::new(),
-    });
-    open_with(app, restore, frame, splash)
+    let start = Start {
+        cwd,
+        ..Start::default()
+    };
+    open_with(app, start, None, false)
 }
 
 fn open_with(
     app: &AppHandle,
-    restore: Option<Restore>,
+    start: Start,
     frame: Option<WindowFrame>,
     splash: bool,
 ) -> tauri::Result<WebviewWindow> {
     let label = app.state::<Windows>().next_label();
-    open_labelled(app, label, restore, frame, splash)
+    open_labelled(app, label, start, frame, splash)
 }
 
 fn open_labelled(
     app: &AppHandle,
     label: String,
-    restore: Option<Restore>,
+    start: Start,
     frame: Option<WindowFrame>,
     splash: bool,
 ) -> tauri::Result<WebviewWindow> {
     let windows = app.state::<Windows>();
-    if let Some(restore) = restore {
-        windows
-            .restore
-            .lock()
-            .unwrap()
-            .insert(label.clone(), restore);
-    }
+    windows.start.lock().unwrap().insert(label.clone(), start);
     // The page starts in the current appearance; `appearance-changed` keeps it there.
     let store = app.state::<SettingsStore>();
     let appearance = store.appearance();
@@ -262,7 +223,7 @@ fn open_labelled(
     Ok(window)
 }
 
-/// Whether a saved window's top-left corner is on a connected display, so it can be reached.
+/// Whether a window's top-left corner would be on a connected display, so it can be reached.
 fn on_screen(app: &AppHandle, frame: &WindowFrame) -> bool {
     app.available_monitors().is_ok_and(|monitors| {
         monitors.iter().any(|monitor| {
@@ -383,42 +344,17 @@ pub fn menu_target(app: &AppHandle) -> Option<String> {
         })
 }
 
-/// Saves the open windows, how many tabs each has and their frames for the next launch
-/// (TERM-18). Windows closed before quitting are not reopened. Runs once per quit.
+/// Saves where the front window is, for the one the next launch opens (TERM-18). Not how many
+/// windows or tabs are open, as none reopen. Runs once per quit.
 pub fn save_for_relaunch(app: &AppHandle) {
-    let windows = app.state::<Windows>();
-    if windows.saved.swap(true, Ordering::SeqCst) {
+    if app.state::<Windows>().saved.swap(true, Ordering::SeqCst) {
         return;
     }
-    let focused = windows.focused();
-    let mut saved: Vec<(bool, u32, SavedWindow)> = Vec::new();
-    for (label, (ids, active)) in windows.tabs.lock().unwrap().iter() {
-        let Some(window) = app.get_webview_window(label) else {
-            continue;
-        };
-        if ids.is_empty() {
-            continue;
-        }
-        let number = label
-            .strip_prefix("win-")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
-        let frontmost = focused.as_deref() == Some(label.as_str());
-        saved.push((
-            frontmost,
-            number,
-            SavedWindow {
-                tab_count: ids.len(),
-                active: *active,
-                frame: window_frame(&window),
-            },
-        ));
-    }
-    // Reopened in this order, so the window that was in front ends up in front again.
-    saved.sort_by_key(|(frontmost, number, _)| (*frontmost, *number));
-    let saved = saved.into_iter().map(|(_, _, window)| window).collect();
-    if let Err(err) = app.state::<StateStore>().save_windows(saved) {
-        eprintln!("Couldn’t save the open windows: {err}");
+    let frame = menu_target(app)
+        .and_then(|label| app.get_webview_window(&label))
+        .and_then(|window| window_frame(&window));
+    if let Err(err) = app.state::<StateStore>().save_window_frame(frame) {
+        eprintln!("Couldn’t save the window’s position: {err}");
     }
 }
 
@@ -458,8 +394,9 @@ pub fn allow_quit(app: &AppHandle) -> bool {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInit {
-    /// The tabs to open, or `None` for one tab in the home directory.
-    restore: Option<Restore>,
+    /// What the window opens with: by default, as when its page reloads, one tab in the home
+    /// directory.
+    start: Start,
     settings: Settings,
     appearance: Appearance,
     keymap: Vec<Binding>,
@@ -489,7 +426,12 @@ pub fn window_init(
     crate::app::finish_setup_once(&app);
     let settings = store.get();
     WindowInit {
-        restore: windows.restore.lock().unwrap().remove(window.label()),
+        start: windows
+            .start
+            .lock()
+            .unwrap()
+            .remove(window.label())
+            .unwrap_or_default(),
         keymap: keymap::bindings(&settings.keymap),
         keyboard_layout: windows.keyboard.lock().unwrap().clone(),
         settings,
@@ -560,18 +502,16 @@ pub async fn tab_move(
         }
         MoveTo::NewWindow { drop, grab } => {
             let frame = new_window_frame(&app, &window, drop, grab);
-            let restore = Restore {
-                active: tabs.len() - 1,
+            let start = Start {
                 adopt: tabs.clone(),
-                ..Restore::default()
+                ..Start::default()
             };
-            if let Err(err) = open_labelled(&app, target.clone(), Some(restore), frame, false) {
+            if let Err(err) = open_labelled(&app, target.clone(), start, frame, false) {
                 sessions.unpark(&ids);
                 return Err(err.to_string());
             }
         }
     }
-    windows.tabs_left(&from, &ids);
     expire_move(app.clone(), tabs, target.clone(), Some(from));
     Ok(target)
 }
@@ -727,21 +667,6 @@ fn strip_at(app: &AppHandle, x: f64, y: f64) -> Option<(String, f64)> {
         })
 }
 
-/// Records a window's tabs, in order, for restoring after a relaunch.
-#[tauri::command]
-pub fn window_tabs_changed(
-    window: WebviewWindow,
-    windows: State<'_, Windows>,
-    sessions: Vec<u64>,
-    active: usize,
-) {
-    windows
-        .tabs
-        .lock()
-        .unwrap()
-        .insert(window.label().to_owned(), (sessions, active));
-}
-
 /// Quits after the user confirmed it with programs running.
 #[tauri::command]
 pub fn app_quit(app: AppHandle, windows: State<'_, Windows>) {
@@ -824,24 +749,6 @@ mod tests {
             "a reload doesn't show it again"
         );
     }
-    #[test]
-    fn tabs_that_leave_are_no_longer_saved_with_their_window() {
-        let windows = Windows::default();
-        windows
-            .tabs
-            .lock()
-            .unwrap()
-            .insert("win-1".into(), (vec![4, 5, 6, 7], 2));
-        windows.tabs_left("win-1", &[5]);
-        assert_eq!(windows.tabs.lock().unwrap()["win-1"], (vec![4, 6, 7], 1));
-        windows.tabs_left("win-1", &[6]);
-        assert_eq!(
-            windows.tabs.lock().unwrap()["win-1"],
-            (vec![4, 7], 0),
-            "the active tab left"
-        );
-        windows.tabs_left("win-2", &[1]);
-    }
 
     #[test]
     fn a_move_says_where_tabs_go() {
@@ -865,19 +772,19 @@ mod tests {
                 grab: Some(Point { x: 60.0, y: 15.0 })
             }
         );
-        let restore = Restore {
+        let start = Start {
             adopt: vec![MovingTab {
                 session: Some(3),
                 state: serde_json::json!({"title": "vim"}),
             }],
-            ..Restore::default()
+            ..Start::default()
         };
         assert_eq!(
-            serde_json::to_value(&restore).unwrap(),
-            serde_json::json!({"tabs": [], "active": 0, "adopt": [{"session": 3, "state": {"title": "vim"}}]})
+            serde_json::to_value(&start).unwrap(),
+            serde_json::json!({"cwd": null, "adopt": [{"session": 3, "state": {"title": "vim"}}]})
         );
         assert!(
-            serde_json::to_value(Restore::default()).unwrap()["adopt"].is_null(),
+            serde_json::to_value(Start::default()).unwrap()["adopt"].is_null(),
             "a window that adopts nothing says nothing of it"
         );
     }

@@ -32,15 +32,14 @@ export function buildRelease() {
 
 /**
  * A home for one launch: settings with the splash on or off and zsh as the shell, unless
- * `settings` gives the whole file; the tour and the history import already dealt with; `tabs`
- * tabs in one window, at `frame` (logical points, as state.json keeps it) if given; and zsh
- * startup files that are empty but for `zshrc`. `files` adds more, by path from the home, such
- * as `data/history.jsonl` for the app's data folder, which is named after the app's
- * `identifier`. The home is made in `parent`.
+ * `settings` gives the whole file; the tour and the history import already dealt with; the
+ * window at `frame` (logical points, as state.json keeps it) if given; and zsh startup files
+ * that are empty but for `zshrc`. `files` adds more, by path from the home, such as
+ * `data/history.jsonl` for the app's data folder, which is named after the app's `identifier`.
+ * The home is made in `parent`.
  */
 export function freshHome({
   splash = false,
-  tabs = 1,
   zshrc = "",
   settings,
   frame,
@@ -59,11 +58,9 @@ export function freshHome({
   );
   const data = path.join(home, "Library/Application Support", identifier);
   fs.mkdirSync(data, { recursive: true });
-  const window = { tabCount: tabs, active: 0, ...(frame && { frame }) };
-  const windows = tabs > 1 || frame ? [window] : [];
   fs.writeFileSync(
     path.join(data, "state.json"),
-    JSON.stringify({ tourVersionSeen: 1, historyImportOffered: true, windows, ...state }),
+    JSON.stringify({ tourVersionSeen: 1, historyImportOffered: true, windowFrame: frame, ...state }),
   );
   const zdot = path.join(home, "zdot");
   fs.mkdirSync(zdot);
@@ -378,6 +375,7 @@ export const KEY = {
   tab: { code: 48 },
   escape: { code: 53 },
   ctrlC: { code: 8, flags: 0x40000 },
+  newTab: { code: 17, flags: 0x100000 },
 };
 
 /**

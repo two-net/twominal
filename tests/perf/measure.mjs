@@ -29,12 +29,15 @@ import {
   entries,
   freshHome,
   hideApp,
+  KEY,
   launch as launchApp,
   macosVersion,
   mark,
+  postKeys,
   releaseBinary,
   sleep,
   waitFor,
+  waitForWindow,
   watchWindow,
 } from "../harness.mjs";
 
@@ -304,10 +307,31 @@ precmd_functions+=(__perf_output)
   }
 }
 
-/** The app's memory once it has settled, with all its WebKit processes. */
-async function settledMemory(home, waitMs) {
+/** How many processes `pid` started itself that still run: for the app, one shell a tab. */
+function childCount(pid) {
+  const out = execFileSync("/bin/ps", ["-axo", "ppid="], { encoding: "utf8" });
+  return out.split("\n").filter((line) => Number(line) === pid).length;
+}
+
+/** Opens `count` more tabs in the app with ⌘T, as every launch starts with one (TERM-18). */
+async function openTabs(app, count) {
+  await waitForWindow(app);
+  await sleep(2000);
+  const { pid } = app.child;
+  const wanted = childCount(pid) + count;
+  postKeys(pid, Array(count).fill(KEY.newTab));
+  const until = Date.now() + 5000;
+  while (childCount(pid) < wanted) {
+    if (Date.now() > until) throw new Error("the tabs didn't open (allow posting keys, in Accessibility)");
+    await sleep(100);
+  }
+}
+
+/** The app's memory once it has settled with `moreTabs` tabs more, with all its WebKit processes. */
+async function settledMemory(home, waitMs, moreTabs = 0) {
   const app = launch(home, { record: false });
   try {
+    if (moreTabs) await openTabs(app, moreTabs);
     await sleep(waitMs);
     return footprintMB([app.child.pid, ...webkitProcesses(app.launched)]);
   } finally {
@@ -320,7 +344,14 @@ async function memory() {
   const full = await settledMemory(freshHome({ zshrc: "seq -w 1 12000\n" }), 8000);
   result("PERF-07", "one window, one tab, full scrollback", `${full.toFixed(0)} MB`, "≤ 200 MB", full <= 200);
   const one = await settledMemory(freshHome(), 8000);
-  const four = await settledMemory(freshHome({ tabs: 4 }), 10_000);
+  let four;
+  try {
+    four = await settledMemory(freshHome(), 10_000, 3);
+  } catch (error) {
+    // Posting keys needs permission (Privacy & Security ▸ Accessibility).
+    result("PERF-07", "each tab more, empty scrollback", `skipped: ${error.message.split("\n")[0]}`, "≤ 30 MB", null);
+    return;
+  }
   const perTab = (four - one) / 3;
   result("PERF-07", "each tab more, empty scrollback", `${perTab.toFixed(1)} MB`, "≤ 30 MB", perTab <= 30);
 }

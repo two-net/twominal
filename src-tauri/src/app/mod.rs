@@ -182,14 +182,13 @@ pub fn run() {
             // Held only while Twominal is in front, which it follows from here (SEC-07).
             platform::secure_input::watch();
 
-            // Reopen the windows of the last quit (TERM-18), or one new window (TERM-01), as soon
-            // as they can be drawn; the rest of starting up waits (PERF-01).
-            let saved = app.state::<StateStore>().saved_windows();
-            // Twominal's windows have their own tabs, not macOS's (USA-02); before any opens,
-            // so windows reopened together stay apart.
+            // Open one window (TERM-01), where the front one was at the last quit (TERM-18), as
+            // soon as it can be drawn; the rest of starting up waits (PERF-01).
+            let frame = app.state::<StateStore>().window_frame();
+            // Twominal's windows have their own tabs, not macOS's (USA-02); before any opens.
             platform::window::disallow_native_tabs();
             perf::mark("open-windows");
-            windows::open_at_launch(app.handle(), saved)?;
+            windows::open_at_launch(app.handle(), frame)?;
             perf::mark("setup-done");
             app.manage(PendingSetup(std::sync::Mutex::new(Some(settings_path))));
             let handle = app.handle().clone();
@@ -313,7 +312,6 @@ pub fn run() {
             windows::window_init,
             windows::window_open,
             windows::settings_open,
-            windows::window_tabs_changed,
             windows::tab_move,
             windows::tab_drag_over,
             windows::tab_drag_end,

@@ -280,7 +280,7 @@ function tabFields({ cwd = null, cwdFrom = null, private: isPrivate = false } = 
     reader,
     // Reported by copy mode, Vim mode, private mode and the smart command line (UI-05).
     indicators: { copy: null, vimMode: null, private: isPrivate, scl: null },
-    // Nothing typed here is stored, by Twominal or by the shell, nor reopened (SCL-45).
+    // Nothing typed here is stored, by Twominal or by the shell (SCL-45).
     private: isPrivate,
     // Where the shell stands for the smart command line, as its session last said (SCL-02).
     line: { state: "starting", seq: 0 },
@@ -394,7 +394,6 @@ async function startSession(tab) {
   if (tabs.activeId === tab.id) reportFocus(tab, windowFocused);
   if (grid !== asked) resizeSession(tab);
   sendPending(tab);
-  reportTabs();
 }
 
 /** Sends what was typed or pasted while the shell started, once it waits for input (SPL-04). */
@@ -433,7 +432,6 @@ function fail(tab, cause) {
   showCommandLine(tab);
   showFailure(tab);
   if (tab === splashTab) splash.ready();
-  reportTabs();
   // Focused once the splash is gone, so keys typed over it don't press Retry.
   Promise.resolve(splash?.closed).then(() => {
     if (tab === tabs.active && tab.failed && !document.querySelector("dialog[open]")) focusTerminal();
@@ -638,7 +636,6 @@ function showActive(previous = null) {
   showNewOutput();
   tabBar.setVisible(tabBarVisible(tabs.count, store.settings.alwaysShowTabBar));
   tabBar.render();
-  reportTabs();
   focusTerminal();
 }
 
@@ -676,7 +673,6 @@ function scrollView({ delta = 0, to = null }) {
 function moveTab(id, index) {
   if (!tabs.move(id, index)) return;
   tabBar.render({ flip: true });
-  reportTabs();
 }
 
 /** Closes a tab, first asking if a program other than the idle shell runs in it (TERM-13). */
@@ -719,7 +715,6 @@ async function moveTabs(list, to) {
     return false;
   }
   for (const tab of moving) detachTab(tab.id);
-  if (tabs.count > 0) reportTabs();
   return true;
 }
 
@@ -786,7 +781,6 @@ function adoptTabs(moved, { x = null, activate: activateMoved = false } = {}) {
     lineChanged(tab);
     if (session) attachSession(tab, session);
   }
-  reportTabs();
 }
 
 /** Has `tab` take up `session`, moved here with it; its events count from now on. */
@@ -825,7 +819,6 @@ async function attachSession(tab, session) {
   if (tabs.activeId === tab.id) reportFocus(tab, windowFocused);
   if (grid !== asked) resizeSession(tab);
   sendPending(tab);
-  reportTabs();
 }
 
 // Another window's tab, dragged over this one's tab bar, and where it would go.
@@ -885,18 +878,6 @@ listenHere("confirm-quit", async (event) => {
   });
   if (confirmed) invoke("app_quit");
 });
-
-/**
- * Tells the backend this window's tabs, so as many reopen after a relaunch (TERM-18). Private
- * tabs leave no trace, and don't (SCL-45).
- */
-function reportTabs() {
-  const live = tabs.tabs.filter((tab) => tab.session && !tab.private);
-  invoke("window_tabs_changed", {
-    sessions: live.map((tab) => tab.session),
-    active: Math.max(0, live.indexOf(tabs.active)),
-  });
-}
 
 function resizeSession(tab) {
   if (!tab.session) return;
@@ -3143,17 +3124,9 @@ listenAll("history-changed", () => {
 // The window is set up: from here on, keys go where input.js says.
 started = true;
 
-// Start: as many tabs as this window had at the last quit (TERM-18), or one tab (TERM-01).
-
-const restore = init.restore ?? { tabs: [null], active: 0 };
-if (restore.adopt?.length) {
-  // A window opened for tabs moved from another (USA-02).
-  adoptTabs(restore.adopt, { activate: true });
-} else {
-  for (const cwd of restore.tabs) openTab({ cwd });
-  const first = tabs.tabs[restore.active];
-  if (first) activate(first.id);
-}
+// Start: the tabs moved here, in a window opened for them (USA-02), or one tab (TERM-01).
+if (init.start.adopt?.length) adoptTabs(init.start.adopt, { activate: true });
+else openTab({ cwd: init.start.cwd });
 
 if (splash) splashTab = tabs.active;
 

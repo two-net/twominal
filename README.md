@@ -111,7 +111,7 @@ cd src-tauri && cargo +nightly fuzz run -s none output -- -dict=fuzz/output.dict
 | Shell integration scripts | `shell-integration/` in that support folder |
 | Crash reports | `~/Library/Logs/Twominal/`; on Linux `$XDG_STATE_HOME/twominal/logs/`, else `~/.local/state/twominal/logs/`; on Windows `%LOCALAPPDATA%\Twominal\Logs\` (newest 20) |
 
-These are readable by their owner only, and Twominal puts that back if a file is opened up. Private tabs (⇧⌘N) are stored in none of them and do not reopen. On first launch Twominal can import `~/.zsh_history` and `~/.bash_history`; it only reads them.
+These are readable by their owner only, and Twominal puts that back if a file is opened up. Private tabs (⇧⌘N) are stored in none of them. On first launch Twominal can import `~/.zsh_history` and `~/.bash_history`; it only reads them.
 
 Crash reports stay on this computer. There is no updater, analytics, or upload. Native crashes are kept by the system: macOS in `~/Library/Logs/DiagnosticReports/`, Windows in Reliability Monitor.
 
