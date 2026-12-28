@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tauri::webview::NewWindowResponse;
 use tauri::window::Color;
 use tauri::{
-    AppHandle, Emitter, EventTarget, Manager, State, Url, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, EventTarget, Manager, Monitor, State, Url, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
@@ -85,6 +85,9 @@ const MOVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// windows.
 const CASCADE: f64 = 22.0;
 
+/// The width and height of a window that takes them from no other.
+const DEFAULT_SIZE: (f64, f64) = (640.0, 480.0);
+
 #[derive(Default)]
 pub struct Windows {
     next: AtomicU32,
@@ -98,6 +101,9 @@ pub struct Windows {
     splash: Mutex<Option<String>>,
     /// The window whose tab bar a tab dragged from another is over, while it is (USA-02).
     drag_over: Mutex<Option<String>>,
+    /// Held while a window opened from another is placed and built, so that two opened at once
+    /// don't take the same place. Never on the main thread, which building waits for.
+    placing: Mutex<()>,
     /// The user confirmed quitting with programs running.
     quit_confirmed: AtomicBool,
     /// Where the front window is was saved for this quit.
@@ -172,6 +178,29 @@ pub fn open(app: &AppHandle, cwd: Option<PathBuf>) -> tauri::Result<WebviewWindo
     open_with(app, start, None, false)
 }
 
+/// Opens a window from `source`, its tab starting in `cwd`: at the default size, cascaded from
+/// `source` (TERM-02). Not on the main thread.
+fn open_from(app: &AppHandle, source: &WebviewWindow, cwd: Option<PathBuf>) -> tauri::Result<()> {
+    let start = Start {
+        cwd,
+        ..Start::default()
+    };
+    let windows = app.state::<Windows>();
+    let _placing = windows.placing.lock().unwrap();
+    let frame = window_frame(source).map(|frame| {
+        let (width, height) = DEFAULT_SIZE;
+        cascaded(
+            app,
+            WindowFrame {
+                width,
+                height,
+                ..frame
+            },
+        )
+    });
+    open_with(app, start, frame, false).map(drop)
+}
+
 fn open_with(
     app: &AppHandle,
     start: Start,
@@ -200,7 +229,7 @@ fn open_labelled(
         .initialization_script(appearance.init_script())
         .background_color(background(&appearance))
         .title(&app.package_info().name)
-        .inner_size(640.0, 480.0)
+        .inner_size(DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         .min_inner_size(360.0, 200.0);
     if let Some(frame) = frame {
         builder = builder
@@ -225,15 +254,79 @@ fn open_labelled(
 
 /// Whether a window's top-left corner would be on a connected display, so it can be reached.
 fn on_screen(app: &AppHandle, frame: &WindowFrame) -> bool {
-    app.available_monitors().is_ok_and(|monitors| {
-        monitors.iter().any(|monitor| {
-            let scale = monitor.scale_factor();
-            let position = monitor.position().to_logical::<f64>(scale);
-            let size = monitor.size().to_logical::<f64>(scale);
-            (position.x..position.x + size.width).contains(&frame.x)
-                && (position.y..position.y + size.height).contains(&frame.y)
-        })
+    monitor_at(app, frame).is_some()
+}
+
+/// The display a window's top-left corner is on.
+fn monitor_at(app: &AppHandle, frame: &WindowFrame) -> Option<Monitor> {
+    app.available_monitors().ok()?.into_iter().find(|monitor| {
+        let scale = monitor.scale_factor();
+        let position = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        (position.x..position.x + size.width).contains(&frame.x)
+            && (position.y..position.y + size.height).contains(&frame.y)
     })
+}
+
+/// `frame` moved a little below and to the right, on the same display, to where no window is.
+fn cascaded(app: &AppHandle, frame: WindowFrame) -> WindowFrame {
+    let taken: Vec<WindowFrame> = app
+        .webview_windows()
+        .values()
+        .filter_map(window_frame)
+        .collect();
+    let area = monitor_at(app, &frame).map(|monitor| {
+        let scale = monitor.scale_factor();
+        let area = monitor.work_area();
+        let position = area.position.to_logical::<f64>(scale);
+        let size = area.size.to_logical::<f64>(scale);
+        WindowFrame {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        }
+    });
+    cascade(frame, &taken, area)
+}
+
+/// Steps `frame` down and to the right until its corner is at none of the `taken` windows'. At
+/// the right or bottom edge of `area`, the display without its menu bar and Dock, it goes on
+/// from the opposite one.
+fn cascade(frame: WindowFrame, taken: &[WindowFrame], area: Option<WindowFrame>) -> WindowFrame {
+    let step = |at: f64, length: f64, area: Option<(f64, f64)>| {
+        let next = at + CASCADE;
+        let Some((start, room)) = area else {
+            return next;
+        };
+        // A window with no room to step in hangs over the edge, by half the display at most.
+        let length = if length + CASCADE <= room {
+            length
+        } else {
+            room / 2.0
+        };
+        if next + length > start + room {
+            start
+        } else {
+            next
+        }
+    };
+    let is_taken = |frame: &WindowFrame| {
+        taken.iter().any(|other| {
+            (other.x - frame.x).abs() < CASCADE / 2.0 && (other.y - frame.y).abs() < CASCADE / 2.0
+        })
+    };
+    let mut next = frame;
+    // Each window takes one place at most, so one step more than there are windows finds a free
+    // one, unless the steps come round to where they began.
+    for _ in 0..=taken.len() {
+        next.x = step(next.x, frame.width, area.map(|area| (area.x, area.width)));
+        next.y = step(next.y, frame.height, area.map(|area| (area.y, area.height)));
+        if !is_taken(&next) {
+            break;
+        }
+    }
+    next
 }
 
 /// Brings everything outside the pages into the effective appearance; the pages follow
@@ -451,15 +544,16 @@ pub fn settings_open(app: AppHandle, section: Option<String>) -> Result<(), Stri
     open_settings(&app, section.as_deref()).map_err(|err| err.to_string())
 }
 
-/// Opens a new window starting in the directory of session `cwd_from`.
+/// Opens a new window from this one, starting in the directory of session `cwd_from`.
 #[tauri::command]
 pub async fn window_open(
     app: AppHandle,
+    window: WebviewWindow,
     sessions: State<'_, Sessions>,
     cwd_from: Option<u64>,
 ) -> Result<(), String> {
     let cwd = cwd_from.and_then(|id| sessions.cwd(id));
-    open(&app, cwd).map(drop).map_err(|err| err.to_string())
+    open_from(&app, &window, cwd).map_err(|err| err.to_string())
 }
 
 /// Moves tabs from this window to another, or to a new one (USA-02), their shells running on.
@@ -501,6 +595,7 @@ pub async fn tab_move(
             }
         }
         MoveTo::NewWindow { drop, grab } => {
+            let _placing = windows.placing.lock().unwrap();
             let frame = new_window_frame(&app, &window, drop, grab);
             let start = Start {
                 adopt: tabs.clone(),
@@ -543,11 +638,7 @@ fn new_window_frame(
     });
     dropped
         .filter(|dropped| on_screen(app, dropped))
-        .or(Some(WindowFrame {
-            x: frame.x + CASCADE,
-            y: frame.y + CASCADE,
-            ..frame
-        }))
+        .or_else(|| Some(cascaded(app, frame)))
 }
 
 /// Gives tabs that haven't arrived in `to` a while after they left back to the window they
@@ -787,6 +878,60 @@ mod tests {
             serde_json::to_value(Start::default()).unwrap()["adopt"].is_null(),
             "a window that adopts nothing says nothing of it"
         );
+    }
+
+    fn frame(x: f64, y: f64, width: f64, height: f64) -> WindowFrame {
+        WindowFrame {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_window_opens_where_no_other_is() {
+        let area = Some(frame(0.0, 25.0, 1440.0, 800.0));
+        let source = frame(100.0, 100.0, 640.0, 480.0);
+        let mut open = vec![source];
+        // Three from the same window, as when it is brought back to the front each time.
+        for corner in [(122.0, 122.0), (144.0, 144.0), (166.0, 166.0)] {
+            let next = cascade(source, &open, area);
+            assert_eq!((next.x, next.y), corner, "TERM-02");
+            assert_eq!((next.width, next.height), (640.0, 480.0));
+            open.push(next);
+        }
+        // One moved away leaves its place free.
+        open.remove(1);
+        let next = cascade(source, &open, area);
+        assert_eq!((next.x, next.y), (122.0, 122.0));
+    }
+
+    #[test]
+    fn cascaded_windows_stay_on_their_display() {
+        // The second display, to the left of the main one.
+        let area = frame(-1440.0, 25.0, 1440.0, 800.0);
+        let mut open = vec![frame(-700.0, 300.0, 640.0, 480.0)];
+        for _ in 0..60 {
+            let next = cascade(open[open.len() - 1], &open, Some(area));
+            assert!(next.x >= area.x && next.x + next.width <= area.x + area.width);
+            assert!(next.y >= area.y && next.y + next.height <= area.y + area.height);
+            assert!(
+                open.iter()
+                    .all(|other| (other.x, other.y) != (next.x, next.y)),
+                "TERM-02: {next:?} is taken"
+            );
+            open.push(next);
+        }
+    }
+
+    #[test]
+    fn a_window_as_large_as_the_display_still_cascades() {
+        let area = frame(0.0, 25.0, 1440.0, 800.0);
+        let next = cascade(area, &[area], Some(area));
+        assert_eq!((next.x, next.y), (22.0, 47.0));
+        let next = cascade(area, &[area], None);
+        assert_eq!((next.x, next.y), (22.0, 47.0));
     }
 
     #[test]

@@ -209,7 +209,7 @@ Before anything else, Twominal must be a dependable everyday terminal.
 | ID | Requirement | Priority |
 |---|---|---|
 | TERM-01 | On launch, Twominal shall open one window with one tab running the user's shell. | Must |
-| TERM-02 | Users shall be able to open windows (⌘N) and tabs (⌘T), close them (⌘W), switch tabs (⌘⇧[ and ⌘⇧], ⌘1–⌘9), and drag tabs to reorder them. A new tab starts in the current tab's working directory. | Must |
+| TERM-02 | Users shall be able to open windows (⌘N) and tabs (⌘T), close them (⌘W), switch tabs (⌘⇧[ and ⌘⇧], ⌘1–⌘9), and drag tabs to reorder them. A new tab starts in the current tab's working directory. A new window opens a little below and to the right of the current one, where no other window is. | Must |
 | TERM-03 | Twominal shall emulate an xterm-compatible terminal, including cursor addressing, scrolling regions, insert/delete/erase operations, the alternate screen, bracketed paste, focus reporting, extended mouse reporting, cursor shape and blink requests, window titles, and synchronized updates. | Must |
 | TERM-04 | Text attributes shall include bold, dim, italic, inverse, strikethrough, and underline styles (single, double, curly, dotted, dashed) with an independent underline color. | Must |
 | TERM-05 | Color support shall include the 16 theme colors, the 256-color palette, and 24-bit true color. | Must |
