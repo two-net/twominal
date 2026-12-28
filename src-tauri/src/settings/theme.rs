@@ -124,9 +124,9 @@ const DARK: &[(&str, Rgba)] = &[
     ("line", rgb(0x2c303a)),
     ("control", rgb(0x6b7180)),
     ("muted", rgb(0x8a90a0)),
-    ("cursor", rgb(0xe8b04a)),
+    ("cursor", rgb(0x54af53)),
     ("cursor-text", rgb(0x16181d)),
-    ("selection", rgba(0xe8b04a47)),
+    ("selection", rgba(0x54af5347)),
     ("match", rgba(0x6fcbd638)),
     ("match-focused", rgba(0x6fcbd680)),
     ("link", rgb(0x9cbeff)),
@@ -170,9 +170,9 @@ const LIGHT: &[(&str, Rgba)] = &[
     ("line", rgb(0xd3d7de)),
     ("control", rgb(0x7a8090)),
     ("muted", rgb(0x5e6472)),
-    ("cursor", rgb(0x9a6a00)),
-    ("cursor-text", rgb(0xf6f7f9)),
-    ("selection", rgba(0x9a6a0033)),
+    ("cursor", rgb(0xd66800)),
+    ("cursor-text", rgb(0x23262e)),
+    ("selection", rgba(0xd6680033)),
     ("match", rgba(0x137c8729)),
     ("match-focused", rgba(0x137c8761)),
     ("link", rgb(0x2f5fc4)),
@@ -217,9 +217,9 @@ const DARK_MORE: &[(&str, Rgba)] = &[
     ("line", rgb(0x4a505c)),
     ("control", rgb(0x9aa1ae)),
     ("muted", rgb(0xb4bac6)),
-    ("cursor", rgb(0xffc457)),
+    ("cursor", rgb(0x7ad879)),
     ("cursor-text", rgb(0x0b0c0f)),
-    ("selection", rgba(0xffc45759)),
+    ("selection", rgba(0x7ad87959)),
     ("match", rgba(0x84dbe547)),
     ("match-focused", rgba(0x84dbe599)),
     ("link", rgb(0xb4d0ff)),
@@ -264,9 +264,9 @@ const LIGHT_MORE: &[(&str, Rgba)] = &[
     ("line", rgb(0x9097a3)),
     ("control", rgb(0x5d6370)),
     ("muted", rgb(0x3e4350)),
-    ("cursor", rgb(0x6e4b00)),
+    ("cursor", rgb(0x8a4300)),
     ("cursor-text", rgb(0xffffff)),
-    ("selection", rgba(0x6e4b0047)),
+    ("selection", rgba(0x8a430047)),
     ("match", rgba(0x0b5f6833)),
     ("match-focused", rgba(0x0b5f6866)),
     ("link", rgb(0x1d48a8)),
@@ -487,7 +487,7 @@ mod tests {
     fn colours_serialize_as_css_hex() {
         let json = serde_json::to_value(palette(Theme::Dark, Contrast::Normal)).unwrap();
         assert_eq!(json["term-bg"], "#16181d");
-        assert_eq!(json["selection"], "#e8b04a47");
+        assert_eq!(json["selection"], "#54af5347");
         assert_eq!(Rgba::parse("#E8B04A"), Some(rgb(0xe8b04a)));
         assert_eq!(Rgba::parse("e8b04a"), None);
         assert_eq!(Rgba::parse("#+8b04a"), None);

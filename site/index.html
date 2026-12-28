@@ -44,12 +44,13 @@
         --strong: #f2f4f8;
         --muted: #8a90a0;
         --control: #6b7180;
-        --accent: #e8b04a;
+        --accent: #54af53;
+        --accent-text: #54af53;
         --accent-ink: #16181d;
-        --selection: #e8b04a47;
+        --selection: #54af5347;
         --link: #9cbeff;
         --shadow: 0 24px 60px -20px #00000099, 0 2px 6px #00000040;
-        --glow: #e8b04a26;
+        --glow: #54af5326;
 
         --tok-command: #8bd49c;
         --tok-keyword: #c795ee;
@@ -78,12 +79,14 @@
           --strong: #14161b;
           --muted: #5e6472;
           --control: #7a8090;
-          --accent: #9a6a00;
-          --accent-ink: #f6f7f9;
-          --selection: #9a6a0033;
+          --accent: #d66800;
+          /* Darker, so that small text in the accent meets 4.5:1. */
+          --accent-text: #a95200;
+          --accent-ink: #14161b;
+          --selection: #d6680033;
           --link: #2f5fc4;
           --shadow: 0 24px 60px -24px #1418204d, 0 2px 6px #1418201a;
-          --glow: #e8b04a2e;
+          --glow: #54af532e;
 
           --tok-command: #2f7d3d;
           --tok-keyword: #8e44b8;
@@ -461,7 +464,7 @@
       .command pre::before {
         content: var(--prompt, "%");
         margin-right: 0.9ch;
-        color: var(--accent);
+        color: var(--accent-text);
         user-select: none;
         -webkit-user-select: none;
       }
@@ -588,7 +591,7 @@
       .eyebrow {
         display: block;
         margin-bottom: 14px;
-        color: var(--accent);
+        color: var(--accent-text);
         font: 500 14px var(--mono);
         letter-spacing: 0.02em;
       }
@@ -792,7 +795,7 @@
       }
 
       .mode[data-mode="normal"] {
-        color: var(--accent);
+        color: var(--accent-text);
       }
 
       .demo figcaption {

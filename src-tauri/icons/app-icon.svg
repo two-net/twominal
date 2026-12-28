@@ -22,8 +22,8 @@
       <stop offset="1" stop-color="#a3a8b5" />
     </linearGradient>
     <linearGradient id="cursor" x1="0" y1="333.5" x2="0" y2="690.6" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#f4c463" />
-      <stop offset="1" stop-color="#e0a238" />
+      <stop offset="0" stop-color="#6cc66b" />
+      <stop offset="1" stop-color="#469f45" />
     </linearGradient>
     <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
       <feGaussianBlur stdDeviation="28" />
@@ -34,7 +34,7 @@
 
   <g clip-path="url(#inside)">
     <!-- The cursor's light on the tile. -->
-    <rect x="539.5" y="333.5" width="164.8" height="357.1" rx="20.6" fill="#e8b04a" opacity="0.32" filter="url(#glow)" />
+    <rect x="539.5" y="333.5" width="164.8" height="357.1" rx="20.6" fill="#54af53" opacity="0.32" filter="url(#glow)" />
     <!-- A hairline edge, for the splash tile's outline: twice as wide, half of it clipped away. -->
     <use href="#body" fill="none" stroke="url(#edge)" stroke-width="10" />
   </g>
